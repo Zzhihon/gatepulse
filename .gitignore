@@ -1,7 +1,7 @@
 # Binaries & build outputs
 /bin/
 /dist/
-gatepulse
+/gatepulse
 *.exe
 *.out
 *.test
