@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 )
@@ -101,4 +102,19 @@ func (u Units) FormatCredits(decimals int) string {
 		return prefix + whole.String()
 	}
 	return fmt.Sprintf("%s%s.%s", prefix, whole.String(), remStr[:decimals])
+}
+
+// UnitsToUSD converts a raw base-10 integer units string (1 USD = 10^10 units)
+// into a finite float64 USD value for display/scoring (never billing).
+func UnitsToUSD(raw string) float64 {
+	u, err := ParseUnits(raw)
+	if err != nil {
+		return 0
+	}
+	r := new(big.Rat).SetFrac(u.BigInt(), big.NewInt(CreditUnitsPerCredit))
+	f, _ := r.Float64()
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0
+	}
+	return f
 }

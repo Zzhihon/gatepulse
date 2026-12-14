@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronRight, Copy, RefreshCw, Sparkles } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  CacheTruthModelRow,
   ExplanationResponse,
   KlineCandle,
   KlineMetric,
@@ -9,6 +10,9 @@ import type {
   KlineResponse,
   MatrixRow,
   ModelHealthRow,
+  OpportunityItem,
+  OpportunitySummary,
+  OpportunityWindow,
   PeerProviderSummary,
   Phenomenon,
   ProviderHealthRow,
@@ -40,10 +44,15 @@ import {
   type Point2D,
 } from '../utils/spline';
 import { SessionSamplesPanel } from './SessionSamplesPanel';
+import { OpportunityInvestigationView } from './OpportunityInvestigationView';
 
 export interface TrendTarget {
-  kind: 'issue' | 'model' | 'provider' | 'platform';
+  kind: 'issue' | 'model' | 'provider' | 'platform' | 'opportunity';
   issue?: Phenomenon;
+  opportunity?: OpportunityItem;
+  cacheMatrixRow?: CacheTruthModelRow;
+  opportunitySummary?: OpportunitySummary;
+  opportunityWindow?: OpportunityWindow;
   model?: string;
   provider?: string;
   providerName?: string;
@@ -54,6 +63,7 @@ export interface TrendTarget {
 interface EventTrendViewProps {
   target: TrendTarget;
   activeIssues: Phenomenon[];
+  opportunities?: OpportunityItem[];
   modelGrid: ModelHealthRow[];
   providerGrid?: ProviderHealthRow[];
   matrix: MatrixRow[];
@@ -62,6 +72,7 @@ interface EventTrendViewProps {
   selectedSliceIdx: number | null;
   onBack: () => void;
   onSwitchIssue: (issue: Phenomenon) => void;
+  onSwitchOpportunity?: (item: OpportunityItem) => void;
   onPivotProvider: (providerRef: string, providerName: string, metric?: KlineMetric) => void;
   onPivotModel: (row: ModelHealthRow, preferredMetric?: KlineMetric) => void;
   onPivotModelByRef: (modelRef: string, preferredMetric?: KlineMetric) => void;
@@ -91,7 +102,28 @@ function isCandleValidForMetric(c: KlineCandle, metric: KlineMetric): boolean {
   return c.cache_hit_ratio > 0 || c.close > 0 || c.high > 0;
 }
 
-export function EventTrendView({
+export function EventTrendView(props: EventTrendViewProps) {
+  if (props.target.kind === 'opportunity' && props.target.opportunity) {
+    return (
+      <OpportunityInvestigationView
+        opportunity={props.target.opportunity}
+        cacheMatrixRow={props.target.cacheMatrixRow}
+        summary={props.target.opportunitySummary}
+        opportunityWindow={props.target.opportunityWindow}
+        opportunities={props.opportunities ?? []}
+        providerGrid={props.providerGrid}
+        matrix={props.matrix}
+        refreshTick={props.refreshTick}
+        onBack={props.onBack}
+        onSwitchOpportunity={props.onSwitchOpportunity ?? (() => undefined)}
+        onNotify={props.onNotify}
+      />
+    );
+  }
+  return <FaultEventTrendView {...props} />;
+}
+
+function FaultEventTrendView({
   target,
   activeIssues,
   modelGrid,

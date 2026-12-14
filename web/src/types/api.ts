@@ -277,6 +277,205 @@ export interface SessionSample {
   cache_hit_ratio_ppm: number;
   cost_credits: string;
   user_ref: string;
+  wasted_wait_ms?: number;
+  cache_gap_tokens?: number;
+  sunk_cost_usd?: number;
+  key_name?: string;
+  attempt_total?: number;
+}
+
+export type SessionMode = 'fault' | 'opportunity';
+export type SessionSort = 'recent' | 'waste' | 'cache_gap' | 'cost';
+
+export type OpportunityWindow = '1h' | '6h' | '24h' | '7d';
+export type OpportunityTrendRange = '6h' | '24h' | '7d';
+export type OpportunityKind =
+  | 'cache_truth'
+  | 'timeout_switch'
+  | 'rejected_pingpong'
+  | 'serial_retry_wait'
+  | 'hedge_sunk_cost';
+export type OpportunityTaxType = 'wait' | 'cache' | 'cost';
+export type OpportunitySeverity = 'high' | 'medium' | 'low';
+
+export interface OpportunitySummary {
+  recoverable_wait_ms: number;
+  affected_200_requests: number;
+  affected_users: number;
+  timeout_switch_wait_ms: number;
+  timeout_switch_requests: number;
+  pingpong_4xx_wait_ms: number;
+  pingpong_4xx_attempts: number;
+  cache_gap_tokens: number;
+  failover_cache_gap_tokens: number;
+  theoretical_cache_tokens: number;
+  actual_cache_tokens: number;
+  weighted_cache_hit_ratio: number;
+  low_cache_keys_count: number;
+  severe_tear_requests: number;
+  hedge_sunk_cost_usd: number;
+  hedge_platform_cost_usd: number;
+  hedge_lost_attempts: number;
+  delivered_primary_cost_usd: number;
+  hedge_cost_share: number;
+}
+
+export interface OpportunityItem {
+  id: string;
+  kind: OpportunityKind;
+  tax_type: OpportunityTaxType;
+  severity: OpportunitySeverity;
+  score: number;
+  model_ref: string;
+  provider_ref: string;
+  provider_name: string;
+  key_ref: string;
+  key_name: string;
+  trigger_code: string;
+  trigger_label: string;
+  requests: number;
+  attempts: number;
+  affected_users: number;
+  failover_requests: number;
+  severe_tear_requests: number;
+  wasted_wait_ms: number;
+  avg_wait_ms: number;
+  max_wait_ms: number;
+  avg_ttft_ms: number;
+  theoretical_cache_tokens: number;
+  actual_cache_tokens: number;
+  cache_gap_tokens: number;
+  failover_gap_tokens: number;
+  cache_hit_ratio: number;
+  model_best_cache_ratio: number;
+  model_best_key_label: string;
+  cache_gap_pp: number;
+  sunk_cost_usd: number;
+  platform_cost_usd: number;
+  headline: string;
+  quantified_bill: string;
+  prescription: string;
+  tradeoff_note: string;
+}
+
+export interface CacheTruthKeyRow {
+  provider_ref: string;
+  provider_name: string;
+  key_ref: string;
+  key_name: string;
+  requests: number;
+  cache_hit_ratio: number;
+  cache_gap_tokens: number;
+  failover_requests: number;
+  severe_tear_requests: number;
+  avg_ttft_ms: number;
+  delta_from_best_pp: number;
+}
+
+export interface CacheTruthModelRow {
+  model_ref: string;
+  best_cache_hit_ratio: number;
+  worst_cache_hit_ratio: number;
+  spread_pp: number;
+  total_gap_tokens: number;
+  keys: CacheTruthKeyRow[];
+}
+
+export interface OpportunitiesResponse {
+  supported: boolean;
+  window: OpportunityWindow;
+  generated_at: string;
+  bucket_coverage_hours: number;
+  summary: OpportunitySummary;
+  items: OpportunityItem[];
+  cache_matrix: CacheTruthModelRow[];
+}
+
+export interface OpportunityTrendPoint {
+  ts: string;
+  end_ts: string;
+  requests: number;
+  attempts: number;
+  wasted_wait_ms: number;
+  cache_hit_ratio: number;
+  has_cache_data: boolean;
+  cache_gap_tokens: number;
+  failover_gap_tokens: number;
+  sunk_cost_usd: number;
+  avg_ttft_ms: number;
+}
+
+export interface OpportunityTrendResponse {
+  supported: boolean;
+  kind: string;
+  range: string;
+  interval_seconds: number;
+  model_ref: string;
+  provider_ref: string;
+  key_ref: string;
+  trigger_code: string;
+  points: OpportunityTrendPoint[];
+}
+
+export interface RequestAttemptItem {
+  attempt_no: number;
+  attempt_index: number;
+  attempt_kind: string;
+  provider_ref: string;
+  provider_name: string;
+  key_ref: string;
+  key_name: string;
+  endpoint_name: string;
+  result: string;
+  failure_class: string;
+  http_status: number;
+  upstream_error_kind: string;
+  completion_status: string;
+  health_outcome: string;
+  next_action: string;
+  route_reason: string;
+  started_at: string;
+  offset_ms: number;
+  latency_ms: number;
+  upstream_ttft_ms: number;
+  tps: number;
+  delivered_to_user: boolean;
+  bill_to_user: boolean;
+  theoretical_cache_tokens: number;
+  actual_cache_tokens: number;
+  cache_gap_tokens: number;
+  cache_hit_ratio: number;
+  supplier_cost_usd: number;
+  platform_cost_usd: number;
+}
+
+export interface RequestWaterfallResponse {
+  supported: boolean;
+  request_id: string;
+  client_session_id: string;
+  client_id: string;
+  requested_model: string;
+  final_model: string;
+  status: string;
+  http_status: number;
+  user_ref: string;
+  started_at: string;
+  completed_at: string;
+  duration_ms: number;
+  ttft_ms: number;
+  ttfb_ms: number;
+  pre_attempt_ms: number;
+  prior_attempts_wait_ms: number;
+  winning_attempt_ms: number;
+  cache_read_tokens: number;
+  cache_theoretical_tokens: number;
+  cache_hit_ratio: number;
+  cache_gap_tokens: number;
+  client_cost_usd: number;
+  total_supplier_cost_usd: number;
+  sunk_supplier_cost_usd: number;
+  gateway_detail_url: string;
+  attempts: RequestAttemptItem[];
 }
 
 export interface SessionsResponse {

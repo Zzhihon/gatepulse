@@ -2,6 +2,8 @@ import type {
   KlineCandle,
   KlineMetric,
   KlineRange,
+  OpportunityItem,
+  OpportunityTaxType,
   Phenomenon,
 } from '../types/api';
 
@@ -237,6 +239,158 @@ export function formatTokensCompact(tokens: number): string {
   if (tokens >= 1e6) return `${(tokens / 1e6).toFixed(tokens >= 1e8 ? 1 : 2)}M`;
   if (tokens >= 1e3) return `${(tokens / 1e3).toFixed(tokens >= 1e5 ? 0 : 1)}K`;
   return Math.round(tokens).toLocaleString();
+}
+
+export function formatWaitDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  if (ms < 3_600_000) return `${(ms / 60_000).toFixed(1)} 分`;
+  return `${(ms / 3_600_000).toFixed(2)} 小时`;
+}
+
+export function formatWaitAxis(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms >= 10_000 ? 0 : 1)}s`;
+  if (ms < 3_600_000) return `${(ms / 60_000).toFixed(ms >= 600_000 ? 0 : 1)}m`;
+  return `${(ms / 3_600_000).toFixed(1)}h`;
+}
+
+export function formatTokensShort(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e4) return `${Math.round(n / 1e3).toLocaleString()}K`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+  return Math.round(n).toLocaleString();
+}
+
+export function formatUSD(v: number): string {
+  if (!Number.isFinite(v) || v <= 0) return '$0.00';
+  if (v < 0.0001) return '<$0.0001';
+  if (v < 0.1) return `$${v.toFixed(4)}`;
+  if (v >= 1000) {
+    return `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+  return `$${v.toFixed(2)}`;
+}
+
+export function opportunityTaxInfo(taxType: OpportunityTaxType): {
+  label: string;
+  tone: 'amber' | 'jade' | 'cobalt';
+  badgeCls: 'warn' | 'ok' | 'cobalt';
+} {
+  switch (taxType) {
+    case 'cache':
+      return { label: '缓存税', tone: 'jade', badgeCls: 'ok' };
+    case 'cost':
+      return { label: '成本税', tone: 'cobalt', badgeCls: 'cobalt' };
+    case 'wait':
+    default:
+      return { label: '等待税', tone: 'amber', badgeCls: 'warn' };
+  }
+}
+
+export function opportunitySeverityInfo(severity?: string): { label: string; cls: 'crit' | 'warn' | 'neutral' } {
+  switch (severity) {
+    case 'high':
+      return { label: '高优先', cls: 'crit' };
+    case 'medium':
+      return { label: '中优先', cls: 'warn' };
+    default:
+      return { label: '观察', cls: 'neutral' };
+  }
+}
+
+export function cleanProviderDisplay(name?: string, ref?: string): string {
+  if (name && !isRawUUID(name) && name !== '_all') return name;
+  if (ref && !isRawUUID(ref) && ref !== '_all' && ref !== 'unassigned') return ref;
+  if (ref && isRawUUID(ref)) return `渠道(${ref.slice(0, 6)})`;
+  return '全渠道';
+}
+
+export function formatOpportunityTitle(item: Pick<OpportunityItem, 'model_ref' | 'provider_ref' | 'provider_name' | 'key_ref' | 'key_name'>): string {
+  const prov = cleanProviderDisplay(item.provider_name, item.provider_ref);
+  const key =
+    item.key_name && !isRawUUID(item.key_name) && item.key_name !== '_all'
+      ? item.key_name
+      : item.key_ref && !isRawUUID(item.key_ref) && item.key_ref !== '_all'
+        ? item.key_ref
+        : '';
+  const model = item.model_ref && item.model_ref !== '_all' ? item.model_ref : '';
+  const base = model && prov ? `${model} @ ${prov}` : model || prov;
+  if (key && key !== prov) {
+    return `${base} · ${key}`;
+  }
+  return base;
+}
+
+export function formatOpportunityTrigger(item: OpportunityItem): { label: string; cls: 'crit' | 'warn' | 'cobalt' | 'neutral' } {
+  if (item.kind === 'cache_truth') {
+    if (item.cache_gap_pp > 0.5) {
+      return {
+        label: `假低缓 -${item.cache_gap_pp.toFixed(1)}pp`,
+        cls: item.cache_gap_pp >= 18 ? 'crit' : 'warn',
+      };
+    }
+    return {
+      label: item.trigger_label || '缓存撕裂',
+      cls: 'warn',
+    };
+  }
+  if (item.kind === 'rejected_pingpong') {
+    if (item.trigger_code.includes('404')) {
+      return { label: '404 映射', cls: 'crit' };
+    }
+    return { label: '400 乒乓', cls: 'warn' };
+  }
+  if (item.kind === 'timeout_switch') {
+    const sec = item.avg_wait_ms > 0 ? Math.round(item.avg_wait_ms / 1000) : 0;
+    return { label: sec >= 10 ? `TIMEOUT ${sec}s` : (item.trigger_label || '慢超时切流'), cls: 'crit' };
+  }
+  if (item.kind === 'hedge_sunk_cost') {
+    return {
+      label: item.trigger_code === 'PRIMARY_HEDGE_LOST' ? '主路对冲落败' : '对冲落败',
+      cls: 'cobalt',
+    };
+  }
+  return {
+    label: item.trigger_label || item.trigger_code || '串行重试',
+    cls: 'warn',
+  };
+}
+
+export function formatOpportunityBillCompact(item: OpportunityItem): { primary: string; sub: string; primaryCls: string } {
+  if (item.kind === 'cache_truth') {
+    const primaryCls = item.cache_gap_pp >= 18 || item.cache_hit_ratio < 0.55 ? 'text-crit' : 'text-warn';
+    const hasBest = item.model_best_cache_ratio > 0;
+    const primary = hasBest
+      ? `实测 ${formatPct(item.cache_hit_ratio, 1)} vs ${formatPct(item.model_best_cache_ratio, 1)}`
+      : `实测缓存 ${formatPct(item.cache_hit_ratio, 1)}`;
+    const subParts: string[] = [];
+    if (item.cache_gap_tokens > 0) subParts.push(`缺口 ${formatTokensShort(item.cache_gap_tokens)}`);
+    if (item.severe_tear_requests > 0) subParts.push(`撕裂 ${item.severe_tear_requests} 次`);
+    else if (item.failover_requests > 0) subParts.push(`切流 ${item.failover_requests} 次`);
+    return { primary, sub: subParts.join(' · ') || `${item.requests.toLocaleString()} 次样本`, primaryCls };
+  }
+  if (item.kind === 'hedge_sunk_cost') {
+    const primaryCls = item.sunk_cost_usd >= 20 ? 'text-crit' : 'text-cobalt';
+    const primary = `落败 ${formatUSD(item.sunk_cost_usd)} · ${item.attempts.toLocaleString()} 次`;
+    const sub =
+      item.platform_cost_usd > 0
+        ? `平台实付 ${formatUSD(item.platform_cost_usd)} · 均耗 ${formatLatencyMs(item.avg_wait_ms)}`
+        : `关联 ${item.requests.toLocaleString()} 次请求`;
+    return { primary, sub, primaryCls };
+  }
+  // wait kinds: timeout_switch, rejected_pingpong, serial_retry_wait
+  const primaryCls = item.wasted_wait_ms >= 1_800_000 || item.severity === 'high' ? 'text-crit' : 'text-warn';
+  const primary = `白等 ${formatWaitDuration(item.wasted_wait_ms)} · ${item.requests.toLocaleString()} 次`;
+  const subParts: string[] = [];
+  if (item.avg_wait_ms > 0) subParts.push(`均 ${formatWaitDuration(item.avg_wait_ms)}`);
+  if (item.max_wait_ms > 0) subParts.push(`峰 ${formatWaitDuration(item.max_wait_ms)}`);
+  if (item.sunk_cost_usd > 0.01) subParts.push(`沉没 ${formatUSD(item.sunk_cost_usd)}`);
+  return { primary, sub: subParts.join(' · '), primaryCls };
 }
 
 export function abbreviateId(id?: string, head = 10, tail = 4): string {

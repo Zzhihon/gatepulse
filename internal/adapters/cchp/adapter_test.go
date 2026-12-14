@@ -418,3 +418,130 @@ func TestCollectP0InsightsRejectsMalformedJSON(t *testing.T) {
 		t.Fatalf("expected error on malformed jsonb payload")
 	}
 }
+
+func TestCollectOpportunityBuckets23Columns(t *testing.T) {
+	ts := time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC)
+	rows := &fakeSupplyRows{
+		rows: [][]any{
+			{
+				ts, "cache_truth", "gpt-5.4", "prov-cm", "聪明API",
+				"k-cm", "聪明·GPT稳定90缓", "CACHE_AUDIT",
+				int64(42), int64(42), int64(11), int64(3), int64(5),
+				int64(0), int64(0), int64(180000),
+				int64(5000000), int64(3245000), int64(1755000), int64(120000),
+				"0", "0", "44000000000",
+			},
+			// Nullable fields handled cleanly
+			{
+				ts, "hedge_sunk_cost", "gpt-5.4", "prov-hjm", nil,
+				"k-hjm", nil, "HEDGE_LOST",
+				int64(10), int64(12), int64(4), nil, nil,
+				int64(96000), int64(15000), nil,
+				nil, nil, nil, nil,
+				"18500000000", "18500000000", nil,
+			},
+		},
+	}
+
+	got, err := collectOpportunityBuckets("cchp-prod", rows)
+	if err != nil {
+		t.Fatalf("collectOpportunityBuckets: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 buckets, got %d", len(got))
+	}
+	if got[0].SourceID != "cchp-prod" || got[0].Kind != "cache_truth" || got[0].KeyName != "聪明·GPT稳定90缓" ||
+		got[0].TheoreticalCacheTokens != 5000000 || got[0].DeliveredCostUnits != "44000000000" {
+		t.Fatalf("unexpected bucket 0: %+v", got[0])
+	}
+	if got[1].Kind != "hedge_sunk_cost" || got[1].SunkCostUnits != "18500000000" || got[1].WastedWaitMs != 96000 {
+		t.Fatalf("unexpected bucket 1: %+v", got[1])
+	}
+}
+
+func TestCollectRequestWaterfall46Columns(t *testing.T) {
+	base := time.Date(2026, 12, 14, 13, 10, 0, 0, time.UTC)
+	t1Start := base.Add(3400 * time.Millisecond)
+	t1End := t1Start.Add(12700 * time.Millisecond)
+	t2Start := t1End
+	t2First := t2Start.Add(14100 * time.Millisecond)
+	t2End := t2Start.Add(15300 * time.Millisecond)
+
+	rows := &fakeSupplyRows{
+		rows: [][]any{
+			{
+				base, t2End, int64(31400), int64(30200), int64(29800),
+				"succeeded", int64(200), "cl_codex", "sess_8a91",
+				"gpt-5.4", "gpt-5.4",
+				int64(13440), int64(197640), int64(68000),
+				"4200000000", "u_9f2a1c08",
+				int64(1), int64(0), "primary",
+				"prov-mdkj", "mdkj", "key-mdkj-promo", "ChatGPT【不降智特惠】", "hk-ep",
+				"failed", "RESOURCE_NOT_FOUND", int64(404), "model_not_found",
+				"failed", "unhealthy", "failover", "priority_primary",
+				t1Start, nil, t1End,
+				int64(12700), nil, nil, nil,
+				false, false,
+				nil, nil, nil,
+				"0", "0",
+			},
+			{
+				base, t2End, int64(31400), int64(30200), int64(29800),
+				"succeeded", int64(200), "cl_codex", "sess_8a91",
+				"gpt-5.4", "gpt-5.4",
+				int64(13440), int64(197640), int64(68000),
+				"4200000000", "u_9f2a1c08",
+				int64(2), int64(1), "failover",
+				"prov-hjm", "哈基米", "key-hjm-astra", "GPT-6.3 Astra", "us-ep",
+				"succeeded", nil, int64(200), nil,
+				"completed", "healthy", "deliver", "failover_after_404",
+				t2Start, t2First, t2End,
+				int64(15300), int64(14100), int64(13700), int64(54200),
+				true, true,
+				int64(197640), int64(13440), int64(184200),
+				"3480000000", "3480000000",
+			},
+		},
+	}
+
+	wf, err := collectRequestWaterfall("req_46col", "https://gw.example.com/logs/{request_id}", rows)
+	if err != nil {
+		t.Fatalf("collectRequestWaterfall: %v", err)
+	}
+	if !wf.Supported || len(wf.Attempts) != 2 || wf.PreAttemptMs != 3400 || wf.PriorAttemptsWaitMs != 12700 || wf.WinningAttemptMs != 15300 {
+		t.Fatalf("unexpected waterfall timing/attempts: %+v", wf)
+	}
+	if wf.CacheHitRatio != 0.068 || wf.GatewayDetailURL != "https://gw.example.com/logs/req_46col" {
+		t.Fatalf("unexpected waterfall cache/url: ratio=%v url=%q", wf.CacheHitRatio, wf.GatewayDetailURL)
+	}
+}
+
+func TestCollectOpportunitySessionSamples23Columns(t *testing.T) {
+	ts := time.Date(2026, 12, 14, 13, 20, 0, 0, time.UTC)
+	rows := &fakeSupplyRows{
+		rows: [][]any{
+			{
+				ts, "req_opp_1", "sess_opp_1", "cl_codex",
+				"gpt-5.4", "gpt-5.4", "prov-mdkj", "mdkj",
+				"succeeded", int64(200), "RESOURCE_NOT_FOUND",
+				int64(30200), int64(31400), int64(2),
+				int64(1840), int64(68000),
+				"4200000000", "u_9f2a1c08",
+				int64(12700), int64(184200), "1850000000", "ChatGPT【不降智特惠】", int64(2),
+			},
+		},
+	}
+
+	got, err := collectOpportunitySessionSamples(rows)
+	if err != nil {
+		t.Fatalf("collectOpportunitySessionSamples: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 sample, got %d", len(got))
+	}
+	s := got[0]
+	if s.WastedWaitMs != 12700 || s.CacheGapTokens != 184200 || s.SunkCostUSD != 0.185 ||
+		s.KeyName != "ChatGPT【不降智特惠】" || s.AttemptTotal != 2 || s.CostCredits != "0.42" {
+		t.Fatalf("unexpected opportunity session sample: %+v", s)
+	}
+}

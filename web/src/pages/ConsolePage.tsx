@@ -6,12 +6,21 @@ import type {
   KlineRange,
   KlineResponse,
   ModelHealthRow,
+  OpportunitiesResponse,
+  OpportunityItem,
+  OpportunityTaxType,
+  OpportunityWindow,
   OverviewResponse,
   Phenomenon,
   ProviderHealthRow,
 } from '../types/api';
 import { HealthStrip } from '../components/HealthStrip';
-import { HotIssueSurface } from '../components/HotIssueSurface';
+import { RecoverableLedgerBar } from '../components/RecoverableLedgerBar';
+import {
+  HotIssueSurface,
+  type OppSubFilter,
+  type SurfaceTab,
+} from '../components/HotIssueSurface';
 import { PlatformPulseCard } from '../components/PlatformPulseCard';
 import { ProviderHealthCard } from '../components/ProviderHealthCard';
 import { ModelHealthTable } from '../components/ModelHealthTable';
@@ -19,9 +28,11 @@ import { EventTrendView, type TrendTarget } from '../components/EventTrendView';
 import { SliceDiagnosticDrawer } from '../components/SliceDiagnosticDrawer';
 import { P0InsightsBand } from '../components/P0InsightsBand';
 import {
+  cleanProviderDisplay,
   displayIssueSubtitle,
   displayIssueTitle,
   formatClock,
+  formatOpportunityTitle,
   formatPct,
   keyStateInfo,
   resolveIssueProviderName,
@@ -42,6 +53,17 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
   const [refreshTick, setRefreshTick] = useState(0);
   const [pendingUpdate, setPendingUpdate] = useState(false);
   const [toast, setToast] = useState('');
+
+  // Opportunities / Recoverable Ledger state (shared across RecoverableLedgerBar, HotIssueSurface, Level-2)
+  const [oppWindow, setOppWindow] = useState<OpportunityWindow>('24h');
+  const [oppCache, setOppCache] = useState<Partial<Record<OpportunityWindow, OpportunitiesResponse>>>({});
+  const [oppLoading, setOppLoading] = useState(true);
+  const [oppError, setOppError] = useState('');
+  const [oppReloadNonce, setOppReloadNonce] = useState(0);
+
+  // Unified HotIssueSurface tab & opportunity sub-filter
+  const [surfaceTab, setSurfaceTab] = useState<SurfaceTab>('focus');
+  const [oppSubFilter, setOppSubFilter] = useState<OppSubFilter>('all');
 
   // Level 2 & Level 3 progressive disclosure state
   const [trendTarget, setTrendTarget] = useState<TrendTarget | null>(null);
@@ -67,24 +89,27 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
     }, 2800);
   }, []);
 
-  const loadOverview = useCallback(async (manual = false) => {
-    try {
-      const ov = await api.overview();
-      setData(ov);
-      setLoadError('');
-      setPendingUpdate(false);
-      setRefreshTick((t) => t + 1);
-      if (manual) {
-        flash(trendOpenRef.current ? '已刷新当前趋势与样本' : '已刷新最新业务遥测');
+  const loadOverview = useCallback(
+    async (manual = false) => {
+      try {
+        const ov = await api.overview();
+        setData(ov);
+        setLoadError('');
+        setPendingUpdate(false);
+        setRefreshTick((t) => t + 1);
+        if (manual) {
+          flash(trendOpenRef.current ? '已刷新当前趋势与样本' : '已刷新最新业务遥测');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setLoadError(msg);
+        if (manual) flash(`刷新失败：${msg}`);
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setLoadError(msg);
-      if (manual) flash(`刷新失败：${msg}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [flash]);
+    },
+    [flash],
+  );
 
   useEffect(() => {
     void loadOverview(false);
@@ -113,6 +138,39 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
     };
   }, [loadOverview]);
 
+  // Fetch opportunities when window switches or refreshTick updates (paused automatically when Level-2 is open)
+  useEffect(() => {
+    let cancelled = false;
+    setOppLoading(true);
+    setOppError('');
+
+    api
+      .opportunities({ window: oppWindow })
+      .then((res) => {
+        if (cancelled) return;
+        setOppCache((prev) => ({ ...prev, [oppWindow]: res }));
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setOppError(err instanceof Error ? err.message : '加载可回收账单失败');
+      })
+      .finally(() => {
+        if (!cancelled) setOppLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [oppWindow, refreshTick, oppReloadNonce]);
+
+  const oppData = oppCache[oppWindow] ?? null;
+  const oppSupported = oppData ? oppData.supported !== false : true;
+  const oppItems = useMemo(() => (oppSupported ? oppData?.items ?? [] : []), [oppData, oppSupported]);
+  const cacheMatrix = useMemo(
+    () => (oppSupported ? oppData?.cache_matrix ?? [] : []),
+    [oppData, oppSupported],
+  );
+
   // Unified ranked active issues (prefer backend ranked_issues, deduplicated fallback if legacy)
   const rankedIssues: Phenomenon[] = useMemo(() => {
     if (!data) return [];
@@ -130,7 +188,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
     return merged;
   }, [data]);
 
-  // Keep selected issue fresh whenever overview ticks
+  // Keep selected issue / opportunity fresh whenever overview or opportunities refresh manually
   const liveTrendTarget: TrendTarget | null = useMemo(() => {
     if (!trendTarget) return null;
     if (trendTarget.kind === 'issue' && trendTarget.issue) {
@@ -145,8 +203,55 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
         subtitle: displayIssueSubtitle(fresh),
       };
     }
+    if (trendTarget.kind === 'opportunity' && trendTarget.opportunity) {
+      const freshOpp =
+        oppItems.find((o) => o.id === trendTarget.opportunity!.id) ?? trendTarget.opportunity;
+      const freshRow =
+        cacheMatrix.find((r) => r.model_ref === freshOpp.model_ref) ?? trendTarget.cacheMatrixRow;
+      return {
+        ...trendTarget,
+        opportunity: freshOpp,
+        cacheMatrixRow: freshRow,
+        opportunitySummary: oppData?.summary ?? trendTarget.opportunitySummary,
+        opportunityWindow: oppWindow,
+        title: formatOpportunityTitle(freshOpp),
+        subtitle: freshOpp.headline,
+      };
+    }
     return trendTarget;
-  }, [trendTarget, rankedIssues, data]);
+  }, [trendTarget, rankedIssues, data, oppItems, cacheMatrix, oppData?.summary, oppWindow]);
+
+  const handleSelectLedgerTax = (tax: OpportunityTaxType) => {
+    setSurfaceTab('opportunities');
+    setOppSubFilter(tax);
+    const el = document.getElementById('hot-issue-surface');
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 54 || rect.top > window.innerHeight * 0.65) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }
+  };
+
+  const openOpportunityTrend = (item: OpportunityItem) => {
+    trendOpenRef.current = true;
+    const matchedRow = cacheMatrix.find((r) => r.model_ref === item.model_ref);
+    setPendingUpdate(false);
+    setSliceState({ idx: null, kline: null, metric: 'failure', range: '24h' });
+    setTrendTarget({
+      kind: 'opportunity',
+      opportunity: item,
+      cacheMatrixRow: matchedRow,
+      opportunitySummary: oppData?.summary,
+      opportunityWindow: oppWindow,
+      model: item.model_ref,
+      provider: item.provider_ref,
+      providerName: cleanProviderDisplay(item.provider_name, item.provider_ref),
+      title: formatOpportunityTitle(item),
+      subtitle: item.headline,
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const openIssueTrend = (issue: Phenomenon) => {
     trendOpenRef.current = true;
@@ -287,6 +392,8 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
 
   const updatedClock = formatClock(data?.last_poll_ok_at || data?.generated_at);
   const isStale = Boolean(data?.data_stale);
+  const activeLedgerTax: OpportunityTaxType | null =
+    surfaceTab === 'opportunities' && oppSubFilter !== 'all' ? oppSubFilter : null;
 
   return (
     <div className="app-root">
@@ -383,13 +490,34 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
               onOpenPlatformTrend={openPlatformTrend}
             />
 
-            {/* Balanced 2-Column Executive Workspace Above the Fold */}
+            {/* Compact 3-Card Recoverable Ledger Strip (Wait Tax / Cache Gap / Hedge Sunk Cost) */}
+            <RecoverableLedgerBar
+              data={oppData}
+              window={oppWindow}
+              loading={oppLoading}
+              error={oppError}
+              activeTaxFilter={activeLedgerTax}
+              onWindowChange={setOppWindow}
+              onSelectTax={handleSelectLedgerTax}
+              onRetry={() => setOppReloadNonce((n) => n + 1)}
+            />
+
+            {/* Balanced 2-Column Executive Workspace */}
             <div className="exec-workspace">
               <div className="exec-left-col">
                 <HotIssueSurface
                   activeIssues={rankedIssues}
                   resolvedIssues={data.resolved_feed ?? []}
+                  opportunities={oppItems}
+                  cacheMatrix={cacheMatrix}
+                  opportunitiesSupported={oppSupported}
+                  opportunityWindow={oppWindow}
+                  activeTab={surfaceTab}
+                  oppSubFilter={oppSubFilter}
+                  onTabChange={setSurfaceTab}
+                  onOppSubFilterChange={setOppSubFilter}
                   onSelectIssue={openIssueTrend}
+                  onSelectOpportunity={openOpportunityTrend}
                   onOpenPlatformTrend={() => openPlatformTrend('failure')}
                 />
 
@@ -415,18 +543,15 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
               </div>
             </div>
 
-            {/* Compact P0 Business Depth Band Below Above-the-Fold Workspace */}
-            <P0InsightsBand
-              refreshTick={refreshTick}
-              onSelectProvider={openProviderByRef}
-              onNotify={flash}
-            />
+            {/* Streamlined 2-Column Companion Band: IDE Experience & VIP Customer Health */}
+            <P0InsightsBand refreshTick={refreshTick} onNotify={flash} />
           </div>
         ) : data && liveTrendTarget ? (
-          /* ===================== LEVEL 2: EVENT TREND TIMELINE ===================== */
+          /* ===================== LEVEL 2: EVENT / OPPORTUNITY INVESTIGATION VIEW ===================== */
           <EventTrendView
             target={liveTrendTarget}
             activeIssues={rankedIssues}
+            opportunities={oppItems}
             modelGrid={data.business_health?.model_health_grid ?? []}
             providerGrid={data.business_health?.provider_health_grid ?? []}
             matrix={data.matrix ?? []}
@@ -435,6 +560,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
             selectedSliceIdx={sliceState.idx}
             onBack={closeTrend}
             onSwitchIssue={openIssueTrend}
+            onSwitchOpportunity={openOpportunityTrend}
             onPivotProvider={openProviderByRef}
             onPivotModel={openModelTrend}
             onPivotModelByRef={openModelByRef}
@@ -448,7 +574,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
 
       {/* ===================== LEVEL 3: TIME-SLICE DIAGNOSTIC DRAWER ===================== */}
       <SliceDiagnosticDrawer
-        open={Boolean(liveTrendTarget && sliceState.idx !== null && sliceState.kline)}
+        open={Boolean(liveTrendTarget && liveTrendTarget.kind !== 'opportunity' && sliceState.idx !== null && sliceState.kline)}
         issue={liveTrendTarget?.issue ?? null}
         targetTitle={liveTrendTarget?.title ?? ''}
         targetModel={liveTrendTarget?.model}

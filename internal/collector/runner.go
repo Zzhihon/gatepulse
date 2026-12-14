@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Zzhihon/gatepulse/internal/calibration"
@@ -38,6 +39,8 @@ type Runner struct {
 
 	backfillMu    sync.Mutex
 	backfillState BackfillStatus
+
+	oppWarmupStarted atomic.Bool
 }
 
 func NewRunner(
@@ -103,6 +106,7 @@ func (r *Runner) SeedDefaults(ctx context.Context) error {
 			Version:       1,
 		})
 	}
+	r.warmupOpportunities24h(ctx, 0)
 	return nil
 }
 
@@ -194,12 +198,156 @@ func (r *Runner) P0Insights(ctx context.Context, w domain.Window) (*domain.P0Ins
 	return ins, true, nil
 }
 
+type opportunityAvailability interface {
+	OpportunityAvailable() bool
+}
+
+// SupportsOpportunities reports whether the configured gateway adapter supports
+// opportunity & cache-truth 5m buckets.
+func (r *Runner) SupportsOpportunities() bool {
+	if r == nil || r.gateway == nil {
+		return false
+	}
+	if _, ok := r.gateway.(ports.OpportunityAdapter); !ok {
+		return false
+	}
+	if av, ok := r.gateway.(opportunityAvailability); ok {
+		return av.OpportunityAvailable()
+	}
+	return true
+}
+
+// RequestWaterfall fetches an on-demand single-request attempt waterfall from the gateway adapter.
+// A nil response with nil error indicates the backing database does not expose request_attempts_v1 yet.
+func (r *Runner) RequestWaterfall(ctx context.Context, requestID string, startedAt time.Time) (*domain.RequestWaterfallResponse, bool, error) {
+	if r == nil || r.gateway == nil {
+		return nil, false, nil
+	}
+	wfAdapter, ok := r.gateway.(ports.RequestWaterfallAdapter)
+	if !ok {
+		return nil, false, nil
+	}
+	res, err := wfAdapter.RequestAttempts(ctx, requestID, startedAt)
+	if err != nil {
+		return nil, true, err
+	}
+	if res == nil {
+		return nil, false, nil
+	}
+	if res.Attempts == nil {
+		res.Attempts = []domain.RequestAttemptItem{}
+	}
+	return res, true, nil
+}
+
+// SampleOpportunitySessions queries on-demand opportunity-focused request samples from the gateway adapter.
+// A nil slice with nil error indicates the backing database does not expose sample_opportunity_sessions_v1 yet.
+func (r *Runner) SampleOpportunitySessions(
+	ctx context.Context,
+	w domain.Window,
+	kind, model, provider, key, sortBy string,
+	limit int,
+) ([]domain.SessionSample, bool, error) {
+	if r == nil || r.gateway == nil {
+		return nil, false, nil
+	}
+	sampler, ok := r.gateway.(ports.OpportunitySessionSampleAdapter)
+	if !ok {
+		return nil, false, nil
+	}
+	items, err := sampler.SampleOpportunitySessions(ctx, w, kind, model, provider, key, sortBy, limit)
+	if err != nil {
+		return nil, true, err
+	}
+	if items == nil {
+		return nil, false, nil
+	}
+	return items, true, nil
+}
+
+// warmupOpportunities24h gently seeds trailing 24h of opportunity_5m buckets in 48 x 30m chunks
+// (each chunk stays ~150ms on production PG, well under the 2s statement_timeout) whenever
+// the local store currently holds fewer than 20h (< 240 distinct 5m slots) of data.
+func (r *Runner) warmupOpportunities24h(ctx context.Context, chunkSpacing time.Duration) {
+	if r == nil || r.gateway == nil || r.store == nil {
+		return
+	}
+	oppAdapter, ok := r.gateway.(ports.OpportunityAdapter)
+	if !ok {
+		return
+	}
+	if !r.oppWarmupStarted.CompareAndSwap(false, true) {
+		return
+	}
+
+	now := time.Now().UTC()
+	end := now.Truncate(5 * time.Minute)
+	start := end.Add(-24 * time.Hour)
+	srcID := r.gateway.ID()
+
+	existing, err := r.store.ListOpportunityBuckets5m(ctx, srcID, start, end.Add(5*time.Minute))
+	if err == nil {
+		slots := make(map[int64]struct{})
+		for _, b := range existing {
+			slots[b.BucketAt.UTC().Truncate(5*time.Minute).Unix()] = struct{}{}
+		}
+		if len(slots) >= 240 { // >= 20h of 5m buckets already present
+			return
+		}
+	}
+
+	const (
+		chunkDur   = 30 * time.Minute
+		chunkCount = 48
+	)
+	var totalRows int
+	// Newest-first so 1h / 6h / 24h rankings populate progressively right away.
+	for i := 0; i < chunkCount; i++ {
+		if ctx.Err() != nil {
+			return
+		}
+		chTo := end.Add(-time.Duration(i) * chunkDur)
+		chFrom := chTo.Add(-chunkDur)
+
+		buckets, err := oppAdapter.Opportunity5m(ctx, domain.Window{From: chFrom, To: chTo})
+		if err != nil {
+			r.logger.Warn("opportunity 24h warmup chunk failed", "from", chFrom, "to", chTo, "err", err)
+		} else if buckets == nil {
+			// Undefined function on older DB: stop warmup quietly without spamming errors.
+			return
+		} else if len(buckets) > 0 {
+			if upErr := r.store.UpsertOpportunityBuckets5m(ctx, buckets); upErr != nil {
+				r.logger.Warn("opportunity 24h warmup store upsert failed", "from", chFrom, "to", chTo, "err", upErr)
+			} else {
+				totalRows += len(buckets)
+			}
+		}
+
+		if i < chunkCount-1 && chunkSpacing > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(chunkSpacing):
+			}
+		}
+	}
+	if totalRows > 0 {
+		r.logger.Info("opportunity 24h warmup completed", "source_id", srcID, "rows", totalRows)
+		r.broadcast("tick")
+	}
+}
+
 // Run starts the blocking polling loop until ctx is cancelled.
 func (r *Runner) Run(ctx context.Context) {
 	r.mu.Lock()
 	r.runCtx = ctx
 	r.mu.Unlock()
 	// Immediate initial bootstrap cycle (2 back-to-back ticks in demo mode so hysteresis settles for preview)
+	if r.cfg.Gateway.Type == "demo" {
+		r.warmupOpportunities24h(ctx, 0)
+	} else {
+		go r.warmupOpportunities24h(ctx, 150*time.Millisecond)
+	}
 	r.RunOnce(ctx, time.Now().UTC())
 	if r.cfg.Gateway.Type == "demo" {
 		r.RunOnce(ctx, time.Now().UTC().Add(time.Minute))
@@ -259,6 +407,19 @@ func (r *Runner) RunOnce(ctx context.Context, now time.Time) {
 
 	// Materialize 5m bucket rollup idempotently
 	r.rollup5m(ctx, buckets, now.Add(-5*time.Minute).Truncate(5*time.Minute))
+
+	// Poll trailing 15m opportunity & cache-truth 5m buckets (aligned to 5m start so older 5m slots stay complete
+	// and late-settling hedge_lost costs get updated idempotently).
+	if oppAdapter, ok := r.gateway.(ports.OpportunityAdapter); ok {
+		oppFrom := now.Add(-15 * time.Minute).Truncate(5 * time.Minute)
+		if oppBuckets, oppErr := oppAdapter.Opportunity5m(ctx, domain.Window{From: oppFrom, To: now}); oppErr != nil {
+			r.logger.Warn("gateway opportunity_5m poll failed", "source_id", r.gateway.ID(), "err", oppErr)
+		} else if len(oppBuckets) > 0 {
+			if upErr := r.store.UpsertOpportunityBuckets5m(ctx, oppBuckets); upErr != nil {
+				r.logger.Warn("store upsert opportunity_5m failed", "source_id", r.gateway.ID(), "err", upErr)
+			}
+		}
+	}
 
 	if topUsers, err := r.gateway.TopUsers(ctx, domain.Window{From: now.Add(-5 * time.Minute), To: now}); err == nil {
 		_ = r.store.ReplaceUserErrors(ctx, now, topUsers)

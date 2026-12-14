@@ -1,18 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Check,
-  ChevronRight,
   Copy,
   Cpu,
-  Flame,
-  Layers,
   RefreshCw,
   ShieldAlert,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   InsightsWindow,
-  KlineMetric,
   P0InsightsResponse,
   VIPCustomerImpact,
 } from '../types/api';
@@ -21,21 +17,12 @@ import {
   copyToClipboard,
   formatLatencyMs,
   formatPct,
-  formatTokensCompact,
-  isRawUUID,
   resolveInsightCredits,
 } from '../utils/format';
 
 interface P0InsightsBandProps {
   refreshTick: number;
-  onSelectProvider: (providerRef: string, providerName: string, metric?: KlineMetric) => void;
   onNotify: (msg: string) => void;
-}
-
-function cleanProviderName(name?: string, ref?: string): string {
-  if (name && !isRawUUID(name)) return name;
-  if (ref && !isRawUUID(ref)) return ref;
-  return ref ? `渠道(${ref.slice(0, 6)})` : '未知渠道';
 }
 
 function isVipDegraded(v: VIPCustomerImpact): boolean {
@@ -49,7 +36,6 @@ function isVipDegraded(v: VIPCustomerImpact): boolean {
 
 export function P0InsightsBand({
   refreshTick,
-  onSelectProvider,
   onNotify,
 }: P0InsightsBandProps) {
   const [win, setWin] = useState<InsightsWindow>('1h');
@@ -82,7 +68,7 @@ export function P0InsightsBand({
       })
       .catch((err) => {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : '加载深度洞察失败');
+        setError(err instanceof Error ? err.message : '加载客户与端侧洞察失败');
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -117,54 +103,10 @@ export function P0InsightsBand({
     }
   };
 
-  const fanout = data?.fanout_tax ?? null;
-  const cache = data?.cache_tearing ?? null;
   const silent = data?.silent_degradation ?? null;
   const vip = data?.vip_impact ?? null;
 
-  // Card 1: Fanout stacked shares
-  const fanoutBar = (() => {
-    if (!fanout) return { primary: 100, failover: 0, hedge: 0, retry: 0, total: 0 };
-    const total = Math.max(
-      1,
-      fanout.primary_attempts + fanout.failover_attempts + fanout.hedge_attempts + fanout.retry_attempts,
-    );
-    return {
-      primary: (fanout.primary_attempts / total) * 100,
-      failover: (fanout.failover_attempts / total) * 100,
-      hedge: (fanout.hedge_attempts / total) * 100,
-      retry: (fanout.retry_attempts / total) * 100,
-      total: fanout.total_attempts || total,
-    };
-  })();
-
-  const ampCls =
-    (fanout?.amplification_ratio ?? 1) >= 1.8
-      ? 'crit'
-      : (fanout?.amplification_ratio ?? 1) >= 1.3
-        ? 'warn'
-        : 'ok';
-
-  // Card 2: Cache tearing shares
-  const cacheBar = (() => {
-    if (!cache || cache.theoretical_cache_tokens <= 0) {
-      return { hit: 100, affinityMiss: 0, convertedOrOther: 0, hasData: false };
-    }
-    const theo = cache.theoretical_cache_tokens;
-    const hitPct = Math.max(0, Math.min(100, (cache.actual_cache_tokens / theo) * 100));
-    const remPct = Math.max(0, 100 - hitPct);
-    const missTokens = Math.max(0, cache.affinity_miss_gap_tokens);
-    const convTokens = Math.max(0, cache.converted_gap_tokens);
-    const attrDenom = Math.max(cache.cache_gap_tokens, missTokens + convTokens, 1);
-    const affPct = Math.min(remPct, (missTokens / attrDenom) * remPct);
-    const otherPct = Math.max(0, remPct - affPct);
-    return { hit: hitPct, affinityMiss: affPct, convertedOrOther: otherPct, hasData: true };
-  })();
-
-  const cacheGapCls =
-    (cache?.gap_ratio ?? 0) >= 0.25 ? 'crit' : (cache?.gap_ratio ?? 0) >= 0.12 ? 'warn' : 'ok';
-
-  // Card 3: Silent degradation + RTT vs Queue split
+  // Card 1: Silent degradation + RTT vs Queue split
   const remapCls =
     (silent?.model_remap_ratio ?? 0) >= 0.05
       ? 'crit'
@@ -181,7 +123,7 @@ export function P0InsightsBand({
     return { ttfbPct, queuePct: 100 - ttfbPct, hasData: true };
   })();
 
-  // Card 4: VIP Revenue-at-Risk
+  // Card 2: VIP Revenue-at-Risk
   const vipRiskCls =
     (vip?.revenue_at_risk_ratio ?? 0) >= 0.15
       ? 'crit'
@@ -193,12 +135,12 @@ export function P0InsightsBand({
   const visibleVips = vipExpanded ? allVips : allVips.slice(0, 6);
 
   return (
-    <section className="insights-band" aria-label="经营与体验深度洞察">
+    <section className="insights-band" aria-label="IDE 体验与大客户健康监测">
       <div className="insights-band-head">
         <div className="insights-band-title-wrap">
-          <h2 className="insights-band-title">经营与体验深度洞察</h2>
+          <h2 className="insights-band-title">客户端体验与大客户监测</h2>
           <span className="insights-band-sub">
-            扇出沉没成本 · Prompt 缓存撕裂 · 静默降智与 IDE 体验 · 高价值大客户留存预警
+            IDE 客户端体验与静默降级 · 高价值 VIP 客户留存预警
           </span>
         </div>
 
@@ -231,7 +173,7 @@ export function P0InsightsBand({
 
       {!data && loading ? (
         <div className="insights-grid">
-          {Array.from({ length: 4 }).map((_, i) => (
+          {Array.from({ length: 2 }).map((_, i) => (
             <div key={i} className="panel insight-card insight-skeleton">
               <div className="skel-bar skel-w-md" />
               <div className="skel-bar skel-w-lg" />
@@ -242,7 +184,7 @@ export function P0InsightsBand({
         </div>
       ) : !data && error ? (
         <div className="panel insight-error-bar">
-          <span className="text-muted">经营深度洞察暂不可用：{error}</span>
+          <span className="text-muted">客户端与 VIP 监测暂不可用：{error}</span>
           <button
             type="button"
             className="btn btn-sm"
@@ -253,327 +195,7 @@ export function P0InsightsBand({
         </div>
       ) : data ? (
         <div className="insights-grid">
-          {/* ================= CARD 1: Fanout & Hedge Sunk Tax (Musk) ================= */}
-          <article className="panel insight-card">
-            <div className="insight-card-head">
-              <div className="insight-card-title-group">
-                <span className="insight-icon icon-amber" aria-hidden="true">
-                  <Flame size={14} />
-                </span>
-                <div>
-                  <h3 className="insight-card-title">冗余扇出与对冲沉没税</h3>
-                  <span className="insight-card-tag">马斯克 · 单位请求真实成本</span>
-                </div>
-              </div>
-              <span className={`badge badge-${ampCls} mono insight-hero-badge`}>
-                {(fanout?.amplification_ratio ?? 1).toFixed(2)}× 放大
-              </span>
-            </div>
-
-            <div className="insight-card-body">
-              {/* Stacked Primary / Failover / Hedge / Retry bar */}
-              <div className="insight-bar-block">
-                <div className="insight-bar-label-row">
-                  <span>上游尝试构成（{(fanout?.total_attempts ?? 0).toLocaleString()} 次尝试 / {(fanout?.llm_requests ?? 0).toLocaleString()} 次请求）</span>
-                  <span className="mono text-muted">
-                    交付率 {formatPct(fanout?.delivered_ratio ?? 1, 1)}
-                  </span>
-                </div>
-                <div className="stacked-bar" aria-label="尝试类型占比条">
-                  {fanoutBar.primary > 0 && (
-                    <div
-                      className="stacked-seg seg-primary"
-                      style={{ width: `${fanoutBar.primary.toFixed(1)}%` }}
-                      title={`Primary: ${fanout?.primary_attempts ?? 0}`}
-                    />
-                  )}
-                  {fanoutBar.failover > 0 && (
-                    <div
-                      className="stacked-seg seg-failover"
-                      style={{ width: `${Math.max(1.5, fanoutBar.failover).toFixed(1)}%` }}
-                      title={`Failover: ${fanout?.failover_attempts ?? 0}`}
-                    />
-                  )}
-                  {fanoutBar.hedge > 0 && (
-                    <div
-                      className="stacked-seg seg-hedge"
-                      style={{ width: `${Math.max(1.5, fanoutBar.hedge).toFixed(1)}%` }}
-                      title={`Hedge: ${fanout?.hedge_attempts ?? 0}`}
-                    />
-                  )}
-                  {fanoutBar.retry > 0 && (
-                    <div
-                      className="stacked-seg seg-retry"
-                      style={{ width: `${Math.max(1.5, fanoutBar.retry).toFixed(1)}%` }}
-                      title={`Retry: ${fanout?.retry_attempts ?? 0}`}
-                    />
-                  )}
-                </div>
-                <div className="stacked-legend mono">
-                  <span>
-                    <i className="leg-dot seg-primary" />
-                    Primary {fanoutBar.primary.toFixed(0)}%
-                  </span>
-                  <span>
-                    <i className="leg-dot seg-failover" />
-                    Failover {fanoutBar.failover.toFixed(1)}%
-                  </span>
-                  <span>
-                    <i className="leg-dot seg-hedge" />
-                    Hedge {fanoutBar.hedge.toFixed(1)}%
-                  </span>
-                  <span>
-                    <i className="leg-dot seg-retry" />
-                    Retry {fanoutBar.retry.toFixed(1)}%
-                  </span>
-                </div>
-              </div>
-
-              {/* 3 Compact KPI tiles */}
-              <div className="insight-kpi-row">
-                <div className="insight-kpi-tile">
-                  <div className="insight-kpi-k">未交付上游损耗</div>
-                  <div className="insight-kpi-v mono text-crit">
-                    {resolveInsightCredits(
-                      fanout?.undelivered_supplier_credits,
-                      fanout?.undelivered_supplier_cost_units,
-                    )}{' '}
-                    <span className="insight-unit">Cr</span>
-                  </div>
-                  <div className="insight-kpi-sub mono">
-                    {(fanout?.undelivered_attempts ?? 0).toLocaleString()} 次未交付
-                  </div>
-                </div>
-                <div className="insight-kpi-tile">
-                  <div className="insight-kpi-k">对冲损耗</div>
-                  <div className="insight-kpi-v mono text-warn">
-                    {resolveInsightCredits(
-                      fanout?.hedge_lost_supplier_credits,
-                      fanout?.hedge_lost_supplier_cost_units,
-                    )}{' '}
-                    <span className="insight-unit">Cr</span>
-                  </div>
-                  <div className="insight-kpi-sub mono">
-                    {(fanout?.hedge_lost_attempts ?? 0).toLocaleString()} 次竞速弃单
-                  </div>
-                </div>
-                <div className="insight-kpi-tile">
-                  <div className="insight-kpi-k">Fallback 估价占比</div>
-                  <div className="insight-kpi-v mono">
-                    {formatPct(fanout?.fallback_billing_ratio ?? 0, 1)}
-                  </div>
-                  <div className="insight-kpi-sub mono">
-                    上游总计{' '}
-                    {resolveInsightCredits(
-                      fanout?.total_supplier_credits,
-                      fanout?.total_supplier_cost_units,
-                    )}{' '}
-                    Cr
-                  </div>
-                </div>
-              </div>
-
-              {/* Top Cost Leak Providers */}
-              <div className="insight-list-block">
-                <div className="insight-list-head">
-                  <span>Top 损耗渠道</span>
-                  <span className="text-muted">未交付 / 总尝试 · 沉没成本</span>
-                </div>
-                {(fanout?.top_cost_leaks ?? []).length === 0 ? (
-                  <div className="insight-list-empty">当前窗口暂无显著扇出损耗渠道</div>
-                ) : (
-                  <div className="insight-rank-list">
-                    {(fanout?.top_cost_leaks ?? []).slice(0, 4).map((lk) => {
-                      const pName = cleanProviderName(lk.provider_name, lk.provider_ref);
-                      const leakShare =
-                        lk.total_attempts > 0 ? Math.min(1, lk.undelivered_attempts / lk.total_attempts) : 0;
-                      const crText = resolveInsightCredits(
-                        lk.undelivered_supplier_credits,
-                        lk.undelivered_supplier_cost_units,
-                      );
-                      return (
-                        <button
-                          key={lk.provider_ref || pName}
-                          type="button"
-                          className="insight-rank-row is-clickable"
-                          onClick={() => onSelectProvider(lk.provider_ref, pName, 'failure')}
-                          title={`点击查看 ${pName} 上游趋势`}
-                        >
-                          <span className="insight-rank-name" title={pName}>
-                            {pName}
-                          </span>
-                          <div className="insight-mini-bar">
-                            <div
-                              className={`insight-mini-fill ${leakShare >= 0.25 ? 'fill-crit' : 'fill-warn'}`}
-                              style={{ width: `${Math.max(4, Math.round(leakShare * 100))}%` }}
-                            />
-                          </div>
-                          <span className="insight-rank-stat mono">
-                            {lk.undelivered_attempts}/{lk.total_attempts}
-                          </span>
-                          <span className="insight-rank-val mono text-warn">
-                            {crText} Cr
-                            <ChevronRight size={11} className="insight-row-arrow" />
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
-          </article>
-
-          {/* ================= CARD 2: Prompt Cache Tearing (Musk x Karpathy) ================= */}
-          <article className="panel insight-card">
-            <div className="insight-card-head">
-              <div className="insight-card-title-group">
-                <span className="insight-icon icon-jade" aria-hidden="true">
-                  <Layers size={14} />
-                </span>
-                <div>
-                  <h3 className="insight-card-title">Prompt 缓存撕裂归因</h3>
-                  <span className="insight-card-tag">马斯克 × Karpathy · 路由粘性与协议漂移</span>
-                </div>
-              </div>
-              <span className={`badge badge-${cacheGapCls} mono insight-hero-badge`}>
-                缺口率 {formatPct(cache?.gap_ratio ?? 0, 1)}
-              </span>
-            </div>
-
-            <div className="insight-card-body">
-              {/* 3 Compact KPI tiles */}
-              <div className="insight-kpi-row">
-                <div className="insight-kpi-tile">
-                  <div className="insight-kpi-k">缓存缺口 Token</div>
-                  <div className={`insight-kpi-v mono text-${cacheGapCls}`}>
-                    {formatTokensCompact(cache?.cache_gap_tokens ?? 0)}
-                  </div>
-                  <div className="insight-kpi-sub mono">
-                    理论可复用 {formatTokensCompact(cache?.theoretical_cache_tokens ?? 0)}
-                  </div>
-                </div>
-                <div className="insight-kpi-tile">
-                  <div className="insight-kpi-k">路由粘性命中率</div>
-                  <div
-                    className={`insight-kpi-v mono ${(cache?.affinity_matched_ratio ?? 1) < 0.7 ? 'text-warn' : 'text-ok'}`}
-                  >
-                    {formatPct(cache?.affinity_matched_ratio ?? 0, 1)}
-                  </div>
-                  <div className="insight-kpi-sub mono">
-                    粘性丢失 {formatTokensCompact(cache?.affinity_miss_gap_tokens ?? 0)}
-                  </div>
-                </div>
-                <div className="insight-kpi-tile">
-                  <div className="insight-kpi-k">协议转换占比</div>
-                  <div
-                    className={`insight-kpi-v mono ${(cache?.converted_ratio ?? 0) >= 0.25 ? 'text-warn' : ''}`}
-                  >
-                    {formatPct(cache?.converted_ratio ?? 0, 1)}
-                  </div>
-                  <div className="insight-kpi-sub mono">
-                    转换缺口 {formatTokensCompact(cache?.converted_gap_tokens ?? 0)}
-                  </div>
-                </div>
-              </div>
-
-              {/* Cache utilization bar */}
-              <div className="insight-bar-block">
-                <div className="insight-bar-label-row">
-                  <span>
-                    实际复用 {formatTokensCompact(cache?.actual_cache_tokens ?? 0)} Token
-                  </span>
-                  <span className="mono text-muted">
-                    5m 写缓存 {formatTokensCompact(cache?.cache_write_5m_tokens ?? 0)}
-                  </span>
-                </div>
-                <div className="stacked-bar" aria-label="缓存命中与撕裂占比条">
-                  {cacheBar.hit > 0 && (
-                    <div
-                      className="stacked-seg seg-primary"
-                      style={{ width: `${cacheBar.hit.toFixed(1)}%` }}
-                      title={`实际缓存命中 ${cacheBar.hit.toFixed(1)}%`}
-                    />
-                  )}
-                  {cacheBar.affinityMiss > 0 && (
-                    <div
-                      className="stacked-seg seg-hedge"
-                      style={{ width: `${Math.max(1.5, cacheBar.affinityMiss).toFixed(1)}%` }}
-                      title="粘性漂移导致的缓存缺口"
-                    />
-                  )}
-                  {cacheBar.convertedOrOther > 0 && (
-                    <div
-                      className="stacked-seg seg-retry"
-                      style={{ width: `${Math.max(1.5, cacheBar.convertedOrOther).toFixed(1)}%` }}
-                      title="协议转换或其他原因导致的缓存缺口"
-                    />
-                  )}
-                </div>
-                <div className="stacked-legend mono">
-                  <span>
-                    <i className="leg-dot seg-primary" />
-                    实际命中 {cacheBar.hit.toFixed(1)}%
-                  </span>
-                  <span>
-                    <i className="leg-dot seg-hedge" />
-                    粘性漂移 {cacheBar.affinityMiss.toFixed(1)}%
-                  </span>
-                  <span>
-                    <i className="leg-dot seg-retry" />
-                    转换/其他 {cacheBar.convertedOrOther.toFixed(1)}%
-                  </span>
-                </div>
-              </div>
-
-              {/* Top Tearing Providers (clickable -> jumps to provider cache trend) */}
-              <div className="insight-list-block">
-                <div className="insight-list-head">
-                  <span>Top 缓存撕裂渠道（点击看趋势）</span>
-                  <span className="text-muted">缺口量 / 缺口率 · 粘性</span>
-                </div>
-                {(cache?.top_tearing_providers ?? []).length === 0 ? (
-                  <div className="insight-list-empty">当前窗口暂无明显缓存撕裂渠道</div>
-                ) : (
-                  <div className="insight-rank-list">
-                    {(cache?.top_tearing_providers ?? []).slice(0, 4).map((tp) => {
-                      const pName = cleanProviderName(tp.provider_name, tp.provider_ref);
-                      const barW = Math.max(4, Math.min(100, Math.round(tp.gap_ratio * 100)));
-                      const barCls =
-                        tp.gap_ratio >= 0.25 ? 'fill-crit' : tp.gap_ratio >= 0.12 ? 'fill-warn' : 'fill-ok';
-                      return (
-                        <button
-                          key={tp.provider_ref || pName}
-                          type="button"
-                          className="insight-rank-row is-clickable"
-                          onClick={() => onSelectProvider(tp.provider_ref, pName, 'cache')}
-                          title={`点击直达 ${pName} 缓存命中率趋势`}
-                        >
-                          <span className="insight-rank-name" title={pName}>
-                            {pName}
-                          </span>
-                          <div className="insight-mini-bar">
-                            <div className={`insight-mini-fill ${barCls}`} style={{ width: `${barW}%` }} />
-                          </div>
-                          <span className="insight-rank-stat mono">
-                            {formatTokensCompact(tp.cache_gap_tokens)} · 粘性 {formatPct(tp.affinity_matched_ratio, 0)}
-                          </span>
-                          <span
-                            className={`insight-rank-val mono ${tp.gap_ratio >= 0.25 ? 'text-crit' : tp.gap_ratio >= 0.12 ? 'text-warn' : ''}`}
-                          >
-                            {formatPct(tp.gap_ratio, 1)}
-                            <ChevronRight size={11} className="insight-row-arrow" />
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
-          </article>
-
-          {/* ================= CARD 3: Silent Degradation & IDE Experience (Karpathy x PG) ================= */}
+          {/* ================= CARD 1: IDE Client Experience & Silent Degradation ================= */}
           <article className="panel insight-card">
             <div className="insight-card-head">
               <div className="insight-card-title-group">
@@ -581,8 +203,8 @@ export function P0InsightsBand({
                   <Cpu size={14} />
                 </span>
                 <div>
-                  <h3 className="insight-card-title">沉默降智与 IDE 体验</h3>
-                  <span className="insight-card-tag">Karpathy × PG · 质量漂移与体感拆分</span>
+                  <h3 className="insight-card-title">IDE 客户端体验与静默降级</h3>
+                  <span className="insight-card-tag">模型重映射 · 思考降档 · 端侧体感拆分</span>
                 </div>
               </div>
               <span className={`badge badge-${remapCls} mono insight-hero-badge`}>
@@ -591,7 +213,6 @@ export function P0InsightsBand({
             </div>
 
             <div className="insight-card-body">
-              {/* 3 Compact KPI tiles */}
               <div className="insight-kpi-row">
                 <div className="insight-kpi-tile">
                   <div className="insight-kpi-k">静默模型重映射</div>
@@ -624,7 +245,6 @@ export function P0InsightsBand({
                 </div>
               </div>
 
-              {/* Dual-color Network RTT (TTFB) vs Upstream Queue (Prefill) bar */}
               <div className="insight-bar-block">
                 <div className="insight-bar-label-row">
                   <span>
@@ -660,7 +280,6 @@ export function P0InsightsBand({
                 )}
               </div>
 
-              {/* Top IDE Clients list */}
               <div className="insight-list-block">
                 <div className="insight-list-head">
                   <span>Top IDE 客户端体感</span>
@@ -705,7 +324,7 @@ export function P0InsightsBand({
             </div>
           </article>
 
-          {/* ================= CARD 4: High-Value VIP Customer Impact (Paul Graham) ================= */}
+          {/* ================= CARD 2: High-Value VIP Customer Health ================= */}
           <article className="panel insight-card">
             <div className="insight-card-head">
               <div className="insight-card-title-group">
@@ -713,8 +332,8 @@ export function P0InsightsBand({
                   <ShieldAlert size={14} />
                 </span>
                 <div>
-                  <h3 className="insight-card-title">高价值大客户受损预警</h3>
-                  <span className="insight-card-tag">Paul Graham · 核心留存与营收保护</span>
+                  <h3 className="insight-card-title">VIP 客户健康监测</h3>
+                  <span className="insight-card-tag">核心付费留存与受损会话直达</span>
                 </div>
               </div>
               <span className={`badge badge-${vipRiskCls} mono insight-hero-badge`}>

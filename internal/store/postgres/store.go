@@ -21,6 +21,11 @@ type Store struct {
 	db *sql.DB
 }
 
+var (
+	_ ports.Store            = (*Store)(nil)
+	_ ports.OpportunityStore = (*Store)(nil)
+)
+
 // Open connects to PostgreSQL and runs embedded idempotent migrations.
 func Open(dsn string) (*Store, error) {
 	db, err := sql.Open("pgx", dsn)
@@ -142,6 +147,36 @@ CREATE TABLE IF NOT EXISTS telemetry_5m (
 	PRIMARY KEY (source_id, grain, org_ref, model_ref, provider_ref, key_ref, ts)
 );
 CREATE INDEX IF NOT EXISTS idx_pg_telemetry_5m_ts ON telemetry_5m(ts);
+
+CREATE TABLE IF NOT EXISTS opportunity_5m (
+	source_id TEXT NOT NULL,
+	ts BIGINT NOT NULL,
+	kind TEXT NOT NULL,
+	model_ref TEXT NOT NULL,
+	provider_ref TEXT NOT NULL,
+	provider_name TEXT NOT NULL DEFAULT '',
+	key_ref TEXT NOT NULL,
+	key_name TEXT NOT NULL DEFAULT '',
+	trigger_code TEXT NOT NULL,
+	requests BIGINT NOT NULL DEFAULT 0,
+	attempts BIGINT NOT NULL DEFAULT 0,
+	affected_users BIGINT NOT NULL DEFAULT 0,
+	failover_requests BIGINT NOT NULL DEFAULT 0,
+	severe_tear_requests BIGINT NOT NULL DEFAULT 0,
+	wasted_wait_ms BIGINT NOT NULL DEFAULT 0,
+	max_wait_ms BIGINT NOT NULL DEFAULT 0,
+	sum_ttft_ms BIGINT NOT NULL DEFAULT 0,
+	theoretical_cache_tokens BIGINT NOT NULL DEFAULT 0,
+	actual_cache_tokens BIGINT NOT NULL DEFAULT 0,
+	cache_gap_tokens BIGINT NOT NULL DEFAULT 0,
+	failover_gap_tokens BIGINT NOT NULL DEFAULT 0,
+	sunk_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
+	platform_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
+	delivered_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
+	PRIMARY KEY (source_id, ts, kind, model_ref, provider_ref, key_ref, trigger_code)
+);
+CREATE INDEX IF NOT EXISTS idx_pg_opportunity_5m_ts ON opportunity_5m(ts);
+CREATE INDEX IF NOT EXISTS idx_pg_opportunity_5m_source_ts ON opportunity_5m(source_id, ts);
 
 CREATE TABLE IF NOT EXISTS user_error_buckets (
 	ts BIGINT NOT NULL,
@@ -314,8 +349,14 @@ ALTER TABLE telemetry_5m ADD COLUMN IF NOT EXISTS tps_count BIGINT NOT NULL DEFA
 	if _, err := s.db.ExecContext(ctx, pgAlterSQL); err != nil {
 		return fmt.Errorf("apply postgres additive traffic migration: %w", err)
 	}
-	_, err := s.db.ExecContext(ctx,
+	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO schema_migrations(version, applied_at) VALUES (2, $1) ON CONFLICT DO NOTHING`,
+		time.Now().UTC().Unix(),
+	); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO schema_migrations(version, applied_at) VALUES (3, $1) ON CONFLICT DO NOTHING`,
 		time.Now().UTC().Unix(),
 	)
 	return err
@@ -495,6 +536,132 @@ func (s *Store) UpsertTrafficBuckets5m(ctx context.Context, buckets []domain.Tra
 
 func (s *Store) ListTrafficBuckets5m(ctx context.Context, sourceID string, grain domain.Grain, from, to time.Time) ([]domain.TrafficBucket, error) {
 	return s.listTraffic(ctx, "telemetry_5m", sourceID, grain, from, to)
+}
+
+func (s *Store) UpsertOpportunityBuckets5m(ctx context.Context, buckets []domain.OpportunityBucket) error {
+	if len(buckets) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const q = `
+		INSERT INTO opportunity_5m (
+			source_id, ts, kind, model_ref, provider_ref, provider_name,
+			key_ref, key_name, trigger_code,
+			requests, attempts, affected_users, failover_requests, severe_tear_requests,
+			wasted_wait_ms, max_wait_ms, sum_ttft_ms,
+			theoretical_cache_tokens, actual_cache_tokens, cache_gap_tokens, failover_gap_tokens,
+			sunk_cost_units, platform_cost_units, delivered_cost_units
+		) VALUES (
+			$1,$2,$3,$4,$5,$6,
+			$7,$8,$9,
+			$10,$11,$12,$13,$14,
+			$15,$16,$17,
+			$18,$19,$20,$21,
+			$22,$23,$24
+		)
+		ON CONFLICT (source_id, ts, kind, model_ref, provider_ref, key_ref, trigger_code) DO UPDATE SET
+			provider_name = EXCLUDED.provider_name,
+			key_name = EXCLUDED.key_name,
+			requests = EXCLUDED.requests,
+			attempts = EXCLUDED.attempts,
+			affected_users = EXCLUDED.affected_users,
+			failover_requests = EXCLUDED.failover_requests,
+			severe_tear_requests = EXCLUDED.severe_tear_requests,
+			wasted_wait_ms = EXCLUDED.wasted_wait_ms,
+			max_wait_ms = EXCLUDED.max_wait_ms,
+			sum_ttft_ms = EXCLUDED.sum_ttft_ms,
+			theoretical_cache_tokens = EXCLUDED.theoretical_cache_tokens,
+			actual_cache_tokens = EXCLUDED.actual_cache_tokens,
+			cache_gap_tokens = EXCLUDED.cache_gap_tokens,
+			failover_gap_tokens = EXCLUDED.failover_gap_tokens,
+			sunk_cost_units = EXCLUDED.sunk_cost_units,
+			platform_cost_units = EXCLUDED.platform_cost_units,
+			delivered_cost_units = EXCLUDED.delivered_cost_units
+	`
+
+	for _, b := range buckets {
+		sunkU := string(b.SunkCostUnits)
+		if sunkU == "" {
+			sunkU = "0"
+		}
+		platU := string(b.PlatformCostUnits)
+		if platU == "" {
+			platU = "0"
+		}
+		delivU := string(b.DeliveredCostUnits)
+		if delivU == "" {
+			delivU = "0"
+		}
+		if _, err := tx.ExecContext(ctx, q,
+			b.SourceID, b.BucketAt.UTC().Unix(), b.Kind, b.ModelRef, b.ProviderRef, b.ProviderName,
+			b.KeyRef, b.KeyName, b.TriggerCode,
+			b.Requests, b.Attempts, b.AffectedUsers, b.FailoverRequests, b.SevereTearRequests,
+			b.WastedWaitMs, b.MaxWaitMs, b.SumTTFTMs,
+			b.TheoreticalCacheTokens, b.ActualCacheTokens, b.CacheGapTokens, b.FailoverGapTokens,
+			sunkU, platU, delivU,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListOpportunityBuckets5m(ctx context.Context, sourceID string, from, to time.Time) ([]domain.OpportunityBucket, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			source_id, ts, kind, model_ref, provider_ref, provider_name,
+			key_ref, key_name, trigger_code,
+			requests, attempts, affected_users, failover_requests, severe_tear_requests,
+			wasted_wait_ms, max_wait_ms, sum_ttft_ms,
+			theoretical_cache_tokens, actual_cache_tokens, cache_gap_tokens, failover_gap_tokens,
+			sunk_cost_units::text, platform_cost_units::text, delivered_cost_units::text
+		FROM opportunity_5m
+		WHERE source_id = $1 AND ts >= $2 AND ts < $3
+		ORDER BY ts ASC
+	`, sourceID, from.UTC().Unix(), to.UTC().Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []domain.OpportunityBucket
+	for rows.Next() {
+		var b domain.OpportunityBucket
+		var ts int64
+		var sunkU, platU, delivU string
+		if err := rows.Scan(
+			&b.SourceID, &ts, &b.Kind, &b.ModelRef, &b.ProviderRef, &b.ProviderName,
+			&b.KeyRef, &b.KeyName, &b.TriggerCode,
+			&b.Requests, &b.Attempts, &b.AffectedUsers, &b.FailoverRequests, &b.SevereTearRequests,
+			&b.WastedWaitMs, &b.MaxWaitMs, &b.SumTTFTMs,
+			&b.TheoreticalCacheTokens, &b.ActualCacheTokens, &b.CacheGapTokens, &b.FailoverGapTokens,
+			&sunkU, &platU, &delivU,
+		); err != nil {
+			return nil, err
+		}
+		b.BucketAt = time.Unix(ts, 0).UTC()
+		b.SunkCostUnits, _ = domain.ParseUnits(sunkU)
+		b.PlatformCostUnits, _ = domain.ParseUnits(platU)
+		b.DeliveredCostUnits, _ = domain.ParseUnits(delivU)
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) LatestOpportunityBucketAt(ctx context.Context, sourceID string) (time.Time, error) {
+	var latestTS sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT max(ts) FROM opportunity_5m WHERE source_id = $1`, sourceID).Scan(&latestTS); err != nil {
+		return time.Time{}, err
+	}
+	if !latestTS.Valid {
+		return time.Time{}, nil
+	}
+	return time.Unix(latestTS.Int64, 0).UTC(), nil
 }
 
 func (s *Store) ReplaceUserErrors(ctx context.Context, bucketAt time.Time, entries []domain.UserErrorEntry) error {
@@ -1167,6 +1334,7 @@ func (s *Store) PruneExpired(ctx context.Context, now time.Time, retentionDays i
 	}{
 		{`DELETE FROM telemetry_1m WHERE ctid IN (SELECT ctid FROM telemetry_1m WHERE ts < $1 LIMIT 1000)`, now.Add(-48 * time.Hour).UTC().Unix()},
 		{`DELETE FROM telemetry_5m WHERE ctid IN (SELECT ctid FROM telemetry_5m WHERE ts < $1 LIMIT 1000)`, now.AddDate(0, 0, -retentionDays).UTC().Unix()},
+		{`DELETE FROM opportunity_5m WHERE ctid IN (SELECT ctid FROM opportunity_5m WHERE ts < $1 LIMIT 1000)`, now.AddDate(0, 0, -retentionDays).UTC().Unix()},
 		{`DELETE FROM user_error_buckets WHERE ctid IN (SELECT ctid FROM user_error_buckets WHERE ts < $1 LIMIT 1000)`, now.Add(-24 * time.Hour).UTC().Unix()},
 		{`DELETE FROM supply_snapshots WHERE ctid IN (SELECT ctid FROM supply_snapshots WHERE ts < $1 LIMIT 1000)`, now.AddDate(0, 0, -retentionDays).UTC().Unix()},
 		{`DELETE FROM phenomena WHERE ctid IN (SELECT ctid FROM phenomena WHERE state = 'resolved' AND resolved_at < $1 LIMIT 500)`, now.AddDate(0, 0, -retentionDays).UTC().Unix()},

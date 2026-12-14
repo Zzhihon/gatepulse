@@ -17,8 +17,12 @@ const (
 
 type sessionsResponse struct {
 	Supported bool                   `json:"supported"`
+	Mode      string                 `json:"mode,omitempty"`
+	Kind      string                 `json:"kind,omitempty"`
 	Model     string                 `json:"model"`
 	Provider  string                 `json:"provider"`
+	Key       string                 `json:"key,omitempty"`
+	Sort      string                 `json:"sort,omitempty"`
 	From      time.Time              `json:"from"`
 	To        time.Time              `json:"to"`
 	Items     []domain.SessionSample `json:"items"`
@@ -46,6 +50,32 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request, _ string
 
 	model := strings.TrimSpace(q.Get("model"))
 	provider := strings.TrimSpace(q.Get("provider"))
+	mode := strings.TrimSpace(q.Get("mode"))
+	kind := strings.TrimSpace(q.Get("kind"))
+	key := strings.TrimSpace(q.Get("key"))
+	sortBy := strings.TrimSpace(q.Get("sort"))
+
+	switch mode {
+	case "", "fault", "opportunity":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported mode (want fault or opportunity)"})
+		return
+	}
+	if mode == "opportunity" {
+		if !isValidOpportunityKind(kind) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported opportunity kind"})
+			return
+		}
+		if sortBy == "" {
+			sortBy = "recent"
+		}
+		switch sortBy {
+		case "recent", "waste", "cache_gap", "cost":
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported sort (want recent, waste, cache_gap, or cost)"})
+			return
+		}
+	}
 
 	limit := 20
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
@@ -103,8 +133,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request, _ string
 	if s.runner == nil {
 		writeJSON(w, http.StatusOK, sessionsResponse{
 			Supported: false,
+			Mode:      mode,
+			Kind:      kind,
 			Model:     model,
 			Provider:  provider,
+			Key:       key,
+			Sort:      sortBy,
 			From:      from,
 			To:        to,
 			Items:     []domain.SessionSample{},
@@ -115,8 +149,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request, _ string
 	if !to.After(from) {
 		writeJSON(w, http.StatusOK, sessionsResponse{
 			Supported: s.runner.SupportsSessionSamples(),
+			Mode:      mode,
+			Kind:      kind,
 			Model:     model,
 			Provider:  provider,
+			Key:       key,
+			Sort:      sortBy,
 			From:      from,
 			To:        to,
 			Items:     []domain.SessionSample{},
@@ -124,7 +162,16 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request, _ string
 		return
 	}
 
-	items, supported, err := s.runner.SampleSessions(ctx, domain.Window{From: from, To: to}, model, provider, limit)
+	var (
+		items     []domain.SessionSample
+		supported bool
+		err       error
+	)
+	if mode == "opportunity" {
+		items, supported, err = s.runner.SampleOpportunitySessions(ctx, domain.Window{From: from, To: to}, kind, model, provider, key, sortBy, limit)
+	} else {
+		items, supported, err = s.runner.SampleSessions(ctx, domain.Window{From: from, To: to}, model, provider, limit)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -142,8 +189,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request, _ string
 
 	writeJSON(w, http.StatusOK, sessionsResponse{
 		Supported: supported,
+		Mode:      mode,
+		Kind:      kind,
 		Model:     model,
 		Provider:  provider,
+		Key:       key,
+		Sort:      sortBy,
 		From:      from,
 		To:        to,
 		Items:     nonNilSlice(items),

@@ -21,20 +21,27 @@ import (
 )
 
 var (
-	_ ports.GatewayAdapter            = (*Adapter)(nil)
-	_ ports.HistoricalBackfillAdapter = (*Adapter)(nil)
-	_ ports.SessionSampleAdapter      = (*Adapter)(nil)
-	_ ports.P0InsightsAdapter         = (*Adapter)(nil)
+	_ ports.GatewayAdapter                  = (*Adapter)(nil)
+	_ ports.HistoricalBackfillAdapter       = (*Adapter)(nil)
+	_ ports.SessionSampleAdapter            = (*Adapter)(nil)
+	_ ports.P0InsightsAdapter               = (*Adapter)(nil)
+	_ ports.OpportunityAdapter              = (*Adapter)(nil)
+	_ ports.RequestWaterfallAdapter         = (*Adapter)(nil)
+	_ ports.OpportunitySessionSampleAdapter = (*Adapter)(nil)
 )
 
 // Adapter reads normalized telemetry from CCHP PostgreSQL strictly through the
 // whitelisted `pulse_read.*_v1` / `traffic_v2` SECURITY DEFINER function pack.
 type Adapter struct {
-	id                string
-	pool              *pgxpool.Pool
-	schema            string
-	statementTimeout  time.Duration
-	trafficV2Disabled atomic.Bool
+	id                       string
+	pool                     *pgxpool.Pool
+	schema                   string
+	statementTimeout         time.Duration
+	detailURLTemplate        string
+	trafficV2Disabled        atomic.Bool
+	opportunity5mUnavailable atomic.Bool
+	requestAttemptsLogged    atomic.Bool
+	oppSessionsLogged        atomic.Bool
 }
 
 // New constructs a CCHP PostgreSQL adapter targeting the read replica (or standalone PG).
@@ -64,10 +71,11 @@ func New(ctx context.Context, id string, cfg config.GatewayConfig) (*Adapter, er
 		stTimeout = 2 * time.Second
 	}
 	return &Adapter{
-		id:               id,
-		pool:             pool,
-		schema:           schema,
-		statementTimeout: stTimeout,
+		id:                id,
+		pool:              pool,
+		schema:            schema,
+		statementTimeout:  stTimeout,
+		detailURLTemplate: strings.TrimSpace(cfg.DetailURLTemplate),
 	}, nil
 }
 
@@ -690,6 +698,379 @@ func collectP0Insights(rows supplyRowIterator) (*domain.P0Insights, error) {
 	}
 	ins.Normalize()
 	return ins, nil
+}
+
+// OpportunityAvailable reports whether pulse_read.opportunity_5m_v1 has not returned an undefined-function error.
+func (a *Adapter) OpportunityAvailable() bool {
+	return !a.opportunity5mUnavailable.Load()
+}
+
+// Opportunity5m fetches 5-minute opportunity & cache-truth buckets via pulse_read.opportunity_5m_v1.
+// Gracefully returns (nil, nil) on older databases where the function has not been installed yet.
+func (a *Adapter) Opportunity5m(ctx context.Context, w domain.Window) ([]domain.OpportunityBucket, error) {
+	q := fmt.Sprintf(`
+		SELECT
+			bucket_at, kind, model_ref, provider_ref, provider_name,
+			key_ref, key_name, trigger_code,
+			requests, attempts, affected_users, failover_requests, severe_tear_requests,
+			wasted_wait_ms, max_wait_ms, sum_ttft_ms,
+			theoretical_cache_tokens, actual_cache_tokens, cache_gap_tokens, failover_gap_tokens,
+			sunk_cost_units::text, platform_cost_units::text, delivered_cost_units::text
+		FROM %s.opportunity_5m_v1($1, $2)
+	`, a.schema)
+
+	var out []domain.OpportunityBucket
+	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, q, w.From.UTC(), w.To.UTC())
+		if err != nil {
+			return fmt.Errorf("query opportunity_5m_v1: %w", err)
+		}
+		defer rows.Close()
+
+		parsed, err := collectOpportunityBuckets(a.id, rows)
+		if err != nil {
+			return err
+		}
+		out = parsed
+		return nil
+	})
+	if err != nil {
+		if isUndefinedFunctionErr(err) {
+			if !a.opportunity5mUnavailable.Swap(true) {
+				slog.Info("cchp pulse_read.opportunity_5m_v1 unavailable; skipping opportunity ingestion", "source_id", a.id)
+			}
+			return nil, nil
+		}
+		return nil, err
+	}
+	a.opportunity5mUnavailable.Store(false)
+	return out, nil
+}
+
+func collectOpportunityBuckets(sourceID string, rows supplyRowIterator) ([]domain.OpportunityBucket, error) {
+	out := make([]domain.OpportunityBucket, 0)
+	for rows.Next() {
+		var bucketAt time.Time
+		var kind, modelRef, provRef, provName, keyRef, keyName, triggerCode sql.NullString
+		var reqs, attempts, users, failoverReqs, severeTear sql.NullInt64
+		var wastedMs, maxWaitMs, sumTTFTMs sql.NullInt64
+		var theoCache, actualCache, cacheGap, failoverGap sql.NullInt64
+		var sunkU, platU, delivU sql.NullString
+
+		if err := rows.Scan(
+			&bucketAt, &kind, &modelRef, &provRef, &provName,
+			&keyRef, &keyName, &triggerCode,
+			&reqs, &attempts, &users, &failoverReqs, &severeTear,
+			&wastedMs, &maxWaitMs, &sumTTFTMs,
+			&theoCache, &actualCache, &cacheGap, &failoverGap,
+			&sunkU, &platU, &delivU,
+		); err != nil {
+			return nil, fmt.Errorf("scan opportunity_5m_v1: %w", err)
+		}
+		sunkUnits, _ := domain.ParseUnits(nullStringVal(sunkU))
+		platUnits, _ := domain.ParseUnits(nullStringVal(platU))
+		delivUnits, _ := domain.ParseUnits(nullStringVal(delivU))
+
+		out = append(out, domain.OpportunityBucket{
+			SourceID:               sourceID,
+			BucketAt:               bucketAt.UTC(),
+			Kind:                   nullStringVal(kind),
+			ModelRef:               nullStringVal(modelRef),
+			ProviderRef:            nullStringVal(provRef),
+			ProviderName:           nullStringVal(provName),
+			KeyRef:                 nullStringVal(keyRef),
+			KeyName:                nullStringVal(keyName),
+			TriggerCode:            nullStringVal(triggerCode),
+			Requests:               reqs.Int64,
+			Attempts:               attempts.Int64,
+			AffectedUsers:          users.Int64,
+			FailoverRequests:       failoverReqs.Int64,
+			SevereTearRequests:     severeTear.Int64,
+			WastedWaitMs:           wastedMs.Int64,
+			MaxWaitMs:              maxWaitMs.Int64,
+			SumTTFTMs:              sumTTFTMs.Int64,
+			TheoreticalCacheTokens: theoCache.Int64,
+			ActualCacheTokens:      actualCache.Int64,
+			CacheGapTokens:         cacheGap.Int64,
+			FailoverGapTokens:      failoverGap.Int64,
+			SunkCostUnits:          sunkUnits,
+			PlatformCostUnits:      platUnits,
+			DeliveredCostUnits:     delivUnits,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RequestAttempts fetches all upstream attempts for one request via pulse_read.request_attempts_v1.
+// Gracefully returns (nil, nil) on older databases where the function does not exist yet.
+func (a *Adapter) RequestAttempts(ctx context.Context, requestID string, startedAt time.Time) (*domain.RequestWaterfallResponse, error) {
+	q := fmt.Sprintf(`
+		SELECT
+			req_started_at, req_completed_at, req_duration_ms, req_ttft_ms, req_ttfb_ms,
+			req_status, req_http_status, client_id, client_session_id,
+			requested_model, final_model,
+			req_cache_read_tokens, req_cache_theoretical_tokens, req_cache_hit_ratio_ppm,
+			req_cost_units::text, user_ref,
+			attempt_no, attempt_index, attempt_kind,
+			provider_ref, provider_name, key_ref, key_name, endpoint_name,
+			result, failure_class, http_status, upstream_error_kind,
+			completion_status, health_outcome, next_action, route_reason,
+			attempt_started_at, first_content_at, attempt_finished_at,
+			latency_ms, attempt_ttft_ms, attempt_ttfb_ms, tps_milli,
+			delivered_to_user, bill_to_user,
+			theoretical_cache_tokens, actual_cache_tokens, cache_gap_tokens,
+			supplier_cost_units::text, platform_cost_units::text
+		FROM %s.request_attempts_v1($1, $2)
+	`, a.schema)
+
+	var wf *domain.RequestWaterfallResponse
+	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, q, strings.TrimSpace(requestID), startedAt.UTC())
+		if err != nil {
+			return fmt.Errorf("query request_attempts_v1: %w", err)
+		}
+		defer rows.Close()
+
+		parsed, err := collectRequestWaterfall(requestID, a.detailURLTemplate, rows)
+		if err != nil {
+			return err
+		}
+		wf = parsed
+		return nil
+	})
+	if err != nil {
+		if isUndefinedFunctionErr(err) {
+			if !a.requestAttemptsLogged.Swap(true) {
+				slog.Info("cchp pulse_read.request_attempts_v1 unavailable; marking waterfall unsupported", "source_id", a.id)
+			}
+			return nil, nil
+		}
+		return nil, err
+	}
+	return wf, nil
+}
+
+func collectRequestWaterfall(requestID, detailURLTemplate string, rows supplyRowIterator) (*domain.RequestWaterfallResponse, error) {
+	rawRows := make([]domain.RawRequestAttemptRow, 0)
+	for rows.Next() {
+		var reqStartedAt, reqCompletedAt, attStartedAt, firstContentAt, attFinishedAt sql.NullTime
+		var reqDurMs, reqTTFTMs, reqTTFBMs, reqHTTPStatus, reqCachePPM sql.NullInt32
+		var reqStatus, clientID, clientSessID, reqModel, finalModel, reqCostU, userRef sql.NullString
+		var reqCacheRead, reqCacheTheo sql.NullInt64
+
+		var attNo, attIdx, httpStatus, latMs, attTTFTMs, attTTFBMs, tpsMilli sql.NullInt32
+		var attKind, provRef, provName, keyRef, keyName, endpointName sql.NullString
+		var result, failClass, upErrKind, compStatus, healthOut, nextAct, routeReason sql.NullString
+		var delivered, billToUser sql.NullBool
+		var theoCache, actualCache, cacheGap sql.NullInt64
+		var supCostU, platCostU sql.NullString
+
+		if err := rows.Scan(
+			&reqStartedAt, &reqCompletedAt, &reqDurMs, &reqTTFTMs, &reqTTFBMs,
+			&reqStatus, &reqHTTPStatus, &clientID, &clientSessID,
+			&reqModel, &finalModel,
+			&reqCacheRead, &reqCacheTheo, &reqCachePPM,
+			&reqCostU, &userRef,
+			&attNo, &attIdx, &attKind,
+			&provRef, &provName, &keyRef, &keyName, &endpointName,
+			&result, &failClass, &httpStatus, &upErrKind,
+			&compStatus, &healthOut, &nextAct, &routeReason,
+			&attStartedAt, &firstContentAt, &attFinishedAt,
+			&latMs, &attTTFTMs, &attTTFBMs, &tpsMilli,
+			&delivered, &billToUser,
+			&theoCache, &actualCache, &cacheGap,
+			&supCostU, &platCostU,
+		); err != nil {
+			return nil, fmt.Errorf("scan request_attempts_v1: %w", err)
+		}
+
+		var fcPtr, finPtr *time.Time
+		if firstContentAt.Valid {
+			t := firstContentAt.Time.UTC()
+			fcPtr = &t
+		}
+		if attFinishedAt.Valid {
+			t := attFinishedAt.Time.UTC()
+			finPtr = &t
+		}
+
+		rawRows = append(rawRows, domain.RawRequestAttemptRow{
+			ReqStartedAt:              nullTimeVal(reqStartedAt),
+			ReqCompletedAt:            nullTimeVal(reqCompletedAt),
+			ReqDurationMs:             int(reqDurMs.Int32),
+			ReqTTFTMs:                 int(reqTTFTMs.Int32),
+			ReqTTFBMs:                 int(reqTTFBMs.Int32),
+			ReqStatus:                 nullStringVal(reqStatus),
+			ReqHTTPStatus:             int(reqHTTPStatus.Int32),
+			ClientID:                  nullStringVal(clientID),
+			ClientSessionID:           nullStringVal(clientSessID),
+			RequestedModel:            nullStringVal(reqModel),
+			FinalModel:                nullStringVal(finalModel),
+			ReqCacheReadTokens:        reqCacheRead.Int64,
+			ReqCacheTheoreticalTokens: reqCacheTheo.Int64,
+			ReqCacheHitRatioPPM:       int(reqCachePPM.Int32),
+			ReqCostUnits:              nullStringVal(reqCostU),
+			UserRef:                   nullStringVal(userRef),
+			AttemptNo:                 int(attNo.Int32),
+			AttemptIndex:              int(attIdx.Int32),
+			AttemptKind:               nullStringVal(attKind),
+			ProviderRef:               nullStringVal(provRef),
+			ProviderName:              nullStringVal(provName),
+			KeyRef:                    nullStringVal(keyRef),
+			KeyName:                   nullStringVal(keyName),
+			EndpointName:              nullStringVal(endpointName),
+			Result:                    nullStringVal(result),
+			FailureClass:              nullStringVal(failClass),
+			HTTPStatus:                int(httpStatus.Int32),
+			UpstreamErrorKind:         nullStringVal(upErrKind),
+			CompletionStatus:          nullStringVal(compStatus),
+			HealthOutcome:             nullStringVal(healthOut),
+			NextAction:                nullStringVal(nextAct),
+			RouteReason:               nullStringVal(routeReason),
+			AttemptStartedAt:          nullTimeVal(attStartedAt),
+			FirstContentAt:            fcPtr,
+			AttemptFinishedAt:         finPtr,
+			LatencyMs:                 int(latMs.Int32),
+			AttemptTTFTMs:             int(attTTFTMs.Int32),
+			AttemptTTFBMs:             int(attTTFBMs.Int32),
+			TPSMilli:                  int(tpsMilli.Int32),
+			DeliveredToUser:           delivered.Valid && delivered.Bool,
+			BillToUser:                billToUser.Valid && billToUser.Bool,
+			TheoreticalCacheTokens:    theoCache.Int64,
+			ActualCacheTokens:         actualCache.Int64,
+			CacheGapTokens:            cacheGap.Int64,
+			SupplierCostUnits:         nullStringVal(supCostU),
+			PlatformCostUnits:         nullStringVal(platCostU),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return domain.BuildRequestWaterfall(requestID, detailURLTemplate, rawRows), nil
+}
+
+// SampleOpportunitySessions fetches opportunity-focused request samples via
+// pulse_read.sample_opportunity_sessions_v1. Gracefully returns (nil, nil) on older databases.
+func (a *Adapter) SampleOpportunitySessions(ctx context.Context, w domain.Window, kind, model, provider, key, sortBy string, limit int) ([]domain.SessionSample, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 30 {
+		limit = 30
+	}
+	q := fmt.Sprintf(`
+		SELECT
+			started_at, request_id, client_session_id, client_id,
+			model_ref, final_model, provider_ref, provider_name,
+			status, http_status, error_category,
+			ttft_ms, duration_ms, attempt_count,
+			reasoning_tokens, cache_hit_ratio_ppm,
+			cost_units::text, user_ref,
+			wasted_wait_ms, cache_gap_tokens, sunk_cost_units::text, key_name, attempt_total
+		FROM %s.sample_opportunity_sessions_v1($1, $2, $3, $4, $5, $6, $7, $8)
+	`, a.schema)
+
+	var out []domain.SessionSample
+	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(
+			ctx, q,
+			w.From.UTC(), w.To.UTC(),
+			strings.TrimSpace(kind), strings.TrimSpace(model),
+			strings.TrimSpace(provider), strings.TrimSpace(key),
+			strings.TrimSpace(sortBy), limit,
+		)
+		if err != nil {
+			return fmt.Errorf("query sample_opportunity_sessions_v1: %w", err)
+		}
+		defer rows.Close()
+
+		parsed, err := collectOpportunitySessionSamples(rows)
+		if err != nil {
+			return err
+		}
+		out = parsed
+		return nil
+	})
+	if err != nil {
+		if isUndefinedFunctionErr(err) {
+			if !a.oppSessionsLogged.Swap(true) {
+				slog.Info("cchp pulse_read.sample_opportunity_sessions_v1 unavailable; marking opportunity session samples unsupported", "source_id", a.id)
+			}
+			return nil, nil
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+func collectOpportunitySessionSamples(rows supplyRowIterator) ([]domain.SessionSample, error) {
+	out := make([]domain.SessionSample, 0)
+	for rows.Next() {
+		var startedAt time.Time
+		var reqID, sessID, clientID, modelRef, finalModel, provRef, provName, status, errCat, costUnits, userRef sql.NullString
+		var httpStatus, ttftMs, durMs, attemptCount, cachePPM sql.NullInt32
+		var reasoningTok sql.NullInt64
+		var wastedWaitMs, attemptTotal sql.NullInt32
+		var cacheGapTok sql.NullInt64
+		var sunkCostUnits, keyName sql.NullString
+
+		if err := rows.Scan(
+			&startedAt, &reqID, &sessID, &clientID,
+			&modelRef, &finalModel, &provRef, &provName,
+			&status, &httpStatus, &errCat,
+			&ttftMs, &durMs, &attemptCount,
+			&reasoningTok, &cachePPM,
+			&costUnits, &userRef,
+			&wastedWaitMs, &cacheGapTok, &sunkCostUnits, &keyName, &attemptTotal,
+		); err != nil {
+			return nil, fmt.Errorf("scan sample_opportunity_sessions_v1: %w", err)
+		}
+
+		sunkUSD := domain.UnitsToUSD(nullStringVal(sunkCostUnits))
+		if sunkUSD > 0 {
+			sunkUSD = float64(int64(sunkUSD*1_000_000+0.5)) / 1_000_000
+		}
+
+		out = append(out, domain.SessionSample{
+			StartedAt:        startedAt.UTC(),
+			RequestID:        nullStringVal(reqID),
+			ClientSessionID:  nullStringVal(sessID),
+			ClientID:         nullStringVal(clientID),
+			ModelRef:         nullStringVal(modelRef),
+			FinalModel:       nullStringVal(finalModel),
+			ProviderRef:      nullStringVal(provRef),
+			ProviderName:     nullStringVal(provName),
+			Status:           nullStringVal(status),
+			HTTPStatus:       int(httpStatus.Int32),
+			ErrorCategory:    nullStringVal(errCat),
+			TTFTMs:           int(ttftMs.Int32),
+			DurationMs:       int(durMs.Int32),
+			AttemptCount:     int(attemptCount.Int32),
+			ReasoningTokens:  reasoningTok.Int64,
+			CacheHitRatioPPM: int(cachePPM.Int32),
+			CostCredits:      domain.FormatUnitsCredits(nullStringVal(costUnits)),
+			UserRef:          nullStringVal(userRef),
+			WastedWaitMs:     int(wastedWaitMs.Int32),
+			CacheGapTokens:   cacheGapTok.Int64,
+			SunkCostUSD:      sunkUSD,
+			KeyName:          nullStringVal(keyName),
+			AttemptTotal:     int(attemptTotal.Int32),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func nullTimeVal(nt sql.NullTime) time.Time {
+	if !nt.Valid {
+		return time.Time{}
+	}
+	return nt.Time.UTC()
 }
 
 // parsePublishedBalance strictly follows CCHP's published_balance contract:

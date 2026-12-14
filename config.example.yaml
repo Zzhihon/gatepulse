@@ -33,6 +33,8 @@ gateway:
   schema: "pulse_read"
   statement_timeout: 3s
   max_conns: 2
+  # Optional deep link template to source gateway request detail page (replaces {request_id}).
+  detail_url_template: ""
 
 # Optional enhancement for deployments with VictoriaMetrics / Prometheus
 metrics:

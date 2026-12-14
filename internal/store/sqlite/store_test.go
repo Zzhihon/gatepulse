@@ -221,3 +221,98 @@ func TestSQLiteAdditiveMigrationFromLegacyV1Schema(t *testing.T) {
 		t.Fatalf("unexpected computed cache/tps: cache=%v tps=%v", r.CacheHitRatio(), r.AvgTPS())
 	}
 }
+
+func TestSQLiteOpportunityBucketsUpsertQueryLatestAndPrune(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "opp.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(5 * time.Minute)
+
+	// Empty store returns zero latest timestamp
+	latest, err := st.LatestOpportunityBucketAt(ctx, "cchp-prod")
+	if err != nil || !latest.IsZero() {
+		t.Fatalf("expected zero latest timestamp on empty store, got %v err=%v", latest, err)
+	}
+
+	oldSlot := now.AddDate(0, 0, -40)
+	curSlot := now.Add(-10 * time.Minute)
+	b1 := domain.OpportunityBucket{
+		SourceID:               "cchp-prod",
+		BucketAt:               curSlot,
+		Kind:                   domain.OpportunityKindHedgeSunkCost,
+		ModelRef:               "gpt-5.4",
+		ProviderRef:            "prov-hjm",
+		ProviderName:           "哈基米",
+		KeyRef:                 "k-hjm",
+		KeyName:                "GPT-6.3 Astra",
+		TriggerCode:            "HEDGE_LOST",
+		Requests:               12,
+		Attempts:               12,
+		AffectedUsers:          5,
+		WastedWaitMs:           84_000,
+		MaxWaitMs:              14_500,
+		SunkCostUnits:          domain.Units("90071992547409930001"),
+		PlatformCostUnits:      domain.Units("90071992547409930001"),
+		DeliveredCostUnits:     domain.ZeroUnits,
+	}
+	bOld := domain.OpportunityBucket{
+		SourceID:    "cchp-prod",
+		BucketAt:    oldSlot,
+		Kind:        domain.OpportunityKindTimeoutSwitch,
+		ModelRef:    "glm-5",
+		ProviderRef: "prov-old",
+		KeyRef:      "k-old",
+		TriggerCode: "TIMEOUT",
+		Requests:    3,
+		Attempts:    3,
+		WastedWaitMs: 90_000,
+	}
+	bOtherSource := b1
+	bOtherSource.SourceID = "other-gw"
+
+	if err := st.UpsertOpportunityBuckets5m(ctx, []domain.OpportunityBucket{b1, bOld, bOtherSource}); err != nil {
+		t.Fatalf("UpsertOpportunityBuckets5m initial: %v", err)
+	}
+
+	// Idempotent replacement updates values without duplicating PK
+	b1Updated := b1
+	b1Updated.Requests = 15
+	b1Updated.Attempts = 15
+	b1Updated.WastedWaitMs = 105_000
+	if err := st.UpsertOpportunityBuckets5m(ctx, []domain.OpportunityBucket{b1Updated}); err != nil {
+		t.Fatalf("UpsertOpportunityBuckets5m update: %v", err)
+	}
+
+	got, err := st.ListOpportunityBuckets5m(ctx, "cchp-prod", curSlot.Add(-5*time.Minute), curSlot.Add(5*time.Minute))
+	if err != nil {
+		t.Fatalf("ListOpportunityBuckets5m: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 idempotent row for cchp-prod in cur window, got %d", len(got))
+	}
+	if got[0].Requests != 15 || got[0].WastedWaitMs != 105_000 || got[0].SunkCostUnits != b1.SunkCostUnits || got[0].KeyName != "GPT-6.3 Astra" {
+		t.Fatalf("unexpected updated opportunity bucket: %+v", got[0])
+	}
+
+	latest, err = st.LatestOpportunityBucketAt(ctx, "cchp-prod")
+	if err != nil || !latest.Equal(curSlot) {
+		t.Fatalf("expected latest=%v, got %v err=%v", curSlot, latest, err)
+	}
+
+	// PruneExpired removes >30d old bucket while preserving recent bucket
+	pruned, err := st.PruneExpired(ctx, now, 30)
+	if err != nil || pruned < 1 {
+		t.Fatalf("expected >=1 pruned row, got %d err=%v", pruned, err)
+	}
+	allAfterPrune, err := st.ListOpportunityBuckets5m(ctx, "cchp-prod", oldSlot.Add(-time.Hour), now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("ListOpportunityBuckets5m after prune: %v", err)
+	}
+	if len(allAfterPrune) != 1 || !allAfterPrune[0].BucketAt.Equal(curSlot) {
+		t.Fatalf("expected only curSlot after prune, got %+v", allAfterPrune)
+	}
+}

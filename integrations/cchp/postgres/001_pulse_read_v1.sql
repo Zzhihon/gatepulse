@@ -8,18 +8,20 @@
 -- 3. ZERO PII / ZERO secret columns are ever referenced or returned:
 --    no api_key_enc, new_api_management_token_enc, user_email, user_name, raw user_id,
 --    internal session_id, decision_summary_json, network_proxies, balance_query_url,
---    or raw upstream error bodies. (`sample_sessions_v1` and `p0_insights_v1` may expose
+--    or raw upstream error bodies. (`sample_sessions_v1`, `p0_insights_v1`,
+--    `request_attempts_v1`, and `sample_opportunity_sessions_v1` may expose
 --    opaque client-supplied `client_session_id` + `request_id` for session drilldown only.)
 -- 4. Every fact query constrains `started_at >= $1 AND started_at < $2` with strict window
---    and lookback caps (5m/25h for live polling, 1h/35d for backfill, 7d/35d for sample
---    sessions, 25h/35d for p0 insights) to guarantee native RANGE(started_at) partition pruning.
+--    and lookback caps (5m/25h for live polling, 1h/35d for backfill, 2h/35d for opportunity
+--    5m rollups, 7d/35d for sample sessions, 25h/35d for p0 insights) to guarantee native
+--    RANGE(started_at) partition pruning.
 --
 -- NOTE on FORCE ROW LEVEL SECURITY:
 -- - Recommended strict mode: create NOLOGIN/NOBYPASSRLS role `gatepulse_owner`, register its SELECT
 --   policy in CCHP tenantdb, and make `gatepulse_owner` the owner of `pulse_read.*` functions.
 -- - Standalone single-owner / superuser bootstrap mode (matching cchp-k8s-ops srenautix_audit):
 --   run this script as database owner/superuser; `gatepulse_reader` still gets ZERO table privileges
---   and can only invoke the 8 whitelisted aggregation/drilldown functions below.
+--   and can only invoke the 11 whitelisted aggregation/drilldown functions below.
 
 BEGIN;
 
@@ -2551,6 +2553,1370 @@ BEGIN
 END;
 $$;
 
+-- =============================================================================
+-- 9. pulse_read.opportunity_5m_v1(from_at, to_at)
+--    5-minute opportunity & cache truth rollup over completed real-LLM requests
+--    (up to 2-hour slice per call, up to 35 days lookback, partition-pruned on
+--    started_at + BRIN-filtered on completed_at).
+--    Emits 6 mutually consistent kinds:
+--      cache_truth | timeout_switch | rejected_pingpong | serial_retry_wait |
+--      hedge_sunk_cost | delivered_cost_anchor
+-- =============================================================================
+CREATE OR REPLACE FUNCTION pulse_read.opportunity_5m_v1(
+    from_at timestamptz,
+    to_at   timestamptz
+)
+RETURNS TABLE (
+    bucket_at                timestamptz,
+    kind                     text,
+    model_ref                text,
+    provider_ref             text,
+    provider_name            text,
+    key_ref                  text,
+    key_name                 text,
+    trigger_code             text,
+    requests                 bigint,
+    attempts                 bigint,
+    affected_users           bigint,
+    failover_requests        bigint,
+    severe_tear_requests     bigint,
+    wasted_wait_ms           bigint,
+    max_wait_ms              bigint,
+    sum_ttft_ms              bigint,
+    theoretical_cache_tokens bigint,
+    actual_cache_tokens      bigint,
+    cache_gap_tokens         bigint,
+    failover_gap_tokens      bigint,
+    sunk_cost_units          numeric(38, 0),
+    platform_cost_units      numeric(38, 0),
+    delivered_cost_units     numeric(38, 0)
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+SET work_mem = '8MB'
+AS $$
+DECLARE
+    has_allowlist boolean;
+BEGIN
+    IF from_at IS NULL OR to_at IS NULL
+       OR to_at <= from_at
+       OR (to_at - from_at) > interval '2 hours'
+       OR to_at > statement_timestamp() + interval '5 seconds'
+       OR from_at < statement_timestamp() - interval '35 days'
+    THEN
+        RAISE EXCEPTION 'invalid opportunity window [%, %)', from_at, to_at
+            USING ERRCODE = '22023';
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1 FROM pulse_read.authorized_orgs WHERE reader_role = session_user
+    ) INTO has_allowlist;
+
+    RETURN QUERY
+    WITH win_logs AS (
+        SELECT
+            date_bin('5 minutes', l.completed_at, TIMESTAMPTZ '2000-01-01 00:00:00+00') AS b_at,
+            l.organization_id::text AS org_id,
+            l.request_id::text AS req_id,
+            NULLIF(l.user_id, '')::text AS uid,
+            COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown')::text AS m_ref,
+            COALESCE(l.status::text, '')::text AS req_status,
+            GREATEST(COALESCE(l.ttft_ms, 0), 0)::bigint AS req_ttft_ms
+        FROM public.usage_logs AS l
+        WHERE l.completed_at >= from_at
+          AND l.completed_at < to_at
+          AND l.started_at >= from_at - interval '30 minutes'
+          AND l.started_at < to_at
+          AND NULLIF(l.in_protocol, '') IS NOT NULL
+          AND (l.request_origin IS NULL OR l.request_origin = 'client')
+          AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+          AND (
+              NOT has_allowlist
+              OR EXISTS (
+                  SELECT 1 FROM pulse_read.authorized_orgs AS ao
+                  WHERE ao.reader_role = session_user
+                    AND ao.organization_id = l.organization_id
+              )
+          )
+    ),
+    joined_attempts AS (
+        SELECT
+            wl.b_at,
+            wl.org_id,
+            wl.req_id,
+            wl.uid,
+            wl.m_ref,
+            wl.req_status,
+            wl.req_ttft_ms,
+            COALESCE(NULLIF(a.provider_id, ''), 'unassigned')::text AS p_ref,
+            NULLIF(a.provider_name, '')::text AS snap_p_name,
+            COALESCE(NULLIF(a.provider_key_id, ''), '')::text AS k_ref,
+            NULLIF(a.provider_key_name, '')::text AS snap_k_name,
+            COALESCE(a.attempt_kind::text, 'primary')::text AS att_kind,
+            COALESCE(a.result::text, '')::text AS att_result,
+            COALESCE(a.failure_class, '')::text AS fail_class,
+            COALESCE(a.http_status, 0)::integer AS att_http_status,
+            COALESCE(a.delivered_to_user, false) AS delivered,
+            GREATEST(COALESCE(a.latency_ms, 0), 0)::bigint AS lat_ms,
+            COALESCE(a.theoretical_cache_tokens, 0)::bigint AS theo_tok,
+            GREATEST(
+                LEAST(COALESCE(a.actual_cache_tokens, 0), COALESCE(a.theoretical_cache_tokens, 0)),
+                0
+            )::bigint AS act_tok,
+            GREATEST(COALESCE(a.cache_gap_tokens, 0), 0)::bigint AS gap_tok,
+            COALESCE(a.supplier_cost_units, 0)::numeric(38, 0) AS sup_cost,
+            COALESCE(a.platform_cost_units, 0)::numeric(38, 0) AS plat_cost
+        FROM win_logs AS wl
+        JOIN public.usage_attempts AS a
+          ON a.organization_id = wl.org_id
+         AND a.request_id = wl.req_id
+         AND a.started_at >= from_at - interval '30 minutes'
+         AND a.started_at < to_at
+        WHERE wl.req_status = 'succeeded'
+           OR a.result = 'hedge_lost'
+    ),
+    -- Single-pass classification across the 5 mutually exclusive opportunity kinds
+    opp_classified AS (
+        SELECT
+            ja.b_at,
+            CASE
+                WHEN ja.att_result = 'hedge_lost'
+                    THEN 'hedge_sunk_cost'::text
+                WHEN ja.req_status = 'succeeded'
+                     AND ja.att_result = 'failed'
+                     AND ja.att_kind <> 'hedge'
+                     AND ja.fail_class = 'TIMEOUT'
+                    THEN 'timeout_switch'::text
+                WHEN ja.req_status = 'succeeded'
+                     AND ja.att_result = 'failed'
+                     AND ja.att_kind <> 'hedge'
+                     AND ja.fail_class <> 'TIMEOUT'
+                     AND (
+                         ja.fail_class IN ('UPSTREAM_REJECTED', 'RESOURCE_NOT_FOUND')
+                         OR ja.att_http_status IN (400, 404)
+                     )
+                    THEN 'rejected_pingpong'::text
+                WHEN ja.req_status = 'succeeded'
+                     AND ja.att_result = 'failed'
+                     AND ja.att_kind <> 'hedge'
+                     AND ja.fail_class NOT IN ('TIMEOUT', 'UPSTREAM_REJECTED', 'RESOURCE_NOT_FOUND')
+                     AND ja.att_http_status NOT IN (400, 404)
+                    THEN 'serial_retry_wait'::text
+                WHEN ja.req_status = 'succeeded'
+                     AND ja.delivered = true
+                     AND ja.theo_tok >= 10000
+                    THEN 'cache_truth'::text
+                ELSE NULL::text
+            END AS opp_kind,
+            ja.m_ref,
+            ja.p_ref,
+            ja.snap_p_name,
+            ja.k_ref,
+            ja.snap_k_name,
+            CASE
+                WHEN ja.att_result = 'hedge_lost'
+                    THEN CASE
+                        WHEN ja.att_kind = 'primary' THEN 'PRIMARY_HEDGE_LOST'::text
+                        ELSE 'HEDGE_LOST'::text
+                    END
+                WHEN ja.req_status = 'succeeded'
+                     AND ja.att_result = 'failed'
+                     AND ja.att_kind <> 'hedge'
+                     AND ja.fail_class = 'TIMEOUT'
+                    THEN 'TIMEOUT'::text
+                WHEN ja.req_status = 'succeeded'
+                     AND ja.att_result = 'failed'
+                     AND ja.att_kind <> 'hedge'
+                     AND ja.fail_class <> 'TIMEOUT'
+                     AND (
+                         ja.fail_class IN ('UPSTREAM_REJECTED', 'RESOURCE_NOT_FOUND')
+                         OR ja.att_http_status IN (400, 404)
+                     )
+                    THEN CASE
+                        WHEN ja.fail_class = 'RESOURCE_NOT_FOUND' OR ja.att_http_status = 404
+                            THEN '404_RESOURCE_NOT_FOUND'::text
+                        ELSE '400_UPSTREAM_REJECTED'::text
+                    END
+                WHEN ja.req_status = 'succeeded'
+                     AND ja.att_result = 'failed'
+                     AND ja.att_kind <> 'hedge'
+                     AND ja.fail_class NOT IN ('TIMEOUT', 'UPSTREAM_REJECTED', 'RESOURCE_NOT_FOUND')
+                     AND ja.att_http_status NOT IN (400, 404)
+                    THEN COALESCE(NULLIF(ja.fail_class, ''), 'OTHER_FAIL')::text
+                WHEN ja.req_status = 'succeeded'
+                     AND ja.delivered = true
+                     AND ja.theo_tok >= 10000
+                    THEN 'CACHE_AUDIT'::text
+                ELSE NULL::text
+            END AS trig_code,
+            ja.req_id,
+            ja.uid,
+            ja.att_kind,
+            ja.delivered,
+            ja.lat_ms,
+            ja.req_ttft_ms,
+            ja.theo_tok,
+            ja.act_tok,
+            ja.gap_tok,
+            ja.sup_cost,
+            ja.plat_cost
+        FROM joined_attempts AS ja
+    ),
+    opp_grouped AS (
+        SELECT
+            oc.b_at,
+            oc.opp_kind,
+            oc.m_ref,
+            oc.p_ref,
+            max(oc.snap_p_name)::text AS snap_p_name,
+            oc.k_ref,
+            max(oc.snap_k_name)::text AS snap_k_name,
+            oc.trig_code,
+            count(DISTINCT oc.req_id)::bigint AS req_cnt,
+            count(*)::bigint AS att_cnt,
+            count(DISTINCT oc.uid)::bigint AS user_cnt,
+            COALESCE(
+                count(DISTINCT oc.req_id) FILTER (
+                    WHERE oc.opp_kind = 'cache_truth' AND oc.att_kind <> 'primary'
+                ),
+                0
+            )::bigint AS fo_req_cnt,
+            COALESCE(
+                count(DISTINCT oc.req_id) FILTER (
+                    WHERE oc.opp_kind = 'cache_truth' AND oc.gap_tok >= 50000
+                ),
+                0
+            )::bigint AS sev_tear_cnt,
+            COALESCE(
+                sum(oc.lat_ms) FILTER (WHERE oc.opp_kind <> 'cache_truth'),
+                0
+            )::bigint AS ww_ms,
+            COALESCE(max(oc.lat_ms), 0)::bigint AS mw_ms,
+            COALESCE(
+                sum(oc.req_ttft_ms) FILTER (WHERE oc.opp_kind = 'cache_truth'),
+                0
+            )::bigint AS ttft_sum_ms,
+            COALESCE(
+                sum(oc.theo_tok) FILTER (WHERE oc.opp_kind = 'cache_truth'),
+                0
+            )::bigint AS theo_sum,
+            COALESCE(
+                sum(oc.act_tok) FILTER (WHERE oc.opp_kind = 'cache_truth'),
+                0
+            )::bigint AS act_sum,
+            COALESCE(
+                sum(oc.gap_tok) FILTER (WHERE oc.opp_kind = 'cache_truth'),
+                0
+            )::bigint AS gap_sum,
+            COALESCE(
+                sum(oc.gap_tok) FILTER (
+                    WHERE oc.opp_kind = 'cache_truth' AND oc.att_kind <> 'primary'
+                ),
+                0
+            )::bigint AS fo_gap_sum,
+            COALESCE(
+                sum(oc.sup_cost) FILTER (WHERE oc.opp_kind <> 'cache_truth'),
+                0
+            )::numeric(38, 0) AS sunk_cost,
+            COALESCE(sum(oc.plat_cost), 0)::numeric(38, 0) AS plat_cost,
+            COALESCE(
+                sum(oc.sup_cost) FILTER (
+                    WHERE oc.opp_kind = 'cache_truth' AND oc.delivered = true
+                ),
+                0
+            )::numeric(38, 0) AS deliv_cost
+        FROM opp_classified AS oc
+        WHERE oc.opp_kind IS NOT NULL
+        GROUP BY oc.b_at, oc.opp_kind, oc.m_ref, oc.p_ref, oc.k_ref, oc.trig_code
+    ),
+    provider_names AS (
+        SELECT
+            p.id::text AS p_ref,
+            max(NULLIF(p.name, ''))::text AS p_name
+        FROM public.providers AS p
+        WHERE (
+            NOT has_allowlist
+            OR EXISTS (
+                SELECT 1 FROM pulse_read.authorized_orgs AS ao
+                WHERE ao.reader_role = session_user
+                  AND ao.organization_id = p.organization_id
+            )
+        )
+        GROUP BY p.id
+    ),
+    key_names AS (
+        SELECT
+            pk.id::text AS k_ref,
+            max(NULLIF(pk.name, ''))::text AS k_name
+        FROM public.provider_keys AS pk
+        WHERE (
+            NOT has_allowlist
+            OR EXISTS (
+                SELECT 1 FROM pulse_read.authorized_orgs AS ao
+                WHERE ao.reader_role = session_user
+                  AND ao.organization_id = pk.organization_id
+            )
+        )
+        GROUP BY pk.id
+    ),
+    opp_resolved AS (
+        SELECT
+            og.b_at,
+            og.opp_kind,
+            og.m_ref,
+            og.p_ref,
+            COALESCE(NULLIF(pn.p_name, ''), NULLIF(og.snap_p_name, ''), og.p_ref)::text AS p_name,
+            og.k_ref,
+            COALESCE(NULLIF(kn.k_name, ''), NULLIF(og.snap_k_name, ''), og.k_ref)::text AS k_name,
+            og.trig_code,
+            og.req_cnt,
+            og.att_cnt,
+            og.user_cnt,
+            og.fo_req_cnt,
+            og.sev_tear_cnt,
+            og.ww_ms,
+            og.mw_ms,
+            og.ttft_sum_ms,
+            og.theo_sum,
+            og.act_sum,
+            og.gap_sum,
+            og.fo_gap_sum,
+            og.sunk_cost,
+            og.plat_cost,
+            og.deliv_cost
+        FROM opp_grouped AS og
+        LEFT JOIN provider_names AS pn ON pn.p_ref = og.p_ref
+        LEFT JOIN key_names AS kn ON kn.k_ref = og.k_ref
+    ),
+    -- Per-request fold first for delivered_cost_anchor so requests, prior_fail_ms,
+    -- and delivered_supplier_cost are never double-counted across multi-attempt rows.
+    anchor_att_per_req AS (
+        SELECT
+            ja.org_id,
+            ja.req_id,
+            count(*)::bigint AS req_atts,
+            count(*) FILTER (
+                WHERE ja.att_result = 'failed' AND ja.att_kind <> 'hedge'
+            )::bigint AS prior_fail_cnt,
+            COALESCE(
+                sum(ja.lat_ms) FILTER (
+                    WHERE ja.att_result = 'failed' AND ja.att_kind <> 'hedge'
+                ),
+                0
+            )::bigint AS prior_fail_ms,
+            COALESCE(sum(ja.plat_cost), 0)::numeric(38, 0) AS req_plat_cost,
+            COALESCE(
+                sum(ja.sup_cost) FILTER (WHERE ja.delivered = true),
+                0
+            )::numeric(38, 0) AS req_deliv_cost
+        FROM joined_attempts AS ja
+        WHERE ja.req_status = 'succeeded'
+        GROUP BY ja.org_id, ja.req_id
+    ),
+    anchor_per_user AS (
+        SELECT
+            wl.b_at,
+            wl.uid,
+            count(*)::bigint AS reqs,
+            COALESCE(sum(COALESCE(ar.req_atts, 0)), 0)::bigint AS atts,
+            count(*) FILTER (WHERE COALESCE(ar.prior_fail_cnt, 0) > 0)::bigint AS fo_reqs,
+            COALESCE(sum(COALESCE(ar.prior_fail_ms, 0)), 0)::bigint AS ww_ms,
+            COALESCE(max(COALESCE(ar.prior_fail_ms, 0)), 0)::bigint AS mw_ms,
+            COALESCE(sum(COALESCE(ar.req_plat_cost, 0)), 0)::numeric(38, 0) AS plat_cost,
+            COALESCE(sum(COALESCE(ar.req_deliv_cost, 0)), 0)::numeric(38, 0) AS deliv_cost
+        FROM win_logs AS wl
+        LEFT JOIN anchor_att_per_req AS ar
+          ON ar.org_id = wl.org_id
+         AND ar.req_id = wl.req_id
+        WHERE wl.req_status = 'succeeded'
+        GROUP BY wl.b_at, wl.uid
+    ),
+    anchor_agg AS (
+        SELECT
+            apu.b_at,
+            'delivered_cost_anchor'::text AS opp_kind,
+            '_all'::text AS m_ref,
+            '_all'::text AS p_ref,
+            '_all'::text AS p_name,
+            '_all'::text AS k_ref,
+            '_all'::text AS k_name,
+            'PRIMARY_DELIVERED'::text AS trig_code,
+            COALESCE(sum(apu.reqs), 0)::bigint AS req_cnt,
+            COALESCE(sum(apu.atts), 0)::bigint AS att_cnt,
+            count(*) FILTER (WHERE apu.uid IS NOT NULL AND apu.fo_reqs > 0)::bigint AS user_cnt,
+            COALESCE(sum(apu.fo_reqs), 0)::bigint AS fo_req_cnt,
+            0::bigint AS sev_tear_cnt,
+            COALESCE(sum(apu.ww_ms), 0)::bigint AS ww_ms,
+            COALESCE(max(apu.mw_ms), 0)::bigint AS mw_ms,
+            0::bigint AS ttft_sum_ms,
+            0::bigint AS theo_sum,
+            0::bigint AS act_sum,
+            0::bigint AS gap_sum,
+            0::bigint AS fo_gap_sum,
+            0::numeric(38, 0) AS sunk_cost,
+            COALESCE(sum(apu.plat_cost), 0)::numeric(38, 0) AS plat_cost,
+            COALESCE(sum(apu.deliv_cost), 0)::numeric(38, 0) AS deliv_cost
+        FROM anchor_per_user AS apu
+        GROUP BY apu.b_at
+    )
+    SELECT
+        r.b_at         AS bucket_at,
+        r.opp_kind     AS kind,
+        r.m_ref        AS model_ref,
+        r.p_ref        AS provider_ref,
+        r.p_name       AS provider_name,
+        r.k_ref        AS key_ref,
+        r.k_name       AS key_name,
+        r.trig_code    AS trigger_code,
+        r.req_cnt      AS requests,
+        r.att_cnt      AS attempts,
+        r.user_cnt     AS affected_users,
+        r.fo_req_cnt   AS failover_requests,
+        r.sev_tear_cnt AS severe_tear_requests,
+        r.ww_ms        AS wasted_wait_ms,
+        r.mw_ms        AS max_wait_ms,
+        r.ttft_sum_ms  AS sum_ttft_ms,
+        r.theo_sum     AS theoretical_cache_tokens,
+        r.act_sum      AS actual_cache_tokens,
+        r.gap_sum      AS cache_gap_tokens,
+        r.fo_gap_sum   AS failover_gap_tokens,
+        r.sunk_cost    AS sunk_cost_units,
+        r.plat_cost    AS platform_cost_units,
+        r.deliv_cost   AS delivered_cost_units
+    FROM opp_resolved AS r
+
+    UNION ALL
+
+    SELECT
+        aa.b_at         AS bucket_at,
+        aa.opp_kind     AS kind,
+        aa.m_ref        AS model_ref,
+        aa.p_ref        AS provider_ref,
+        aa.p_name       AS provider_name,
+        aa.k_ref        AS key_ref,
+        aa.k_name       AS key_name,
+        aa.trig_code    AS trigger_code,
+        aa.req_cnt      AS requests,
+        aa.att_cnt      AS attempts,
+        aa.user_cnt     AS affected_users,
+        aa.fo_req_cnt   AS failover_requests,
+        aa.sev_tear_cnt AS severe_tear_requests,
+        aa.ww_ms        AS wasted_wait_ms,
+        aa.mw_ms        AS max_wait_ms,
+        aa.ttft_sum_ms  AS sum_ttft_ms,
+        aa.theo_sum     AS theoretical_cache_tokens,
+        aa.act_sum      AS actual_cache_tokens,
+        aa.gap_sum      AS cache_gap_tokens,
+        aa.fo_gap_sum   AS failover_gap_tokens,
+        aa.sunk_cost    AS sunk_cost_units,
+        aa.plat_cost    AS platform_cost_units,
+        aa.deliv_cost   AS delivered_cost_units
+    FROM anchor_agg AS aa;
+END;
+$$;
+
+-- =============================================================================
+-- 10. pulse_read.request_attempts_v1(p_request_id, p_started_at)
+--     Zero-PII single-request attempt waterfall drilldown (exact 46 columns,
+--     partition-pruned to [p_started_at - 5m, p_started_at + 2h), LIMIT 30).
+--     NEVER returns error_message, upstream_error_body, user_email, user_name, ip.
+-- =============================================================================
+CREATE OR REPLACE FUNCTION pulse_read.request_attempts_v1(
+    p_request_id text,
+    p_started_at timestamptz
+)
+RETURNS TABLE (
+    req_started_at               timestamptz,
+    req_completed_at             timestamptz,
+    req_duration_ms              integer,
+    req_ttft_ms                  integer,
+    req_ttfb_ms                  integer,
+    req_status                   text,
+    req_http_status              integer,
+    client_id                    text,
+    client_session_id            text,
+    requested_model              text,
+    final_model                  text,
+    req_cache_read_tokens        bigint,
+    req_cache_theoretical_tokens bigint,
+    req_cache_hit_ratio_ppm      integer,
+    req_cost_units               numeric(38, 0),
+    user_ref                     text,
+    attempt_no                   integer,
+    attempt_index                integer,
+    attempt_kind                 text,
+    provider_ref                 text,
+    provider_name                text,
+    key_ref                      text,
+    key_name                     text,
+    endpoint_name                text,
+    result                       text,
+    failure_class                text,
+    http_status                  integer,
+    upstream_error_kind          text,
+    completion_status            text,
+    health_outcome               text,
+    next_action                  text,
+    route_reason                 text,
+    attempt_started_at           timestamptz,
+    first_content_at             timestamptz,
+    attempt_finished_at          timestamptz,
+    latency_ms                   integer,
+    attempt_ttft_ms              integer,
+    attempt_ttfb_ms              integer,
+    tps_milli                    integer,
+    delivered_to_user            boolean,
+    bill_to_user                 boolean,
+    theoretical_cache_tokens     bigint,
+    actual_cache_tokens          bigint,
+    cache_gap_tokens             bigint,
+    supplier_cost_units          numeric(38, 0),
+    platform_cost_units          numeric(38, 0)
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+SET work_mem = '8MB'
+AS $$
+DECLARE
+    has_allowlist boolean;
+    v_request_id  text;
+BEGIN
+    v_request_id := btrim(COALESCE(p_request_id, ''));
+    IF v_request_id = ''
+       OR p_started_at IS NULL
+       OR p_started_at < statement_timestamp() - interval '35 days'
+       OR p_started_at > statement_timestamp() + interval '5 minutes'
+    THEN
+        RAISE EXCEPTION 'invalid request attempt lookup (% @ %)', p_request_id, p_started_at
+            USING ERRCODE = '22023';
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1 FROM pulse_read.authorized_orgs WHERE reader_role = session_user
+    ) INTO has_allowlist;
+
+    RETURN QUERY
+    WITH target_req AS (
+        SELECT
+            l.organization_id,
+            l.request_id,
+            l.started_at,
+            l.completed_at,
+            COALESCE(l.duration_ms, 0)::integer AS dur_ms,
+            COALESCE(l.ttft_ms, 0)::integer AS r_ttft_ms,
+            COALESCE(l.ttfb_ms, 0)::integer AS r_ttfb_ms,
+            COALESCE(l.status::text, '')::text AS r_status,
+            COALESCE(l.http_status, 0)::integer AS r_http_status,
+            COALESCE(l.client_id, '')::text AS r_client_id,
+            COALESCE(l.client_session_id, '')::text AS r_client_session_id,
+            COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown')::text AS r_requested_model,
+            COALESCE(l.final_model, '')::text AS r_final_model,
+            COALESCE(l.cache_read_tokens, 0)::bigint AS r_cache_read_tok,
+            COALESCE(l.cache_theoretical_tokens, 0)::bigint AS r_cache_theo_tok,
+            COALESCE(l.cache_hit_ratio_ppm, 0)::integer AS r_cache_ppm,
+            COALESCE(l.cost_units, 0)::numeric(38, 0) AS r_cost_units,
+            CASE
+                WHEN NULLIF(l.user_id, '') IS NOT NULL
+                    THEN ('u_' || substr(md5(l.user_id), 1, 8))::text
+                ELSE ''::text
+            END AS r_user_ref
+        FROM public.usage_logs AS l
+        WHERE l.request_id = v_request_id
+          AND l.started_at >= p_started_at - interval '5 minutes'
+          AND l.started_at < p_started_at + interval '2 hours'
+          AND NULLIF(l.in_protocol, '') IS NOT NULL
+          AND (l.request_origin IS NULL OR l.request_origin = 'client')
+          AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+          AND (
+              NOT has_allowlist
+              OR EXISTS (
+                  SELECT 1 FROM pulse_read.authorized_orgs AS ao
+                  WHERE ao.reader_role = session_user
+                    AND ao.organization_id = l.organization_id
+              )
+          )
+        ORDER BY l.started_at DESC
+        LIMIT 1
+    )
+    SELECT
+        tr.started_at                                                                     AS req_started_at,
+        tr.completed_at                                                                   AS req_completed_at,
+        tr.dur_ms                                                                         AS req_duration_ms,
+        tr.r_ttft_ms                                                                      AS req_ttft_ms,
+        tr.r_ttfb_ms                                                                      AS req_ttfb_ms,
+        tr.r_status                                                                       AS req_status,
+        tr.r_http_status                                                                  AS req_http_status,
+        tr.r_client_id                                                                    AS client_id,
+        tr.r_client_session_id                                                            AS client_session_id,
+        tr.r_requested_model                                                              AS requested_model,
+        tr.r_final_model                                                                  AS final_model,
+        tr.r_cache_read_tok                                                               AS req_cache_read_tokens,
+        tr.r_cache_theo_tok                                                               AS req_cache_theoretical_tokens,
+        tr.r_cache_ppm                                                                    AS req_cache_hit_ratio_ppm,
+        tr.r_cost_units                                                                   AS req_cost_units,
+        tr.r_user_ref                                                                     AS user_ref,
+        COALESCE(a.attempt_no, 0)::integer                                                AS attempt_no,
+        COALESCE(a.attempt_index, a.attempt_no, 0)::integer                               AS attempt_index,
+        COALESCE(a.attempt_kind::text, 'primary')::text                                   AS attempt_kind,
+        COALESCE(NULLIF(a.provider_id, ''), 'unassigned')::text                           AS provider_ref,
+        COALESCE(
+            NULLIF(p.name, ''),
+            NULLIF(a.provider_name, ''),
+            NULLIF(a.provider_id, ''),
+            'unassigned'
+        )::text                                                                           AS provider_name,
+        COALESCE(NULLIF(a.provider_key_id, ''), '')::text                                 AS key_ref,
+        COALESCE(
+            NULLIF(pk.name, ''),
+            NULLIF(a.provider_key_name, ''),
+            NULLIF(a.provider_key_id, ''),
+            ''
+        )::text                                                                           AS key_name,
+        COALESCE(a.endpoint_name, '')::text                                               AS endpoint_name,
+        COALESCE(a.result::text, '')::text                                                AS result,
+        COALESCE(a.failure_class, '')::text                                               AS failure_class,
+        COALESCE(a.http_status, 0)::integer                                               AS http_status,
+        COALESCE(a.upstream_error_kind, '')::text                                         AS upstream_error_kind,
+        COALESCE(a.completion_status, '')::text                                           AS completion_status,
+        COALESCE(a.health_outcome::text, '')::text                                        AS health_outcome,
+        COALESCE(a.next_action::text, '')::text                                           AS next_action,
+        COALESCE(a.route_reason, '')::text                                                AS route_reason,
+        a.started_at                                                                      AS attempt_started_at,
+        a.first_content_at                                                                AS first_content_at,
+        a.finished_at                                                                     AS attempt_finished_at,
+        GREATEST(COALESCE(a.latency_ms, 0), 0)::integer                                   AS latency_ms,
+        COALESCE(a.ttft_ms, 0)::integer                                                   AS attempt_ttft_ms,
+        COALESCE(a.ttfb_ms, 0)::integer                                                   AS attempt_ttfb_ms,
+        COALESCE(a.tps_milli, 0)::integer                                                 AS tps_milli,
+        COALESCE(a.delivered_to_user, false)                                              AS delivered_to_user,
+        COALESCE(a.bill_to_user, false)                                                   AS bill_to_user,
+        COALESCE(a.theoretical_cache_tokens, 0)::bigint                                   AS theoretical_cache_tokens,
+        GREATEST(COALESCE(a.actual_cache_tokens, 0), 0)::bigint                           AS actual_cache_tokens,
+        GREATEST(COALESCE(a.cache_gap_tokens, 0), 0)::bigint                              AS cache_gap_tokens,
+        COALESCE(a.supplier_cost_units, 0)::numeric(38, 0)                                AS supplier_cost_units,
+        COALESCE(a.platform_cost_units, 0)::numeric(38, 0)                                AS platform_cost_units
+    FROM target_req AS tr
+    JOIN public.usage_attempts AS a
+      ON a.organization_id = tr.organization_id
+     AND a.request_id = tr.request_id
+     AND a.started_at >= p_started_at - interval '5 minutes'
+     AND a.started_at < p_started_at + interval '2 hours'
+    LEFT JOIN public.providers AS p
+      ON p.id = a.provider_id
+     AND p.organization_id = a.organization_id
+    LEFT JOIN public.provider_keys AS pk
+      ON pk.id = a.provider_key_id
+     AND pk.organization_id = a.organization_id
+    ORDER BY a.attempt_no ASC, COALESCE(a.attempt_index, a.attempt_no, 0) ASC
+    LIMIT 30;
+END;
+$$;
+
+-- =============================================================================
+-- 11. pulse_read.sample_opportunity_sessions_v1(
+--         from_at, to_at, p_kind, p_model, p_provider, p_key, p_sort, p_limit)
+--     Zero-PII drilldown returning opportunity-bearing sessions enriched with
+--     wasted_wait_ms, cache_gap_tokens, sunk_cost_units, key_name, attempt_total.
+--     Phase 1 selects a tightly bounded candidate set (<= 250 request_ids) using
+--     kind-specific partition-pruned predicates; Phase 2 runs a single shared
+--     B-Tree enrichment query over (organization_id, request_id, started_at).
+-- =============================================================================
+CREATE OR REPLACE FUNCTION pulse_read.sample_opportunity_sessions_v1(
+    from_at    timestamptz,
+    to_at      timestamptz,
+    p_kind     text DEFAULT '',
+    p_model    text DEFAULT '',
+    p_provider text DEFAULT '',
+    p_key      text DEFAULT '',
+    p_sort     text DEFAULT 'waste',
+    p_limit    integer DEFAULT 20
+)
+RETURNS TABLE (
+    started_at          timestamptz,
+    request_id          text,
+    client_session_id   text,
+    client_id           text,
+    model_ref           text,
+    final_model         text,
+    provider_ref        text,
+    provider_name       text,
+    status              text,
+    http_status         integer,
+    error_category      text,
+    ttft_ms             integer,
+    duration_ms         integer,
+    attempt_count       integer,
+    reasoning_tokens    bigint,
+    cache_hit_ratio_ppm integer,
+    cost_units          numeric(38, 0),
+    user_ref            text,
+    wasted_wait_ms      integer,
+    cache_gap_tokens    bigint,
+    sunk_cost_units     numeric(38, 0),
+    key_name            text,
+    attempt_total       integer
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+SET work_mem = '8MB'
+AS $$
+DECLARE
+    has_allowlist boolean;
+    v_limit       integer;
+    v_kind        text;
+    v_model       text;
+    v_provider    text;
+    v_key         text;
+    v_sort        text;
+    v_org_ids     text[];
+    v_req_ids     text[];
+BEGIN
+    IF from_at IS NULL OR to_at IS NULL
+       OR to_at <= from_at
+       OR (to_at - from_at) > interval '7 days'
+       OR to_at > statement_timestamp() + interval '5 seconds'
+       OR from_at < statement_timestamp() - interval '35 days'
+    THEN
+        RAISE EXCEPTION 'invalid opportunity sample window [%, %)', from_at, to_at
+            USING ERRCODE = '22023';
+    END IF;
+
+    v_limit    := LEAST(GREATEST(COALESCE(p_limit, 20), 1), 30);
+    v_kind     := lower(btrim(COALESCE(p_kind, '')));
+    IF v_kind = 'all' THEN
+        v_kind := '';
+    END IF;
+    IF v_kind NOT IN ('', 'cache_truth', 'timeout_switch', 'rejected_pingpong', 'serial_retry_wait', 'hedge_sunk_cost') THEN
+        RAISE EXCEPTION 'invalid opportunity kind %', p_kind
+            USING ERRCODE = '22023';
+    END IF;
+
+    v_model    := btrim(COALESCE(p_model, ''));
+    v_provider := btrim(COALESCE(p_provider, ''));
+    v_key      := btrim(COALESCE(p_key, ''));
+    v_sort     := lower(btrim(COALESCE(p_sort, '')));
+    IF v_sort = '' THEN
+        v_sort := CASE v_kind
+            WHEN 'cache_truth'     THEN 'cache_gap'
+            WHEN 'hedge_sunk_cost' THEN 'cost'
+            ELSE 'waste'
+        END;
+    END IF;
+    IF v_sort NOT IN ('recent', 'waste', 'cache_gap', 'cost') THEN
+        v_sort := 'recent';
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1 FROM pulse_read.authorized_orgs WHERE reader_role = session_user
+    ) INTO has_allowlist;
+
+    -- -------------------------------------------------------------------------
+    -- Phase 1: Kind-specialized bounded candidate collection (pure read-only)
+    -- -------------------------------------------------------------------------
+    IF v_kind = 'cache_truth' THEN
+        SELECT
+            array_agg(c.org_id ORDER BY c.org_id, c.req_id),
+            array_agg(c.req_id ORDER BY c.org_id, c.req_id)
+        INTO v_org_ids, v_req_ids
+        FROM (
+            SELECT
+                l.organization_id::text AS org_id,
+                l.request_id::text      AS req_id
+            FROM public.usage_logs AS l
+            WHERE l.started_at >= from_at
+              AND l.started_at < to_at
+              AND NULLIF(l.in_protocol, '') IS NOT NULL
+              AND (l.request_origin IS NULL OR l.request_origin = 'client')
+              AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+              AND l.status = 'succeeded'
+              AND COALESCE(l.cache_theoretical_tokens, 0) >= 10000
+              AND (
+                  v_model = ''
+                  OR COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown') = v_model
+              )
+              AND (v_provider = '' OR l.provider_id = v_provider)
+              AND (v_key = '' OR l.provider_key_id = v_key)
+              AND (
+                  NOT has_allowlist
+                  OR EXISTS (
+                      SELECT 1 FROM pulse_read.authorized_orgs AS ao
+                      WHERE ao.reader_role = session_user
+                        AND ao.organization_id = l.organization_id
+                  )
+              )
+            ORDER BY
+                CASE
+                    WHEN v_sort = 'cache_gap'
+                        THEN GREATEST(COALESCE(l.cache_theoretical_tokens, 0) - COALESCE(l.cache_read_tokens, 0), 0)
+                    WHEN v_sort = 'cost'
+                        THEN COALESCE(l.cost_units, 0)
+                    WHEN v_sort = 'waste'
+                        THEN COALESCE(l.duration_ms, 0)::bigint
+                    ELSE 0::bigint
+                END DESC,
+                CASE WHEN v_sort = 'cache_gap' THEN COALESCE(l.cache_theoretical_tokens, 0) ELSE 0::bigint END DESC,
+                l.started_at DESC
+            LIMIT 200
+        ) AS c;
+
+    ELSIF v_kind IN ('timeout_switch', 'rejected_pingpong', 'serial_retry_wait') AND v_key <> '' THEN
+        -- Uses (organization_id, provider_key_id, started_at) on usage_attempts, then
+        -- probes usage_logs via (organization_id, request_id, started_at) to confirm succeeded.
+        SELECT
+            array_agg(c.org_id ORDER BY c.org_id, c.req_id),
+            array_agg(c.req_id ORDER BY c.org_id, c.req_id)
+        INTO v_org_ids, v_req_ids
+        FROM (
+            SELECT
+                l.organization_id::text AS org_id,
+                l.request_id::text      AS req_id
+            FROM (
+                SELECT
+                    a.organization_id AS org_id,
+                    a.request_id      AS req_id,
+                    COALESCE(sum(GREATEST(COALESCE(a.latency_ms, 0), 0)), 0)::bigint AS kind_wait_ms,
+                    COALESCE(sum(COALESCE(a.supplier_cost_units, 0)), 0)::numeric(38, 0) AS kind_sunk_cost
+                FROM public.usage_attempts AS a
+                WHERE a.started_at >= from_at
+                  AND a.started_at < to_at + interval '2 hours'
+                  AND a.provider_key_id = v_key
+                  AND a.result = 'failed'
+                  AND COALESCE(a.attempt_kind::text, 'primary') <> 'hedge'
+                  AND (a.request_origin IS NULL OR a.request_origin = 'client')
+                  AND (v_provider = '' OR a.provider_id = v_provider)
+                  AND (
+                      v_model = ''
+                      OR a.requested_model IS NULL
+                      OR COALESCE(NULLIF(a.requested_model, ''), NULLIF(a.final_model, ''), NULLIF(a.model_id, ''), NULLIF(a.upstream_model, ''), 'unknown') = v_model
+                  )
+                  AND (
+                      (v_kind = 'timeout_switch' AND COALESCE(a.failure_class, '') = 'TIMEOUT')
+                      OR (
+                          v_kind = 'rejected_pingpong'
+                          AND COALESCE(a.failure_class, '') <> 'TIMEOUT'
+                          AND (
+                              COALESCE(a.failure_class, '') IN ('UPSTREAM_REJECTED', 'RESOURCE_NOT_FOUND')
+                              OR COALESCE(a.http_status, 0) IN (400, 404)
+                          )
+                      )
+                      OR (
+                          v_kind = 'serial_retry_wait'
+                          AND COALESCE(a.failure_class, '') NOT IN ('TIMEOUT', 'UPSTREAM_REJECTED', 'RESOURCE_NOT_FOUND')
+                          AND COALESCE(a.http_status, 0) NOT IN (400, 404)
+                      )
+                  )
+                  AND (
+                      NOT has_allowlist
+                      OR EXISTS (
+                          SELECT 1 FROM pulse_read.authorized_orgs AS ao
+                          WHERE ao.reader_role = session_user
+                            AND ao.organization_id = a.organization_id
+                      )
+                  )
+                GROUP BY a.organization_id, a.request_id
+                ORDER BY
+                    bool_or(
+                        COALESCE(a.is_retry_attempt, false)
+                        OR COALESCE(a.next_action::text, '') IN ('retry', 'failover')
+                    ) DESC,
+                    CASE WHEN v_sort = 'waste' THEN COALESCE(sum(GREATEST(COALESCE(a.latency_ms, 0), 0)), 0) ELSE 0::bigint END DESC,
+                    CASE WHEN v_sort = 'cost'  THEN COALESCE(sum(COALESCE(a.supplier_cost_units, 0)), 0) ELSE 0::numeric END DESC,
+                    min(a.started_at) DESC
+                LIMIT 800
+            ) AS ma
+            JOIN public.usage_logs AS l
+              ON l.organization_id = ma.org_id
+             AND l.request_id = ma.req_id
+             AND l.started_at >= from_at
+             AND l.started_at < to_at
+            WHERE l.status = 'succeeded'
+              AND NULLIF(l.in_protocol, '') IS NOT NULL
+              AND (l.request_origin IS NULL OR l.request_origin = 'client')
+              AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+              AND (
+                  v_model = ''
+                  OR COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown') = v_model
+              )
+            ORDER BY
+                CASE
+                    WHEN v_sort = 'waste'     THEN ma.kind_wait_ms
+                    WHEN v_sort = 'cache_gap' THEN GREATEST(COALESCE(l.cache_theoretical_tokens, 0) - COALESCE(l.cache_read_tokens, 0), 0)
+                    ELSE 0::bigint
+                END DESC,
+                CASE WHEN v_sort = 'cost' THEN ma.kind_sunk_cost ELSE 0::numeric(38, 0) END DESC,
+                l.started_at DESC
+            LIMIT 150
+        ) AS c;
+
+    ELSIF v_kind IN ('timeout_switch', 'rejected_pingpong', 'serial_retry_wait') THEN
+        -- Pre-filter usage_logs on status='succeeded' AND (decisive_attempt_no > 1 OR
+        -- attempt_provider_count > 1) before probing usage_attempts via EXISTS.
+        SELECT
+            array_agg(c.org_id ORDER BY c.org_id, c.req_id),
+            array_agg(c.req_id ORDER BY c.org_id, c.req_id)
+        INTO v_org_ids, v_req_ids
+        FROM (
+            SELECT cl.org_id, cl.req_id
+            FROM (
+                SELECT
+                    l.organization_id::text AS org_id,
+                    l.request_id::text      AS req_id,
+                    l.started_at            AS l_started_at
+                FROM public.usage_logs AS l
+                WHERE l.started_at >= from_at
+                  AND l.started_at < to_at
+                  AND NULLIF(l.in_protocol, '') IS NOT NULL
+                  AND (l.request_origin IS NULL OR l.request_origin = 'client')
+                  AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+                  AND l.status = 'succeeded'
+                  AND (l.decisive_attempt_no > 1 OR l.attempt_provider_count > 1)
+                  AND (
+                      v_model = ''
+                      OR COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown') = v_model
+                  )
+                  AND (
+                      NOT has_allowlist
+                      OR EXISTS (
+                          SELECT 1 FROM pulse_read.authorized_orgs AS ao
+                          WHERE ao.reader_role = session_user
+                            AND ao.organization_id = l.organization_id
+                      )
+                  )
+                ORDER BY
+                    CASE
+                        WHEN v_sort = 'waste'     THEN COALESCE(l.duration_ms, 0)::bigint
+                        WHEN v_sort = 'cache_gap' THEN GREATEST(COALESCE(l.cache_theoretical_tokens, 0) - COALESCE(l.cache_read_tokens, 0), 0)
+                        WHEN v_sort = 'cost'      THEN COALESCE(l.cost_units, 0)
+                        ELSE 0::bigint
+                    END DESC,
+                    l.started_at DESC
+                LIMIT 1500
+            ) AS cl
+            WHERE EXISTS (
+                SELECT 1
+                FROM public.usage_attempts AS a
+                WHERE a.organization_id = cl.org_id
+                  AND a.request_id = cl.req_id
+                  AND a.started_at >= from_at - interval '1 minute'
+                  AND a.started_at < to_at + interval '2 hours'
+                  AND a.started_at >= cl.l_started_at - interval '1 minute'
+                  AND a.started_at < cl.l_started_at + interval '2 hours'
+                  AND a.result = 'failed'
+                  AND COALESCE(a.attempt_kind::text, 'primary') <> 'hedge'
+                  AND (v_provider = '' OR a.provider_id = v_provider)
+                  AND (
+                      (v_kind = 'timeout_switch' AND COALESCE(a.failure_class, '') = 'TIMEOUT')
+                      OR (
+                          v_kind = 'rejected_pingpong'
+                          AND COALESCE(a.failure_class, '') <> 'TIMEOUT'
+                          AND (
+                              COALESCE(a.failure_class, '') IN ('UPSTREAM_REJECTED', 'RESOURCE_NOT_FOUND')
+                              OR COALESCE(a.http_status, 0) IN (400, 404)
+                          )
+                      )
+                      OR (
+                          v_kind = 'serial_retry_wait'
+                          AND COALESCE(a.failure_class, '') NOT IN ('TIMEOUT', 'UPSTREAM_REJECTED', 'RESOURCE_NOT_FOUND')
+                          AND COALESCE(a.http_status, 0) NOT IN (400, 404)
+                      )
+                  )
+            )
+            LIMIT 150
+        ) AS c;
+
+    ELSIF v_kind = 'hedge_sunk_cost' THEN
+        -- Partition-pruned bounded scan on usage_attempts WHERE result='hedge_lost'
+        -- (does NOT require decisive_attempt_no > 1 because primary can win the hedge race).
+        SELECT
+            array_agg(c.org_id ORDER BY c.org_id, c.req_id),
+            array_agg(c.req_id ORDER BY c.org_id, c.req_id)
+        INTO v_org_ids, v_req_ids
+        FROM (
+            SELECT
+                a.organization_id::text AS org_id,
+                a.request_id::text      AS req_id
+            FROM public.usage_attempts AS a
+            WHERE a.started_at >= from_at
+              AND a.started_at < to_at + interval '30 minutes'
+              AND a.result = 'hedge_lost'
+              AND (a.request_origin IS NULL OR a.request_origin = 'client')
+              AND (v_provider = '' OR a.provider_id = v_provider)
+              AND (v_key = '' OR a.provider_key_id = v_key)
+              AND (
+                  v_model = ''
+                  OR a.requested_model IS NULL
+                  OR COALESCE(NULLIF(a.requested_model, ''), NULLIF(a.final_model, ''), NULLIF(a.model_id, ''), NULLIF(a.upstream_model, ''), 'unknown') = v_model
+              )
+              AND (
+                  NOT has_allowlist
+                  OR EXISTS (
+                      SELECT 1 FROM pulse_read.authorized_orgs AS ao
+                      WHERE ao.reader_role = session_user
+                        AND ao.organization_id = a.organization_id
+                  )
+              )
+            GROUP BY a.organization_id, a.request_id
+            ORDER BY
+                CASE WHEN v_sort = 'cost'  THEN COALESCE(sum(COALESCE(a.supplier_cost_units, 0)), 0) ELSE 0::numeric END DESC,
+                CASE WHEN v_sort = 'waste' THEN COALESCE(sum(GREATEST(COALESCE(a.latency_ms, 0), 0)), 0) ELSE 0::bigint END DESC,
+                max(a.started_at) DESC
+            LIMIT 250
+        ) AS c;
+
+    ELSE
+        -- v_kind = '' (all opportunities combined, tightly bounded union)
+        SELECT
+            array_agg(c.org_id ORDER BY c.org_id, c.req_id),
+            array_agg(c.req_id ORDER BY c.org_id, c.req_id)
+        INTO v_org_ids, v_req_ids
+        FROM (
+            SELECT lc.org_id, lc.req_id
+            FROM (
+                SELECT
+                    l.organization_id::text AS org_id,
+                    l.request_id::text      AS req_id
+                FROM public.usage_logs AS l
+                WHERE l.started_at >= from_at
+                  AND l.started_at < to_at
+                  AND NULLIF(l.in_protocol, '') IS NOT NULL
+                  AND (l.request_origin IS NULL OR l.request_origin = 'client')
+                  AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+                  AND l.status = 'succeeded'
+                  AND (
+                      l.decisive_attempt_no > 1
+                      OR l.attempt_provider_count > 1
+                      OR (
+                          COALESCE(l.cache_theoretical_tokens, 0) >= 10000
+                          AND GREATEST(COALESCE(l.cache_theoretical_tokens, 0) - COALESCE(l.cache_read_tokens, 0), 0) >= 10000
+                      )
+                  )
+                  AND (
+                      v_model = ''
+                      OR COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown') = v_model
+                  )
+                  AND (
+                      v_provider = ''
+                      OR l.provider_id = v_provider
+                      OR l.decisive_attempt_no > 1
+                      OR l.attempt_provider_count > 1
+                  )
+                  AND (
+                      v_key = ''
+                      OR l.provider_key_id = v_key
+                      OR l.decisive_attempt_no > 1
+                      OR l.attempt_provider_count > 1
+                  )
+                  AND (
+                      NOT has_allowlist
+                      OR EXISTS (
+                          SELECT 1 FROM pulse_read.authorized_orgs AS ao
+                          WHERE ao.reader_role = session_user
+                            AND ao.organization_id = l.organization_id
+                      )
+                  )
+                ORDER BY
+                    CASE
+                        WHEN v_sort = 'waste'     THEN COALESCE(l.duration_ms, 0)::bigint
+                        WHEN v_sort = 'cache_gap' THEN GREATEST(COALESCE(l.cache_theoretical_tokens, 0) - COALESCE(l.cache_read_tokens, 0), 0)
+                        WHEN v_sort = 'cost'      THEN COALESCE(l.cost_units, 0)
+                        ELSE 0::bigint
+                    END DESC,
+                    l.started_at DESC
+                LIMIT 200
+            ) AS lc
+
+            UNION
+
+            SELECT hc.org_id, hc.req_id
+            FROM (
+                SELECT
+                    a.organization_id::text AS org_id,
+                    a.request_id::text      AS req_id
+                FROM public.usage_attempts AS a
+                WHERE a.started_at >= from_at
+                  AND a.started_at < to_at + interval '30 minutes'
+                  AND a.result = 'hedge_lost'
+                  AND (a.request_origin IS NULL OR a.request_origin = 'client')
+                  AND (v_provider = '' OR a.provider_id = v_provider)
+                  AND (v_key = '' OR a.provider_key_id = v_key)
+                  AND (
+                      v_model = ''
+                      OR a.requested_model IS NULL
+                      OR COALESCE(NULLIF(a.requested_model, ''), NULLIF(a.final_model, ''), NULLIF(a.model_id, ''), NULLIF(a.upstream_model, ''), 'unknown') = v_model
+                  )
+                  AND (
+                      NOT has_allowlist
+                      OR EXISTS (
+                          SELECT 1 FROM pulse_read.authorized_orgs AS ao
+                          WHERE ao.reader_role = session_user
+                            AND ao.organization_id = a.organization_id
+                      )
+                  )
+                GROUP BY a.organization_id, a.request_id
+                ORDER BY
+                    CASE WHEN v_sort = 'cost' THEN COALESCE(sum(COALESCE(a.supplier_cost_units, 0)), 0) ELSE 0::numeric END DESC,
+                    max(a.started_at) DESC
+                LIMIT 100
+            ) AS hc
+        ) AS c;
+    END IF;
+
+    IF v_req_ids IS NULL OR cardinality(v_req_ids) = 0 THEN
+        RETURN;
+    END IF;
+
+    -- -------------------------------------------------------------------------
+    -- Phase 2: Shared B-Tree enrichment & 23-column projection over <= 300 keys
+    -- -------------------------------------------------------------------------
+    RETURN QUERY
+    WITH cand_keys AS (
+        SELECT DISTINCT u.org_id, u.req_id
+        FROM unnest(v_org_ids, v_req_ids) AS u(org_id, req_id)
+    ),
+    matched_logs AS (
+        SELECT
+            l.organization_id::text AS org_id,
+            l.started_at            AS l_started_at,
+            l.request_id::text      AS l_req_id,
+            COALESCE(l.client_session_id, '')::text AS l_sess_id,
+            COALESCE(l.client_id, '')::text AS l_client_id,
+            COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown')::text AS l_model_ref,
+            COALESCE(l.final_model, '')::text AS l_final_model,
+            COALESCE(NULLIF(l.provider_id, ''), '')::text AS l_prov_id,
+            COALESCE(l.provider_name, '')::text AS l_prov_name,
+            COALESCE(l.provider_key_id, '')::text AS l_key_id,
+            COALESCE(l.provider_key_name, '')::text AS l_key_name,
+            COALESCE(l.status::text, '')::text AS l_status,
+            COALESCE(l.http_status, 0)::integer AS l_http_status,
+            COALESCE(l.error_category::text, '')::text AS l_err_cat,
+            COALESCE(l.ttft_ms, 0)::integer AS l_ttft_ms,
+            COALESCE(l.duration_ms, 0)::integer AS l_dur_ms,
+            COALESCE(l.attempt_provider_count, 1)::integer AS l_att_cnt,
+            COALESCE(l.reasoning_tokens, 0)::bigint AS l_reason_tok,
+            COALESCE(l.cache_hit_ratio_ppm, 0)::integer AS l_cache_ppm,
+            COALESCE(l.cost_units, 0)::numeric(38, 0) AS l_cost_units,
+            CASE
+                WHEN NULLIF(l.user_id, '') IS NOT NULL
+                    THEN ('u_' || substr(md5(l.user_id), 1, 8))::text
+                ELSE ''::text
+            END AS l_user_ref
+        FROM cand_keys AS ck
+        JOIN public.usage_logs AS l
+          ON l.organization_id = ck.org_id
+         AND l.request_id = ck.req_id
+         AND l.started_at >= from_at
+         AND l.started_at < to_at
+        WHERE NULLIF(l.in_protocol, '') IS NOT NULL
+          AND (l.request_origin IS NULL OR l.request_origin = 'client')
+          AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+          AND (v_kind = 'hedge_sunk_cost' OR v_kind = '' OR l.status = 'succeeded')
+          AND (
+              v_model = ''
+              OR COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown') = v_model
+          )
+    ),
+    enriched AS (
+        SELECT
+            ml.*,
+            agg.att_tot,
+            agg.ww_ms,
+            agg.cg_tok,
+            agg.sc_units,
+            agg.real_cache_ppm,
+            agg.m_prov_id,
+            agg.m_prov_name,
+            agg.m_key_id,
+            agg.m_key_name,
+            agg.matched_any
+        FROM matched_logs AS ml
+        JOIN LATERAL (
+            SELECT
+                count(*)::integer AS att_tot,
+                LEAST(
+                    COALESCE(
+                        sum(s.lat_ms) FILTER (WHERE s.att_result = 'failed' AND s.att_kind <> 'hedge'),
+                        0
+                    ),
+                    2147483647
+                )::integer AS ww_ms,
+                COALESCE(
+                    sum(s.gap_tok) FILTER (WHERE s.delivered = true),
+                    0
+                )::bigint AS cg_tok,
+                COALESCE(
+                    sum(s.sup_cost) FILTER (
+                        WHERE s.att_result = 'hedge_lost'
+                           OR (s.att_result = 'failed' AND s.att_kind <> 'hedge')
+                    ),
+                    0
+                )::numeric(38, 0) AS sc_units,
+                max(
+                    CASE
+                        WHEN s.delivered = true AND s.theo_tok > 0
+                            THEN LEAST(
+                                GREATEST(
+                                    round((s.act_tok::numeric / s.theo_tok::numeric) * 1000000),
+                                    0
+                                ),
+                                1000000
+                            )::integer
+                        ELSE NULL::integer
+                    END
+                ) AS real_cache_ppm,
+                max(CASE WHEN s.is_match THEN s.p_ref END)::text AS m_prov_id,
+                max(CASE WHEN s.is_match THEN s.p_name END)::text AS m_prov_name,
+                max(CASE WHEN s.is_match THEN s.k_ref END)::text AS m_key_id,
+                max(CASE WHEN s.is_match THEN s.k_name END)::text AS m_key_name,
+                COALESCE(bool_or(s.is_match), false) AS matched_any
+            FROM (
+                SELECT
+                    COALESCE(a.result::text, '')::text AS att_result,
+                    COALESCE(a.attempt_kind::text, 'primary')::text AS att_kind,
+                    COALESCE(a.delivered_to_user, false) AS delivered,
+                    GREATEST(COALESCE(a.latency_ms, 0), 0)::bigint AS lat_ms,
+                    COALESCE(a.theoretical_cache_tokens, 0)::bigint AS theo_tok,
+                    GREATEST(
+                        LEAST(COALESCE(a.actual_cache_tokens, 0), COALESCE(a.theoretical_cache_tokens, 0)),
+                        0
+                    )::bigint AS act_tok,
+                    GREATEST(COALESCE(a.cache_gap_tokens, 0), 0)::bigint AS gap_tok,
+                    COALESCE(a.supplier_cost_units, 0)::numeric(38, 0) AS sup_cost,
+                    NULLIF(a.provider_id, '')::text AS p_ref,
+                    NULLIF(a.provider_name, '')::text AS p_name,
+                    NULLIF(a.provider_key_id, '')::text AS k_ref,
+                    NULLIF(a.provider_key_name, '')::text AS k_name,
+                    CASE v_kind
+                        WHEN 'cache_truth' THEN
+                            (
+                                COALESCE(a.delivered_to_user, false) = true
+                                AND COALESCE(a.theoretical_cache_tokens, 0) >= 10000
+                                AND (v_provider = '' OR a.provider_id = v_provider)
+                                AND (v_key = '' OR a.provider_key_id = v_key)
+                            )
+                        WHEN 'timeout_switch' THEN
+                            (
+                                a.result = 'failed'
+                                AND COALESCE(a.attempt_kind::text, 'primary') <> 'hedge'
+                                AND COALESCE(a.failure_class, '') = 'TIMEOUT'
+                                AND (v_provider = '' OR a.provider_id = v_provider)
+                                AND (v_key = '' OR a.provider_key_id = v_key)
+                            )
+                        WHEN 'rejected_pingpong' THEN
+                            (
+                                a.result = 'failed'
+                                AND COALESCE(a.attempt_kind::text, 'primary') <> 'hedge'
+                                AND COALESCE(a.failure_class, '') <> 'TIMEOUT'
+                                AND (
+                                    COALESCE(a.failure_class, '') IN ('UPSTREAM_REJECTED', 'RESOURCE_NOT_FOUND')
+                                    OR COALESCE(a.http_status, 0) IN (400, 404)
+                                )
+                                AND (v_provider = '' OR a.provider_id = v_provider)
+                                AND (v_key = '' OR a.provider_key_id = v_key)
+                            )
+                        WHEN 'serial_retry_wait' THEN
+                            (
+                                a.result = 'failed'
+                                AND COALESCE(a.attempt_kind::text, 'primary') <> 'hedge'
+                                AND COALESCE(a.failure_class, '') NOT IN ('TIMEOUT', 'UPSTREAM_REJECTED', 'RESOURCE_NOT_FOUND')
+                                AND COALESCE(a.http_status, 0) NOT IN (400, 404)
+                                AND (v_provider = '' OR a.provider_id = v_provider)
+                                AND (v_key = '' OR a.provider_key_id = v_key)
+                            )
+                        WHEN 'hedge_sunk_cost' THEN
+                            (
+                                a.result = 'hedge_lost'
+                                AND (v_provider = '' OR a.provider_id = v_provider)
+                                AND (v_key = '' OR a.provider_key_id = v_key)
+                            )
+                        ELSE
+                            (
+                                (v_provider = '' OR a.provider_id = v_provider)
+                                AND (v_key = '' OR a.provider_key_id = v_key)
+                                AND (
+                                    a.result = 'hedge_lost'
+                                    OR (ml.l_status = 'succeeded' AND a.result = 'failed' AND COALESCE(a.attempt_kind::text, 'primary') <> 'hedge')
+                                    OR (
+                                        ml.l_status = 'succeeded'
+                                        AND COALESCE(a.delivered_to_user, false) = true
+                                        AND COALESCE(a.theoretical_cache_tokens, 0) >= 10000
+                                        AND GREATEST(COALESCE(a.cache_gap_tokens, 0), 0) > 0
+                                    )
+                                )
+                            )
+                    END AS is_match
+                FROM public.usage_attempts AS a
+                WHERE a.organization_id = ml.org_id
+                  AND a.request_id = ml.l_req_id
+                  AND a.started_at >= from_at - interval '1 minute'
+                  AND a.started_at < to_at + interval '2 hours'
+                  AND a.started_at >= ml.l_started_at - interval '1 minute'
+                  AND a.started_at < ml.l_started_at + interval '2 hours'
+            ) AS s
+        ) AS agg ON true
+        WHERE agg.matched_any
+    )
+    SELECT
+        e.l_started_at                                                                                         AS started_at,
+        e.l_req_id                                                                                             AS request_id,
+        e.l_sess_id                                                                                            AS client_session_id,
+        e.l_client_id                                                                                          AS client_id,
+        e.l_model_ref                                                                                          AS model_ref,
+        e.l_final_model                                                                                        AS final_model,
+        COALESCE(NULLIF(v_provider, ''), NULLIF(e.m_prov_id, ''), NULLIF(e.l_prov_id, ''), 'unassigned')::text AS provider_ref,
+        COALESCE(
+            NULLIF(p.name, ''),
+            NULLIF(e.m_prov_name, ''),
+            CASE WHEN v_provider = '' THEN NULLIF(e.l_prov_name, '') ELSE NULL END,
+            NULLIF(v_provider, ''),
+            NULLIF(e.m_prov_id, ''),
+            NULLIF(e.l_prov_id, ''),
+            'unassigned'
+        )::text                                                                                                AS provider_name,
+        e.l_status                                                                                             AS status,
+        e.l_http_status                                                                                        AS http_status,
+        e.l_err_cat                                                                                            AS error_category,
+        e.l_ttft_ms                                                                                            AS ttft_ms,
+        e.l_dur_ms                                                                                             AS duration_ms,
+        e.l_att_cnt                                                                                            AS attempt_count,
+        e.l_reason_tok                                                                                         AS reasoning_tokens,
+        COALESCE(e.real_cache_ppm, e.l_cache_ppm, 0)::integer                                                  AS cache_hit_ratio_ppm,
+        e.l_cost_units                                                                                         AS cost_units,
+        e.l_user_ref                                                                                           AS user_ref,
+        e.ww_ms                                                                                                AS wasted_wait_ms,
+        e.cg_tok                                                                                               AS cache_gap_tokens,
+        e.sc_units                                                                                             AS sunk_cost_units,
+        COALESCE(
+            NULLIF(pk.name, ''),
+            NULLIF(e.m_key_name, ''),
+            CASE WHEN v_key = '' THEN NULLIF(e.l_key_name, '') ELSE NULL END,
+            NULLIF(v_key, ''),
+            NULLIF(e.m_key_id, ''),
+            NULLIF(e.l_key_id, ''),
+            ''
+        )::text                                                                                                AS key_name,
+        GREATEST(COALESCE(e.att_tot, e.l_att_cnt, 1), 1)::integer                                              AS attempt_total
+    FROM enriched AS e
+    LEFT JOIN public.providers AS p
+      ON p.id = COALESCE(NULLIF(v_provider, ''), NULLIF(e.m_prov_id, ''), e.l_prov_id)
+     AND p.organization_id = e.org_id
+    LEFT JOIN public.provider_keys AS pk
+      ON pk.id = COALESCE(NULLIF(v_key, ''), NULLIF(e.m_key_id, ''), e.l_key_id)
+     AND pk.organization_id = e.org_id
+    ORDER BY
+        CASE WHEN v_sort = 'waste'     THEN e.ww_ms  ELSE 0::integer END DESC,
+        CASE WHEN v_sort = 'cache_gap' THEN e.cg_tok ELSE 0::bigint END DESC,
+        CASE WHEN v_sort = 'cost'      THEN e.sc_units ELSE 0::numeric(38, 0) END DESC,
+        e.l_started_at DESC
+    LIMIT v_limit;
+END;
+$$;
+
 -- Exact least-privilege grants inside the same transaction
 REVOKE ALL ON FUNCTION pulse_read.traffic_v1(timestamptz, timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.traffic_v2(timestamptz, timestamptz) FROM PUBLIC;
@@ -2560,6 +3926,9 @@ REVOKE ALL ON FUNCTION pulse_read.supply_v1() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.error_summary_v1(timestamptz, timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.sample_sessions_v1(timestamptz, timestamptz, text, text, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.p0_insights_v1(timestamptz, timestamptz) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pulse_read.opportunity_5m_v1(timestamptz, timestamptz) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pulse_read.request_attempts_v1(text, timestamptz) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pulse_read.sample_opportunity_sessions_v1(timestamptz, timestamptz, text, text, text, text, text, integer) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pulse_read.traffic_v1(timestamptz, timestamptz) TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.traffic_v2(timestamptz, timestamptz) TO gatepulse_reader;
@@ -2569,5 +3938,8 @@ GRANT EXECUTE ON FUNCTION pulse_read.supply_v1() TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.error_summary_v1(timestamptz, timestamptz) TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.sample_sessions_v1(timestamptz, timestamptz, text, text, integer) TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.p0_insights_v1(timestamptz, timestamptz) TO gatepulse_reader;
+GRANT EXECUTE ON FUNCTION pulse_read.opportunity_5m_v1(timestamptz, timestamptz) TO gatepulse_reader;
+GRANT EXECUTE ON FUNCTION pulse_read.request_attempts_v1(text, timestamptz) TO gatepulse_reader;
+GRANT EXECUTE ON FUNCTION pulse_read.sample_opportunity_sessions_v1(timestamptz, timestamptz, text, text, text, text, text, integer) TO gatepulse_reader;
 
 COMMIT;

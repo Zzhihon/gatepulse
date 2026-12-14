@@ -57,11 +57,12 @@ type EngineConfig struct {
 }
 
 type GatewayConfig struct {
-	Type             string        `yaml:"type"` // cchp | demo
-	DSN              string        `yaml:"dsn"`
-	Schema           string        `yaml:"schema"` // default: pulse_read
-	StatementTimeout time.Duration `yaml:"statement_timeout"`
-	MaxConns         int32         `yaml:"max_conns"`
+	Type              string        `yaml:"type"` // cchp | demo
+	DSN               string        `yaml:"dsn"`
+	Schema            string        `yaml:"schema"` // default: pulse_read
+	StatementTimeout  time.Duration `yaml:"statement_timeout"`
+	MaxConns          int32         `yaml:"max_conns"`
+	DetailURLTemplate string        `yaml:"detail_url_template"`
 }
 
 type MetricsConfig struct {
@@ -245,6 +246,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := os.Getenv("GATEPULSE_GATEWAY_DSN"); v != "" {
 		cfg.Gateway.DSN = v
+	}
+	if v := os.Getenv("GATEPULSE_GATEWAY_DETAIL_URL_TEMPLATE"); v != "" {
+		cfg.Gateway.DetailURLTemplate = v
 	}
 	if v := os.Getenv("GATEPULSE_ADMIN_USERNAME"); v != "" {
 		cfg.Auth.AdminUsername = v

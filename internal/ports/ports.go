@@ -48,6 +48,31 @@ type P0InsightsAdapter interface {
 	P0Insights(ctx context.Context, w domain.Window) (*domain.P0Insights, error)
 }
 
+// OpportunityAdapter is an optional GatewayAdapter capability for 5-minute
+// opportunity & cache-truth telemetry buckets (e.g. CCHP pulse_read.opportunity_5m_v1).
+type OpportunityAdapter interface {
+	Opportunity5m(ctx context.Context, w domain.Window) ([]domain.OpportunityBucket, error)
+}
+
+// RequestWaterfallAdapter is an optional GatewayAdapter capability for on-demand
+// single-request attempt waterfall drilldown (e.g. CCHP pulse_read.request_attempts_v1).
+type RequestWaterfallAdapter interface {
+	RequestAttempts(ctx context.Context, requestID string, startedAt time.Time) (*domain.RequestWaterfallResponse, error)
+}
+
+// OpportunitySessionSampleAdapter is an optional GatewayAdapter capability for
+// opportunity-focused request sampling (e.g. CCHP pulse_read.sample_opportunity_sessions_v1).
+type OpportunitySessionSampleAdapter interface {
+	SampleOpportunitySessions(ctx context.Context, w domain.Window, kind, model, provider, key, sortBy string, limit int) ([]domain.SessionSample, error)
+}
+
+// OpportunityStore defines persistence for 5-minute opportunity & cache-truth buckets.
+type OpportunityStore interface {
+	UpsertOpportunityBuckets5m(ctx context.Context, buckets []domain.OpportunityBucket) error
+	ListOpportunityBuckets5m(ctx context.Context, sourceID string, from, to time.Time) ([]domain.OpportunityBucket, error)
+	LatestOpportunityBucketAt(ctx context.Context, sourceID string) (time.Time, error)
+}
+
 // ModelTrafficPurger is an optional Store capability to clear stale polluted rows
 // for a given model_ref (e.g. legacy non-LLM "unknown" billing poll rows).
 type ModelTrafficPurger interface {
@@ -152,6 +177,9 @@ type Store interface {
 	ListTrafficBuckets1m(ctx context.Context, sourceID string, grain domain.Grain, from, to time.Time) ([]domain.TrafficBucket, error)
 	UpsertTrafficBuckets5m(ctx context.Context, buckets []domain.TrafficBucket) error
 	ListTrafficBuckets5m(ctx context.Context, sourceID string, grain domain.Grain, from, to time.Time) ([]domain.TrafficBucket, error)
+
+	// Opportunity & cache-truth 5m buckets
+	OpportunityStore
 
 	ReplaceUserErrors(ctx context.Context, bucketAt time.Time, entries []domain.UserErrorEntry) error
 	ListLatestUserErrors(ctx context.Context, limit int) ([]domain.UserErrorEntry, error)

@@ -4,8 +4,16 @@ import type {
   KlineMetric,
   KlineRange,
   KlineResponse,
+  OpportunitiesResponse,
+  OpportunityKind,
+  OpportunityTrendRange,
+  OpportunityTrendResponse,
+  OpportunityWindow,
   OverviewResponse,
   P0InsightsResponse,
+  RequestWaterfallResponse,
+  SessionMode,
+  SessionSort,
   SessionsResponse,
 } from '../types/api';
 
@@ -62,6 +70,10 @@ export const api = {
     from?: string;
     to?: string;
     limit?: number;
+    mode?: SessionMode;
+    kind?: 'all' | OpportunityKind;
+    key?: string;
+    sort?: SessionSort;
   }) => {
     const qs = new URLSearchParams();
     if (params.model) qs.set('model', params.model);
@@ -69,11 +81,50 @@ export const api = {
     if (params.from) qs.set('from', params.from);
     if (params.to) qs.set('to', params.to);
     if (params.limit) qs.set('limit', String(params.limit));
+    if (params.mode) qs.set('mode', params.mode);
+    if (params.kind) qs.set('kind', params.kind);
+    if (params.key) qs.set('key', params.key);
+    if (params.sort) qs.set('sort', params.sort);
     return apiFetch<SessionsResponse>(`/api/sessions?${qs.toString()}`);
   },
 
   insights: (window: InsightsWindow = '1h') => {
     const qs = new URLSearchParams({ window });
     return apiFetch<P0InsightsResponse>(`/api/insights?${qs.toString()}`);
+  },
+
+  opportunities: (params?: { window?: OpportunityWindow; kind?: 'all' | OpportunityKind }) => {
+    const qs = new URLSearchParams();
+    if (params?.window) qs.set('window', params.window);
+    if (params?.kind && params.kind !== 'all') qs.set('kind', params.kind);
+    const suffix = qs.toString();
+    return apiFetch<OpportunitiesResponse>(suffix ? `/api/opportunities?${suffix}` : '/api/opportunities');
+  },
+
+  opportunityTrend: (params: {
+    kind: string;
+    model?: string;
+    provider?: string;
+    key?: string;
+    trigger?: string;
+    range?: OpportunityTrendRange;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.kind) qs.set('kind', params.kind);
+    if (params.model) qs.set('model', params.model);
+    if (params.provider) qs.set('provider', params.provider);
+    if (params.key) qs.set('key', params.key);
+    if (params.trigger) qs.set('trigger', params.trigger);
+    if (params.range) qs.set('range', params.range);
+    return apiFetch<OpportunityTrendResponse>(`/api/opportunities/trend?${qs.toString()}`);
+  },
+
+  requestAttempts: (requestId: string, startedAt?: string) => {
+    const qs = new URLSearchParams();
+    if (startedAt) qs.set('started_at', startedAt);
+    const suffix = qs.toString();
+    return apiFetch<RequestWaterfallResponse>(
+      `/api/requests/${encodeURIComponent(requestId)}/attempts${suffix ? `?${suffix}` : ''}`,
+    );
   },
 };

@@ -10,9 +10,12 @@ import (
 )
 
 var (
-	_ ports.GatewayAdapter       = (*Adapter)(nil)
-	_ ports.SessionSampleAdapter = (*Adapter)(nil)
-	_ ports.P0InsightsAdapter    = (*Adapter)(nil)
+	_ ports.GatewayAdapter                  = (*Adapter)(nil)
+	_ ports.SessionSampleAdapter            = (*Adapter)(nil)
+	_ ports.P0InsightsAdapter               = (*Adapter)(nil)
+	_ ports.OpportunityAdapter              = (*Adapter)(nil)
+	_ ports.RequestWaterfallAdapter         = (*Adapter)(nil)
+	_ ports.OpportunitySessionSampleAdapter = (*Adapter)(nil)
 )
 
 // Adapter generates deterministic, realistic multi-scenario gateway telemetry so

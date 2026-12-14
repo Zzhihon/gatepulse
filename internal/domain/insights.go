@@ -27,6 +27,11 @@ type SessionSample struct {
 	CacheHitRatioPPM int       `json:"cache_hit_ratio_ppm"`
 	CostCredits      string    `json:"cost_credits"`
 	UserRef          string    `json:"user_ref"`
+	WastedWaitMs     int       `json:"wasted_wait_ms,omitempty"`
+	CacheGapTokens   int64     `json:"cache_gap_tokens,omitempty"`
+	SunkCostUSD      float64   `json:"sunk_cost_usd,omitempty"`
+	KeyName          string    `json:"key_name,omitempty"`
+	AttemptTotal     int       `json:"attempt_total,omitempty"`
 }
 
 // P0Insights aggregates the four multi-perspective executive insight cards from
