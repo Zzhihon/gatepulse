@@ -1182,3 +1182,19 @@ func (s *Store) PruneExpired(ctx context.Context, now time.Time, retentionDays i
 	}
 	return total, nil
 }
+
+func (s *Store) PurgeModelTraffic(ctx context.Context, sourceID, modelRef string) (int64, error) {
+	var total int64
+	for _, table := range []string{"telemetry_1m", "telemetry_5m"} {
+		res, err := s.db.ExecContext(ctx,
+			fmt.Sprintf(`DELETE FROM %s WHERE source_id = $1 AND model_ref = $2`, table),
+			sourceID, modelRef,
+		)
+		if err != nil {
+			return total, fmt.Errorf("purge %s: %w", table, err)
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
+}

@@ -741,8 +741,16 @@ func (s *Server) handleKline(w http.ResponseWriter, r *http.Request, _ string) {
 		lookback = 7 * 24 * time.Hour
 		interval = 6 * time.Hour
 		prefer5m = true
+	case "14d":
+		lookback = 14 * 24 * time.Hour
+		interval = 12 * time.Hour
+		prefer5m = true
+	case "30d":
+		lookback = 30 * 24 * time.Hour
+		interval = 24 * time.Hour
+		prefer5m = true
 	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported range (want 15m, 1h, 6h, 24h, or 7d)"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported range (want 15m, 1h, 6h, 24h, 7d, 14d, or 30d)"})
 		return
 	}
 

@@ -1,0 +1,3522 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GatePulse · 架构血缘、聚合引擎、四视角演进与 14 天回填蓝图</title>
+<style>
+/* =========================================================
+   GatePulse Engineering Blueprint Design System
+   Warm Ivory Canvas + Hairline Borders + Tabular Monospace
+   100% Offline Self-Contained (Zero External Network Requests)
+   ========================================================= */
+:root {
+  --bg: #F7F6F2;
+  --bg-subtle: #EFECE4;
+  --surface: #FFFFFF;
+  --surface-alt: #FAF9F5;
+  --surface-hover: #F4F2EB;
+  --border: #E5E3DC;
+  --border-strong: #C9C4B6;
+  --blueprint-ink: #2C2A26;
+  --dot-grid: #D7D3C7;
+
+  --text: #181715;
+  --text-secondary: #4D4941;
+  --text-muted: #767166;
+
+  --orange: #D75321;
+  --orange-bg: #FDF1EC;
+  --orange-border: #F2C3B0;
+
+  --jade: #0E7C57;
+  --jade-bg: #ECF9F3;
+  --jade-border: #B5E4CF;
+
+  --amber: #B4690E;
+  --amber-bg: #FEF7E8;
+  --amber-border: #F2D69E;
+
+  --vermilion: #C8332B;
+  --vermilion-bg: #FDF1F0;
+  --vermilion-border: #F3C2BE;
+
+  --blue: #1D4ED8;
+  --blue-bg: #EEF4FF;
+  --blue-border: #BFD4FA;
+
+  --purple: #6D28D9;
+  --purple-bg: #F5F0FF;
+  --purple-border: #D8C4FC;
+
+  --shadow-xs: 0 1px 2px rgba(24, 23, 21, 0.04);
+  --shadow-sm: 0 2px 8px rgba(24, 23, 21, 0.05);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "SF Pro Text", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+}
+
+html[data-theme="dark"] {
+  --bg: #151411;
+  --bg-subtle: #1D1B17;
+  --surface: #201E1A;
+  --surface-alt: #26241F;
+  --surface-hover: #2E2B25;
+  --border: #36332C;
+  --border-strong: #4F4B41;
+  --blueprint-ink: #EDE9DF;
+  --dot-grid: #322F28;
+
+  --text: #F2EFE8;
+  --text-secondary: #C5C0B4;
+  --text-muted: #8F897C;
+
+  --orange: #F07B4A;
+  --orange-bg: rgba(240, 123, 74, 0.14);
+  --orange-border: rgba(240, 123, 74, 0.40);
+
+  --jade: #34D399;
+  --jade-bg: rgba(52, 211, 153, 0.13);
+  --jade-border: rgba(52, 211, 153, 0.36);
+
+  --amber: #FBBF24;
+  --amber-bg: rgba(251, 191, 36, 0.13);
+  --amber-border: rgba(251, 191, 36, 0.36);
+
+  --vermilion: #F87171;
+  --vermilion-bg: rgba(248, 113, 113, 0.14);
+  --vermilion-border: rgba(248, 113, 113, 0.38);
+
+  --blue: #60A5FA;
+  --blue-bg: rgba(96, 165, 250, 0.14);
+  --blue-border: rgba(96, 165, 250, 0.38);
+
+  --purple: #A78BFA;
+  --purple-bg: rgba(167, 139, 250, 0.14);
+  --purple-border: rgba(167, 139, 250, 0.38);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-sm: 0 3px 10px rgba(0, 0, 0, 0.35);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Header & Navigation ---------- */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.topbar-inner {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 10px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: var(--orange-bg);
+  border: 1px solid var(--orange-border);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.brand-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.brand-title h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.brand-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.topbar-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.stamp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--jade-border);
+  background: var(--jade-bg);
+  color: var(--jade);
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.stamp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--jade);
+}
+
+.theme-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.theme-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--orange);
+}
+
+/* Primary 4-Tab Bar */
+.tab-bar {
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.tab-bar-inner {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 0 20px;
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+}
+
+.nav-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 15px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  border-bottom: 2px solid transparent;
+  transition: color 0.15s, background 0.15s, border-color 0.15s;
+}
+
+.nav-tab:hover {
+  color: var(--text);
+  background: rgba(128, 120, 100, 0.08);
+}
+
+.nav-tab.active {
+  color: var(--text);
+  font-weight: 600;
+  border-bottom-color: var(--orange);
+  background: var(--surface);
+}
+
+.tab-idx {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.nav-tab.active .tab-idx {
+  background: var(--orange-bg);
+  color: var(--orange);
+  border-color: var(--orange-border);
+}
+
+/* ---------- Main Container & Panels ---------- */
+.main {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 16px 20px 36px;
+}
+
+.tab-panel {
+  display: none;
+}
+
+.tab-panel.active {
+  display: block;
+}
+
+/* Cards & Common Atoms */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-xs);
+}
+
+.card-pad {
+  padding: 14px 16px;
+}
+
+.section-label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.section-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.badge-jade { background: var(--jade-bg); color: var(--jade); border-color: var(--jade-border); }
+.badge-amber { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-border); }
+.badge-vermilion { background: var(--vermilion-bg); color: var(--vermilion); border-color: var(--vermilion-border); }
+.badge-blue { background: var(--blue-bg); color: var(--blue); border-color: var(--blue-border); }
+.badge-orange { background: var(--orange-bg); color: var(--orange); border-color: var(--orange-border); }
+.badge-purple { background: var(--purple-bg); color: var(--purple); border-color: var(--purple-border); }
+.badge-neutral { background: var(--bg-subtle); color: var(--text-secondary); border-color: var(--border); }
+
+.code-chip {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.btn:hover {
+  border-color: var(--orange);
+  background: var(--surface-hover);
+}
+
+.btn-primary {
+  background: var(--orange);
+  border-color: var(--orange);
+  color: #FFFFFF;
+}
+
+.btn-primary:hover {
+  filter: brightness(0.94);
+  background: var(--orange);
+}
+
+.btn-sm {
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+
+/* Blueprint Dot Grid */
+.blueprint-canvas {
+  background-color: var(--surface-alt);
+  background-image: radial-gradient(var(--dot-grid) 1px, transparent 1px);
+  background-size: 18px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  position: relative;
+  overflow: hidden;
+}
+
+/* =========================================================
+   TAB 1: DATA LINEAGE & TRACE PLAYBACK
+   ========================================================= */
+.playback-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+
+.playback-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.stage-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1;
+  justify-content: flex-end;
+}
+
+.stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.stage-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.stage-pill.active {
+  background: var(--orange-bg);
+  border-color: var(--orange);
+  color: var(--orange);
+  font-weight: 600;
+}
+
+.stage-pill.visited {
+  border-color: var(--jade-border);
+  background: var(--jade-bg);
+  color: var(--jade);
+}
+
+.stage-pill .s-code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.lineage-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(320px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.arch-svg-wrap {
+  padding: 12px;
+}
+
+.arch-svg-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.svg-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-wrap: wrap;
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.legend-line {
+  width: 16px;
+  height: 2px;
+  border-radius: 1px;
+}
+
+.arch-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+/* Interactive SVG Node Styles */
+.svg-node {
+  cursor: pointer;
+  transition: opacity 0.2s ease;
+}
+
+.svg-node .node-box {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.3;
+  transition: stroke 0.18s, stroke-width 0.18s, fill 0.18s;
+}
+
+.svg-node:hover .node-box {
+  stroke: var(--orange);
+  stroke-width: 1.8;
+}
+
+.svg-node.is-selected .node-box {
+  stroke: var(--orange);
+  stroke-width: 2.3;
+  fill: var(--orange-bg);
+}
+
+.svg-node.is-stage-active .node-box {
+  stroke: var(--orange);
+  stroke-width: 2.2;
+}
+
+.svg-node.is-dimmed {
+  opacity: 0.50;
+}
+
+.svg-edge {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 1.4;
+  transition: stroke 0.2s, stroke-width 0.2s, opacity 0.2s;
+}
+
+.svg-edge.edge-dashed {
+  stroke-dasharray: 4 3;
+}
+
+.svg-edge.edge-active {
+  stroke: var(--orange);
+  stroke-width: 2.3;
+}
+
+.svg-edge.edge-dimmed {
+  opacity: 0.2;
+}
+
+.svg-packet {
+  fill: var(--orange);
+  opacity: 0;
+}
+
+.svg-packet.packet-active {
+  opacity: 1;
+}
+
+@keyframes dashFlow {
+  to { stroke-dashoffset: -28; }
+}
+
+.svg-edge.edge-flowing {
+  stroke: var(--orange);
+  stroke-width: 2.4;
+  stroke-dasharray: 7 5;
+  animation: dashFlow 0.85s linear infinite;
+}
+
+/* Inspector Panel */
+.inspector-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.inspector-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.inspector-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.inspector-kv {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.kv-box {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.kv-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.kv-val {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.inspector-block h4 {
+  margin: 0 0 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  letter-spacing: 0.02em;
+}
+
+.inspector-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.inspector-list li {
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  line-height: 1.45;
+}
+
+.security-callout {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--jade-bg);
+  border: 1px solid var(--jade-border);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.security-callout strong {
+  color: var(--jade);
+}
+
+/* Bottom Guardrails Strip in Tab 1 */
+.guardrails-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.guard-card {
+  padding: 11px 13px;
+}
+
+.guard-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 5px;
+}
+
+.guard-card h4 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.guard-card p {
+  margin: 0;
+  font-size: 11.8px;
+  color: var(--text-secondary);
+  line-height: 1.48;
+}
+
+/* Live Bombshell Banner */
+.bombshell-banner {
+  margin-top: 14px;
+  padding: 12px 15px;
+  border-radius: var(--radius-md);
+  background: var(--vermilion-bg);
+  border: 1px solid var(--vermilion-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.bombshell-text {
+  flex: 1;
+  min-width: 280px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.bombshell-text strong {
+  color: var(--vermilion);
+}
+
+/* =========================================================
+   TAB 2: 4 GRAINS & FORMULA / VIEW MAPPING
+   ========================================================= */
+.mapper-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.mapper-stage {
+  display: grid;
+  grid-template-columns: minmax(250px, 1fr) 150px minmax(290px, 1.15fr);
+  gap: 0;
+  align-items: stretch;
+  padding: 14px;
+}
+
+.mapper-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mapper-col-title {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 0 2px 4px;
+  border-bottom: 1px dashed var(--border-strong);
+  margin-bottom: 2px;
+  display: flex;
+  justify-content: space-between;
+}
+
+.grain-item, .ui-item {
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  transition: all 0.16s ease;
+  text-align: left;
+  width: 100%;
+  color: var(--text);
+}
+
+.grain-item:hover, .ui-item:hover {
+  border-color: var(--orange);
+  background: var(--surface-hover);
+}
+
+.grain-item.selected, .ui-item.selected {
+  border-color: var(--orange);
+  background: var(--orange-bg);
+  box-shadow: 0 0 0 1px var(--orange);
+}
+
+.grain-item.linked-primary, .ui-item.linked-primary {
+  border-color: var(--jade);
+  background: var(--jade-bg);
+}
+
+.grain-item.linked-secondary, .ui-item.linked-secondary {
+  border-color: var(--blue);
+  background: var(--blue-bg);
+}
+
+.grain-item.dimmed, .ui-item.dimmed {
+  opacity: 0.42;
+}
+
+.item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.item-name {
+  font-weight: 700;
+  font-size: 12.5px;
+}
+
+.item-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 3px;
+  line-height: 1.4;
+}
+
+.mapper-svg-col {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding-top: 26px;
+}
+
+.mapper-ribbon-svg {
+  width: 100%;
+  height: 100%;
+  min-height: 410px;
+  display: block;
+}
+
+.mapping-detail-bar {
+  margin-top: 12px;
+  padding: 12px 15px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(0, 2fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.formulas-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.formula-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.formula-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.formula-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.formula-eq {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
+.formula-viz {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px;
+}
+
+.formula-viz svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.formula-desc {
+  margin: 0;
+  font-size: 12.2px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+/* =========================================================
+   TAB 3: 4-PERSPECTIVE ROADMAP & VANITY METRIC CUTS
+   ========================================================= */
+.filter-dock {
+  padding: 12px 15px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.filter-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.filter-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  min-width: 72px;
+}
+
+.filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.filter-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.filter-pill.active {
+  background: var(--blueprint-ink);
+  color: var(--bg);
+  border-color: var(--blueprint-ink);
+  font-weight: 600;
+}
+
+.filter-pill.phase-p0.active { background: var(--jade); border-color: var(--jade); color: #FFF; }
+.filter-pill.phase-p1.active { background: var(--amber); border-color: var(--amber); color: #FFF; }
+.filter-pill.phase-p2.active { background: var(--blue); border-color: var(--blue); color: #FFF; }
+
+html[data-theme="dark"] .btn-primary,
+html[data-theme="dark"] .plan-btn.active,
+html[data-theme="dark"] .filter-pill.phase-p0.active,
+html[data-theme="dark"] .filter-pill.phase-p1.active,
+html[data-theme="dark"] .filter-pill.phase-p2.active {
+  color: #141310;
+  font-weight: 700;
+}
+
+.perspective-brief {
+  padding: 12px 15px;
+  margin-bottom: 14px;
+  border-left: 3px solid var(--orange);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.perspective-brief-body {
+  flex: 1;
+  min-width: 280px;
+}
+
+.perspective-brief h3 {
+  margin: 0 0 3px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.perspective-brief p {
+  margin: 0;
+  font-size: 12.3px;
+  color: var(--text-secondary);
+}
+
+.roadmap-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.idea-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  transition: border-color 0.15s;
+}
+
+.idea-card:hover {
+  border-color: var(--border-strong);
+}
+
+.idea-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.idea-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.idea-badges {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
+.idea-pain {
+  margin: 0;
+  font-size: 12.2px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.idea-cols {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.col-tag {
+  font-family: var(--font-mono);
+  font-size: 10.8px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.col-tag .fill-rate {
+  color: var(--jade);
+  font-weight: 700;
+  margin-left: 3px;
+}
+
+.idea-footer {
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.8px;
+  color: var(--text-secondary);
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.idea-footer strong {
+  color: var(--text);
+}
+
+/* Vanity Metric Subtraction Box */
+.vanity-box {
+  margin-top: 16px;
+  padding: 15px 17px;
+  border-radius: var(--radius-md);
+  background: var(--vermilion-bg);
+  border: 1.5px solid var(--vermilion-border);
+}
+
+.vanity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.vanity-head h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--vermilion);
+}
+
+.vanity-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.vanity-item {
+  background: var(--surface);
+  border: 1px solid var(--vermilion-border);
+  border-radius: 8px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vanity-item h4 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.vanity-why {
+  font-size: 11.3px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  flex: 1;
+}
+
+.vanity-fix {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--jade);
+  padding-top: 5px;
+  border-top: 1px dashed var(--border);
+}
+
+.empty-cols-note {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-bg);
+  border: 1px solid var(--amber-border);
+  font-size: 12px;
+  color: var(--text);
+}
+
+/* =========================================================
+   TAB 4: 14-DAY BACKFILL FEASIBILITY & BLUEPRINT
+   ========================================================= */
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.kpi-card {
+  padding: 12px 14px;
+}
+
+.kpi-label {
+  font-size: 11.2px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.kpi-val {
+  font-family: var(--font-mono);
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.kpi-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 4px;
+  line-height: 1.38;
+}
+
+.backfill-chart-card {
+  padding: 14px 16px;
+  margin-bottom: 14px;
+}
+
+.chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.day-inspector-strip {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.day-metrics-inline {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 11.8px;
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.compare-card {
+  padding: 14px 16px;
+}
+
+.compare-card.is-limit {
+  border-top: 3px solid var(--vermilion);
+}
+
+.compare-card.is-solution {
+  border-top: 3px solid var(--jade);
+}
+
+.compare-list {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.compare-list li {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.48;
+}
+
+.plan-switcher {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.plan-btn {
+  padding: 4px 10px;
+  border: none;
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.plan-btn.active {
+  background: var(--jade);
+  color: #FFFFFF;
+}
+
+.plan-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.plan-stat {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.plan-stat-k {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.plan-stat-v {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  margin-top: 2px;
+}
+
+/* Execution Stepper & PVC Gauge */
+.bottom-two-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 14px;
+}
+
+.steps-track {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.step-box {
+  padding: 10px 11px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  position: relative;
+}
+
+.step-num {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--orange);
+  margin-bottom: 4px;
+}
+
+.step-box h4 {
+  margin: 0 0 4px;
+  font-size: 12.2px;
+  font-weight: 700;
+}
+
+.step-box p {
+  margin: 0;
+  font-size: 11.4px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.pvc-bar-wrap {
+  margin: 10px 0 12px;
+}
+
+.pvc-bar {
+  height: 22px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+  display: flex;
+}
+
+.pvc-seg {
+  height: 100%;
+  transition: width 0.3s;
+}
+
+.pvc-legend {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 11.2px;
+  color: var(--text-secondary);
+}
+
+.safeguards-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.safeguard-item {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--jade-bg);
+  border: 1px solid var(--jade-border);
+  font-size: 11.6px;
+  line-height: 1.45;
+}
+
+.safeguard-item strong {
+  color: var(--jade);
+  display: block;
+  margin-bottom: 2px;
+}
+
+/* Responsive Breakpoints (1280px & smaller) */
+@media (max-width: 1260px) {
+  .vanity-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1100px) {
+  .lineage-grid {
+    grid-template-columns: 1fr;
+  }
+  .guardrails-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mapper-stage {
+    grid-template-columns: minmax(220px, 1fr) 90px minmax(240px, 1fr);
+  }
+  .bottom-two-col {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 860px) {
+  .formulas-grid,
+  .roadmap-grid,
+  .compare-grid,
+  .steps-track {
+    grid-template-columns: 1fr;
+  }
+  .vanity-grid {
+    grid-template-columns: 1fr;
+  }
+  .mapper-stage {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .mapper-svg-col {
+    display: none;
+  }
+}
+</style>
+</head>
+<body>
+
+<!-- ==================== STICKY HEADER ==================== -->
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+          <rect x="2.5" y="2.5" width="19" height="19" rx="4" stroke="var(--orange)" stroke-width="1.7"/>
+          <path d="M5 13H8.5L10.5 8L13.5 16L15.5 11.5L17 13H19" stroke="var(--orange)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">
+          <h1>GatePulse 工程蓝图</h1>
+          <span class="brand-sub">端到端数据血缘 · 4 粒度聚合引擎 · 四视角演进路线 · 14 天零影响回填</span>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span class="stamp-pill" title="全部表名、字段填充率、耗时与磁盘实测均采集自 CCHP 生产只读备库 cchp-postgres-3">
+        <span class="stamp-dot"></span>
+        实证基线 · cchp-postgres-3 (PG 18.6) · 2026-12-14
+      </span>
+      <button id="themeToggle" class="theme-btn" type="button" aria-label="切换浅色与深色模式">
+        <span id="themeIcon">☾</span>
+        <span id="themeText">深色模式</span>
+      </button>
+    </div>
+  </div>
+</header>
+
+<!-- ==================== 4 PRIMARY TABS ==================== -->
+<nav class="tab-bar" role="tablist" aria-label="GatePulse 架构与演进蓝图导航">
+  <div class="tab-bar-inner">
+    <button class="nav-tab active" role="tab" aria-selected="true" data-tab="tab-lineage">
+      <span class="tab-idx">01</span>
+      <span>数据血缘与全链路回放</span>
+    </button>
+    <button class="nav-tab" role="tab" aria-selected="false" data-tab="tab-grains">
+      <span class="tab-idx">02</span>
+      <span>聚合引擎与界面映射</span>
+    </button>
+    <button class="nav-tab" role="tab" aria-selected="false" data-tab="tab-perspectives">
+      <span class="tab-idx">03</span>
+      <span>四视角维度拓展蓝图</span>
+    </button>
+    <button class="nav-tab" role="tab" aria-selected="false" data-tab="tab-backfill">
+      <span class="tab-idx">04</span>
+      <span>过去 14 天历史回填方案</span>
+    </button>
+  </div>
+</nav>
+
+<main class="main">
+
+<!-- =========================================================
+     TAB 1 · 数据血缘与全链路回放
+     ========================================================= -->
+<section id="tab-lineage" class="tab-panel active" role="tabpanel">
+  <!-- Trace Playback Control Bar -->
+  <div class="card playback-bar">
+    <div class="playback-controls">
+      <button id="btnPlay" class="btn btn-primary btn-sm" type="button">▶ 播放全链路</button>
+      <button id="btnPrev" class="btn btn-sm" type="button">← 上一步</button>
+      <button id="btnNext" class="btn btn-sm" type="button">下一步 →</button>
+      <button id="btnReset" class="btn btn-sm" type="button">全部总览</button>
+    </div>
+    <div class="stage-pills" id="stagePills"></div>
+  </div>
+
+  <!-- Split Architecture Canvas + Node/Stage Inspector -->
+  <div class="lineage-grid">
+    <div class="blueprint-canvas arch-svg-wrap">
+      <div class="arch-svg-header">
+        <div>
+          <div class="section-label">INTERACTIVE DATA LINEAGE TOPOLOGY</div>
+          <div style="font-size:12.5px; color:var(--text-secondary);">点击任意节点查看表结构、SQL 函数、代码路径与实测耗时；或点击上方阶段回放数据流</div>
+        </div>
+        <div class="svg-legend">
+          <span class="legend-item"><span class="legend-line" style="background:var(--orange)"></span>主遥测热路径 (60s)</span>
+          <span class="legend-item"><span class="legend-line" style="border-top:2px dashed var(--blue); height:0;"></span>异常/人工按需触发</span>
+          <span class="legend-item"><span class="legend-line" style="border-top:2px dashed var(--vermilion); height:0;"></span>RLS 零表权限边界</span>
+        </div>
+      </div>
+
+      <svg id="archSvg" class="arch-svg" viewBox="0 0 980 510" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="GatePulse 六层数据血缘交互架构图">
+        <defs>
+          <marker id="arrow-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--border-strong)"/>
+          </marker>
+          <marker id="arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--orange)"/>
+          </marker>
+        </defs>
+
+        <!-- Swimlane Backgrounds & Column Headers -->
+        <g font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--text-muted)">
+          <rect x="8" y="8" width="158" height="492" rx="8" fill="var(--surface)" fill-opacity="0.45" stroke="var(--border)" stroke-dasharray="3 3"/>
+          <text x="18" y="27">L1 · 源头数据层</text>
+
+          <rect x="184" y="8" width="158" height="492" rx="8" fill="var(--surface)" fill-opacity="0.45" stroke="var(--border)" stroke-dasharray="3 3"/>
+          <text x="194" y="27">L2 · 只读隔离层</text>
+
+          <rect x="358" y="8" width="150" height="492" rx="8" fill="var(--surface)" fill-opacity="0.45" stroke="var(--border)" stroke-dasharray="3 3"/>
+          <text x="368" y="27">L3 · 采集调度层</text>
+
+          <rect x="524" y="8" width="150" height="492" rx="8" fill="var(--surface)" fill-opacity="0.45" stroke="var(--border)" stroke-dasharray="3 3"/>
+          <text x="534" y="27">L4 · 本地存储层</text>
+
+          <rect x="690" y="8" width="136" height="492" rx="8" fill="var(--surface)" fill-opacity="0.45" stroke="var(--border)" stroke-dasharray="3 3"/>
+          <text x="700" y="27">L5 · 判因引擎</text>
+
+          <rect x="840" y="8" width="132" height="492" rx="8" fill="var(--surface)" fill-opacity="0.45" stroke="var(--border)" stroke-dasharray="3 3"/>
+          <text x="850" y="27">L6 · API &amp; 大盘</text>
+        </g>
+
+        <!-- Security Isolation Fence between L1 and L2 -->
+        <line x1="175" y1="36" x2="175" y2="496" stroke="var(--vermilion)" stroke-width="1.6" stroke-dasharray="6 4" opacity="0.78"/>
+        <rect x="118" y="468" width="114" height="22" rx="4" fill="var(--vermilion-bg)" stroke="var(--vermilion-border)"/>
+        <text x="175" y="482.5" text-anchor="middle" font-family="var(--font-mono)" font-size="9.5" font-weight="700" fill="var(--vermilion)">0 表 SELECT 隔离墙</text>
+
+        <!-- Edges Layer (populated & controlled via JS) -->
+        <g id="archEdges"></g>
+
+        <!-- Animated Data Packets Layer -->
+        <g id="archPackets"></g>
+
+        <!-- Nodes Layer (populated & controlled via JS) -->
+        <g id="archNodes"></g>
+      </svg>
+    </div>
+
+    <!-- Right Dynamic Inspector -->
+    <aside class="card inspector-card" id="lineageInspector" aria-live="polite"></aside>
+  </div>
+
+  <!-- 4 Security & Architecture Guardrails -->
+  <div class="guardrails-row">
+    <div class="card guard-card">
+      <div class="guard-card-top">
+        <h4>零表 SELECT 物理隔离</h4>
+        <span class="badge badge-jade">Live 已验</span>
+      </div>
+      <p>8 张业务表全部启用 <span class="code-chip">FORCE RLS</span>；<span class="code-chip">gatepulse_reader</span> 在 <span class="code-chip">role_table_grants</span> 为 <strong>0 行</strong>，仅能执行 5 个 <span class="code-chip">SECURITY DEFINER</span> 函数。</p>
+    </div>
+    <div class="card guard-card">
+      <div class="guard-card-top">
+        <h4>备库资源硬围栏</h4>
+        <span class="badge badge-jade">40.2 ms</span>
+      </div>
+      <p>直连 <span class="code-chip">cchp-postgres-3</span> 备库，限制 <span class="code-chip">connlimit=2</span>、<span class="code-chip">statement_timeout=2s</span>、<span class="code-chip">lock_timeout=100ms</span>、<span class="code-chip">work_mem=8MB</span>，零主库压力。</p>
+    </div>
+    <div class="card guard-card">
+      <div class="guard-card-top">
+        <h4>零 PII · 零密文输出</h4>
+        <span class="badge badge-blue">脱敏契约</span>
+      </div>
+      <p>用户仅输出窗口内序号 <span class="code-chip">U01..U20</span> 与 <span class="code-chip">org_md5前8位</span>；不返密钥明文、代理 URL 与原始上游报错体，Loki 仅放行 3 条白名单模板。</p>
+    </div>
+    <div class="card guard-card">
+      <div class="guard-card-top">
+        <h4>确定性优先 · AI 只读</h4>
+        <span class="badge badge-amber">零后台消耗</span>
+      </div>
+      <p>后台轮询零 LLM 消耗；国模解读仅人工点击触发并自动<strong>跨家族避让</strong>（日限 <span class="num">200k</span> tokens），严禁改写状态机或配额校准基线。</p>
+    </div>
+  </div>
+
+  <!-- Real 24h Data Quality Bombshell -->
+  <div class="bombshell-banner">
+    <div class="bombshell-text">
+      <strong>实库 24h 数据口径重大发现（cchp-postgres-3 实测）：</strong>
+      进入现版 <span class="code-chip">traffic_v2</span> 的 <span class="num">73,628</span> 条 <span class="code-chip">eligible</span> 日志中，竟有 <strong><span class="num">44,152</span> 条（60.0%）</strong>为 <span class="code-chip">/v1/dashboard/billing/*</span>、<span class="code-chip">/v1/api/user/self</span> 等非推理账单轮询（0 失败，落入 <span class="code-chip">model_ref='unknown'</span>），将真实 LLM 失败率从 <strong>1.28%（377 / 29,476）</strong>稀释了 <strong>2.5 倍</strong>至 <strong>0.51%</strong>！
+    </div>
+    <button class="btn btn-sm" type="button" onclick="switchTab('tab-perspectives')">查看 P0 止血与演进方案 →</button>
+  </div>
+</section>
+
+<!-- =========================================================
+     TAB 2 · 聚合引擎与界面映射
+     ========================================================= -->
+<section id="tab-grains" class="tab-panel" role="tabpanel">
+  <div class="card card-pad">
+    <div class="mapper-header">
+      <div>
+        <div class="section-label">4 STRICT GRAINS ↔ 7 UI SURFACES INTERACTIVE MAPPER</div>
+        <h2 class="section-title">四套严格独立事实粒度与界面组件映射器（点击左侧粒度或右侧界面组件高亮关联）</h2>
+      </div>
+      <div class="svg-legend">
+        <span class="legend-item"><span class="legend-line" style="background:var(--jade); height:2.5px;"></span>主数据源 (Primary)</span>
+        <span class="legend-item"><span class="legend-line" style="border-top:2px dashed var(--blue); height:0;"></span>辅助补齐 (Secondary)</span>
+        <button id="btnClearMap" class="btn btn-sm" type="button">重置高亮</button>
+      </div>
+    </div>
+
+    <div class="blueprint-canvas mapper-stage">
+      <!-- Left: 4 Grains + Supply/Detector -->
+      <div class="mapper-col" id="grainList">
+        <div class="mapper-col-title">
+          <span>聚合粒度 / 事实源（严禁跨粒度相加）</span>
+          <span>峰值日行数</span>
+        </div>
+      </div>
+
+      <!-- Center: Dynamic Bezier SVG -->
+      <div class="mapper-svg-col">
+        <svg id="mapperSvg" class="mapper-ribbon-svg" viewBox="0 0 150 430" preserveAspectRatio="none" aria-hidden="true"></svg>
+      </div>
+
+      <!-- Right: 7 UI Components -->
+      <div class="mapper-col" id="uiList">
+        <div class="mapper-col-title">
+          <span>GatePulse 前端界面组件</span>
+          <span>API / 路由</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Exact Mapping Inspector Bar -->
+    <div class="mapping-detail-bar" id="mappingDetail"></div>
+  </div>
+
+  <!-- 4 Engineering Formula Cards -->
+  <div class="formulas-grid">
+    <!-- Formula 1: Linear Interpolation Percentile -->
+    <article class="card formula-card">
+      <div class="formula-head">
+        <div>
+          <div class="section-label">FORMULA 01 · LATENCY PRECISION</div>
+          <h3>桶内线性插值分位数（消除 10s / 30s 阶梯跳变）</h3>
+        </div>
+        <span class="badge badge-orange">domain/telemetry.go</span>
+      </div>
+      <div class="formula-eq">P(q) = lower + ((rank - prev_cum) / bucket_count) × (upper - lower)
+10 桶边界(ms): [100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, +Inf]（顶桶封顶 60000ms）</div>
+      <div class="formula-viz">
+        <svg viewBox="0 0 460 112" xmlns="http://www.w3.org/2000/svg">
+          <!-- Axes -->
+          <line x1="36" y1="90" x2="442" y2="90" stroke="var(--border-strong)" stroke-width="1"/>
+          <line x1="36" y1="14" x2="36" y2="90" stroke="var(--border-strong)" stroke-width="1"/>
+          <!-- Bucket bars -->
+          <rect x="48" y="70" width="54" height="20" rx="2" fill="var(--bg-subtle)" stroke="var(--border)"/>
+          <rect x="108" y="54" width="64" height="36" rx="2" fill="var(--bg-subtle)" stroke="var(--border)"/>
+          <rect x="178" y="34" width="90" height="56" rx="2" fill="var(--orange-bg)" stroke="var(--orange-border)"/>
+          <rect x="274" y="64" width="76" height="26" rx="2" fill="var(--bg-subtle)" stroke="var(--border)"/>
+          <rect x="356" y="78" width="76" height="12" rx="2" fill="var(--bg-subtle)" stroke="var(--border)"/>
+          <!-- Old Step Line -->
+          <polyline points="48,74 102,74 108,58 172,58 178,24 268,24 274,24 350,24" fill="none" stroke="var(--vermilion)" stroke-width="1.6" stroke-dasharray="4 3"/>
+          <!-- New Smooth Interpolated Curve -->
+          <path d="M 48 80 Q 130 68, 218 44 T 350 28" fill="none" stroke="var(--jade)" stroke-width="2.4"/>
+          <!-- Target rank point -->
+          <circle cx="218" cy="44" r="4.5" fill="var(--jade)" stroke="var(--surface)" stroke-width="1.5"/>
+          <line x1="218" y1="44" x2="218" y2="90" stroke="var(--jade)" stroke-dasharray="2 2"/>
+          <!-- Labels -->
+          <text x="182" y="21" font-family="var(--font-mono)" font-size="9.5" fill="var(--vermilion)">旧版取上界: 直接跳 30s 阶梯</text>
+          <text x="230" y="61" font-family="var(--font-mono)" font-size="9.5" font-weight="700" fill="var(--jade)">线性插值 P95 ≈ 17.4s</text>
+          <text x="75" y="103" text-anchor="middle" font-family="var(--font-mono)" font-size="9" fill="var(--text-muted)">≤2.5s</text>
+          <text x="140" y="103" text-anchor="middle" font-family="var(--font-mono)" font-size="9" fill="var(--text-muted)">5s–10s</text>
+          <text x="223" y="103" text-anchor="middle" font-family="var(--font-mono)" font-size="9" font-weight="700" fill="var(--orange)">10s–30s 命中桶</text>
+          <text x="312" y="103" text-anchor="middle" font-family="var(--font-mono)" font-size="9" fill="var(--text-muted)">30s–60s</text>
+          <text x="394" y="103" text-anchor="middle" font-family="var(--font-mono)" font-size="9" fill="var(--text-muted)">&gt;60s</text>
+        </svg>
+      </div>
+      <p class="formula-desc"><span class="code-chip">EstimatePercentileMs</span> 在落入的直方图桶内按累计排名位置做线性插值，彻底修复跨桶时 P95 曲线在 <span class="num">10,000ms</span> 与 <span class="num">30,000ms</span> 之间断层跳变的问题。</p>
+    </article>
+
+    <!-- Formula 2: V1 Null-Bucket Skip & True Baseline -->
+    <article class="card formula-card">
+      <div class="formula-head">
+        <div>
+          <div class="section-label">FORMULA 02 · MIXED V1 / V2 CONTINUITY</div>
+          <h3>V1 空桶跳过与真实基线（杜绝 0.0% 假断崖）</h3>
+        </div>
+        <span class="badge badge-jade">httpapi/kline.go</span>
+      </div>
+      <div class="formula-eq">HasCacheData = (CacheTheoreticalTokens &gt; 0) || (CacheRead &gt; 0) || (CacheWrite &gt; 0)
+Baseline = Median( { candle.Close | candle.HasCacheData == true } )</div>
+      <div class="formula-viz">
+        <svg viewBox="0 0 460 112" xmlns="http://www.w3.org/2000/svg">
+          <line x1="30" y1="90" x2="442" y2="90" stroke="var(--border-strong)" stroke-width="1"/>
+          <!-- Baseline -->
+          <line x1="30" y1="36" x2="442" y2="36" stroke="var(--amber)" stroke-width="1.3" stroke-dasharray="5 3"/>
+          <text x="36" y="31" font-family="var(--font-mono)" font-size="9.5" fill="var(--amber)">真基线中位数 84.2%（仅统计 V2 有效桶）</text>
+          <!-- False drop ghost -->
+          <path d="M 150 38 L 195 86 L 240 86 L 285 35" fill="none" stroke="var(--vermilion)" stroke-width="1.3" stroke-dasharray="3 3" opacity="0.65"/>
+          <text x="218" y="69" text-anchor="middle" font-family="var(--font-mono)" font-size="9" fill="var(--vermilion)">✗ 旧版假跌 0%</text>
+          <!-- Valid segment 1 -->
+          <path d="M 48 42 Q 95 34, 150 38" fill="none" stroke="var(--jade)" stroke-width="2.4"/>
+          <circle cx="48" cy="42" r="3.5" fill="var(--jade)"/>
+          <circle cx="100" cy="36" r="3.5" fill="var(--jade)"/>
+          <circle cx="150" cy="38" r="3.5" fill="var(--jade)"/>
+          <!-- V1 hollow dots -->
+          <circle cx="195" cy="86" r="4" fill="var(--surface)" stroke="var(--text-muted)" stroke-width="1.5"/>
+          <circle cx="240" cy="86" r="4" fill="var(--surface)" stroke="var(--text-muted)" stroke-width="1.5"/>
+          <text x="217" y="103" text-anchor="middle" font-family="var(--font-mono)" font-size="9" fill="var(--text-muted)">V1 无缓存列 (空心断开)</text>
+          <!-- Valid segment 2 -->
+          <path d="M 285 35 Q 350 28, 424 33" fill="none" stroke="var(--jade)" stroke-width="2.4"/>
+          <circle cx="285" cy="35" r="3.5" fill="var(--jade)"/>
+          <circle cx="355" cy="30" r="3.5" fill="var(--jade)"/>
+          <circle cx="424" cy="33" r="3.5" fill="var(--jade)"/>
+          <text x="355" y="103" text-anchor="middle" font-family="var(--font-mono)" font-size="9" fill="var(--jade)">V2 连续段平滑曲线</text>
+        </svg>
+      </div>
+      <p class="formula-desc">后端 <span class="code-chip">computeKlineBaseline</span> 自动跳过无缓存列的 V1 历史桶，前端按连续有效段切分绘制平滑曲线，V1 空点以空心圆标示，防止历史混采拉低基线或制造 0% 假断崖。</p>
+    </article>
+
+    <!-- Formula 3: Failover Rescue Separation -->
+    <article class="card formula-card">
+      <div class="formula-head">
+        <div>
+          <div class="section-label">FORMULA 03 · EXPERIENCE VS SUPPLY</div>
+          <h3>容灾救回率分离（用户无感 vs 供给受损解耦）</h3>
+        </div>
+        <span class="badge badge-blue">detector/engine.go</span>
+      </div>
+      <div class="formula-eq">rescued_ratio = R / A  (A = 有失败尝试的请求数, R = 最终 usage_logs.status='succeeded' 请求数)
+若 A≥10 且 R/A≥80% → HotScore *= 0.55；SupplyRisk = clamp(45·sev + 35·sup + 20·cause/100)</div>
+      <div class="formula-viz">
+        <svg viewBox="0 0 460 112" xmlns="http://www.w3.org/2000/svg">
+          <!-- Input box -->
+          <rect x="12" y="32" width="122" height="48" rx="6" fill="var(--surface)" stroke="var(--border-strong)"/>
+          <text x="73" y="51" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text)">上游尝试失败 A</text>
+          <text x="73" y="67" text-anchor="middle" font-family="var(--font-mono)" font-size="9.5" fill="var(--text-muted)">attempt_req_folded</text>
+          <!-- Split arrows -->
+          <path d="M 134 56 C 165 56, 165 26, 198 26" fill="none" stroke="var(--jade)" stroke-width="2"/>
+          <path d="M 134 56 C 165 56, 165 84, 198 84" fill="none" stroke="var(--amber)" stroke-width="2"/>
+          <!-- Branch 1 -->
+          <rect x="198" y="8" width="248" height="38" rx="6" fill="var(--jade-bg)" stroke="var(--jade-border)"/>
+          <text x="210" y="24" font-size="11" font-weight="700" fill="var(--jade)">用户体验面：R/A ≥ 80% 容灾救回</text>
+          <text x="210" y="38" font-family="var(--font-mono)" font-size="9.5" fill="var(--text-secondary)">HotScore × 0.55 · 绝不误触发全站穿透红警</text>
+          <!-- Branch 2 -->
+          <rect x="198" y="64" width="248" height="38" rx="6" fill="var(--amber-bg)" stroke="var(--amber-border)"/>
+          <text x="210" y="80" font-size="11" font-weight="700" fill="var(--amber)">上游供给面：SupplyRisk 独立保留</text>
+          <text x="210" y="94" font-family="var(--font-mono)" font-size="9.5" fill="var(--text-secondary)">照常置顶供给隐患 + 统计 wasted_fail_credits</text>
+        </svg>
+      </div>
+      <p class="formula-desc">通过 <span class="code-chip">bool_or(a.health_outcome='failure')</span> 按请求折叠并关联 <span class="code-chip">usage_logs</span> 最终结果，避免把「Failover 默默兜底的坏渠道」误报为全站宕机，同时绝不漏掉暗中烧钱的供给隐患。</p>
+    </article>
+
+    <!-- Formula 4: 7-Signal Scoring & Prevalence Tiers -->
+    <article class="card formula-card">
+      <div class="formula-head">
+        <div>
+          <div class="section-label">FORMULA 04 · DETERMINISTIC SCORING &amp; PREVALENCE</div>
+          <h3>确定性 7 信号打分与四级普遍度统一排序</h3>
+        </div>
+        <span class="badge badge-purple">engine.go + kline.go</span>
+      </div>
+      <div class="formula-eq">PrevalenceScore = clamp(0.80 × max(HotScore, rescued ? 0.65·SupplyRisk : 0) + min(20, 1.5·U), 0, 100)
+订阅打满门禁: 总分≥75 (+断崖+错误匹配+上限/画像/周期) → suspected_subscription_exhaustion</div>
+      <div class="formula-viz">
+        <svg viewBox="0 0 460 112" xmlns="http://www.w3.org/2000/svg">
+          <!-- 7-Signal 100pt bar -->
+          <text x="10" y="16" font-family="var(--font-mono)" font-size="9.5" font-weight="700" fill="var(--text-muted)">7 信号确定性满分 100（纯推断上限 suspected，绝不越权升 confirmed）</text>
+          <rect x="10" y="23" width="110" height="22" rx="3" fill="var(--vermilion-bg)" stroke="var(--vermilion-border)"/>
+          <text x="65" y="37" text-anchor="middle" font-family="var(--font-mono)" font-size="9" font-weight="700" fill="var(--vermilion)">断崖 +25</text>
+          <rect x="122" y="23" width="110" height="22" rx="3" fill="var(--orange-bg)" stroke="var(--orange-border)"/>
+          <text x="177" y="37" text-anchor="middle" font-family="var(--font-mono)" font-size="9" font-weight="700" fill="var(--orange)">逼近上限 +25</text>
+          <rect x="234" y="23" width="66" height="22" rx="3" fill="var(--jade-bg)" stroke="var(--jade-border)"/>
+          <text x="267" y="37" text-anchor="middle" font-family="var(--font-mono)" font-size="9" font-weight="700" fill="var(--jade)">对照 +15</text>
+          <rect x="302" y="23" width="46" height="22" rx="3" fill="var(--blue-bg)" stroke="var(--blue-border)"/>
+          <text x="325" y="37" text-anchor="middle" font-family="var(--font-mono)" font-size="8.5" font-weight="700" fill="var(--blue)">连坐+10</text>
+          <rect x="350" y="23" width="44" height="22" rx="3" fill="var(--amber-bg)" stroke="var(--amber-border)"/>
+          <text x="372" y="37" text-anchor="middle" font-family="var(--font-mono)" font-size="8.5" font-weight="700" fill="var(--amber)">429+10</text>
+          <rect x="396" y="23" width="34" height="22" rx="3" fill="var(--purple-bg)" stroke="var(--purple-border)"/>
+          <text x="413" y="37" text-anchor="middle" font-family="var(--font-mono)" font-size="8" font-weight="700" fill="var(--purple)">+10</text>
+          <rect x="432" y="23" width="20" height="22" rx="3" fill="var(--bg-subtle)" stroke="var(--border-strong)"/>
+          <text x="442" y="37" text-anchor="middle" font-family="var(--font-mono)" font-size="8" fill="var(--text-muted)">+5</text>
+
+          <!-- 4 Prevalence Pills -->
+          <text x="10" y="64" font-family="var(--font-mono)" font-size="9.5" font-weight="700" fill="var(--text-muted)">四级普遍度分层 (classifyPrevalence)</text>
+          <rect x="10" y="72" width="106" height="32" rx="5" fill="var(--vermilion-bg)" stroke="var(--vermilion-border)"/>
+          <text x="63" y="86" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--vermilion)">普遍 widespread</text>
+          <text x="63" y="98" text-anchor="middle" font-family="var(--font-mono)" font-size="8.5" fill="var(--text-secondary)">U≥10 或 模型/代理级</text>
+
+          <rect x="122" y="72" width="106" height="32" rx="5" fill="var(--amber-bg)" stroke="var(--amber-border)"/>
+          <text x="175" y="86" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--amber)">较常见 frequent</text>
+          <text x="175" y="98" text-anchor="middle" font-family="var(--font-mono)" font-size="8.5" fill="var(--text-secondary)">U≥3 或 救回F≥30</text>
+
+          <rect x="234" y="72" width="106" height="32" rx="5" fill="var(--blue-bg)" stroke="var(--blue-border)"/>
+          <text x="287" y="86" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--blue)">局部 localized</text>
+          <text x="287" y="98" text-anchor="middle" font-family="var(--font-mono)" font-size="8.5" fill="var(--text-secondary)">小范围未扩散波动</text>
+
+          <rect x="346" y="72" width="106" height="32" rx="5" fill="var(--bg-subtle)" stroke="var(--border-strong)"/>
+          <text x="399" y="86" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--text-secondary)">个别 isolated</text>
+          <text x="399" y="98" text-anchor="middle" font-family="var(--font-mono)" font-size="8.5" fill="var(--text-muted)">U≤1/单人脚本 分≤25</text>
+        </svg>
+      </div>
+      <p class="formula-desc">实库直证（<span class="code-chip">suppressions</span> / 余额暂停 / 余额 ≤0）直接给 <span class="num">95~100</span> 分 <span class="code-chip">confirmed</span>；无余额接口订阅池走 7 信号确定性证据链，并按普遍度压低单用户刷量噪音（权重 <span class="num">×0.20</span>）。</p>
+    </article>
+  </div>
+</section>
+
+<!-- =========================================================
+     TAB 3 · 四视角维度拓展蓝图
+     ========================================================= -->
+<section id="tab-perspectives" class="tab-panel" role="tabpanel">
+  <!-- P0 Base Fix Strip -->
+  <div class="card card-pad" style="margin-bottom:14px; border-left:3px solid var(--jade);">
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap;">
+      <div style="flex:1; min-width:300px;">
+        <div class="section-label" style="color:var(--jade);">P0 PREREQUISITE · ZERO BUSINESS CODE CHANGE</div>
+        <h2 class="section-title" style="margin-bottom:4px;">先做减法再扩维：剥离 60.0% 非推理账单轮询，还原 1.28% 真实 LLM 失败率</h2>
+        <p style="margin:0; font-size:12.3px; color:var(--text-secondary);">
+          近 24h <span class="code-chip">usage_logs</span> 符合条件的 <span class="num">73,628</span> 行中，<span class="num">44,152</span> 行（<strong>60.0%</strong>）为 <span class="code-chip">/v1/dashboard/billing/subscription</span>（37,831）、<span class="code-chip">/v1/v1/dashboard/billing/credit_grants</span>（24,414）、<span class="code-chip">/v1/api/user/self</span>（24,404）等 0 失败账单轮询。仅需在 <span class="code-chip">pulse_read</span> 加 <span class="code-chip">in_protocol IS NOT NULL</span> 即可立即去除 2.5× 失真。
+        </p>
+      </div>
+      <div style="min-width:320px; flex-shrink:0;">
+        <div style="display:flex; justify-content:space-between; gap:12px; font-family:var(--font-mono); font-size:11px; margin-bottom:4px;">
+          <span style="color:var(--vermilion); font-weight:700;">非推理轮询 60.0% (44,152)</span>
+          <span style="color:var(--jade); font-weight:700;">真实 LLM 40.0% (29,476)</span>
+        </div>
+        <div style="height:14px; border-radius:4px; overflow:hidden; display:flex; border:1px solid var(--border-strong);">
+          <div style="width:60%; background:var(--vermilion-border);"></div>
+          <div style="width:40%; background:var(--jade);"></div>
+        </div>
+        <div style="display:flex; justify-content:space-between; gap:12px; font-family:var(--font-mono); font-size:10.5px; color:var(--text-muted); margin-top:4px;">
+          <span>混合假绿: 0.51% (377/73,628)</span>
+          <span style="color:var(--text); font-weight:700;">真失败率: 1.28% (377/29,476)</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Perspective + Phase Filters -->
+  <div class="card filter-dock">
+    <div class="filter-row">
+      <span class="filter-label">思维视角</span>
+      <div id="perspectiveFilters" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
+    </div>
+    <div class="filter-row">
+      <span class="filter-label">落地分期</span>
+      <div id="phaseFilters" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
+    </div>
+  </div>
+
+  <!-- Dynamic Perspective Mental-Model Ribbon -->
+  <div class="card perspective-brief" id="perspectiveBrief"></div>
+
+  <!-- Converged Dimensions Grid -->
+  <div class="roadmap-grid" id="roadmapGrid"></div>
+
+  <!-- Empty Columns Warning (Empirical Fact from #63) -->
+  <div class="empty-cols-note">
+    <strong>实库空列避坑核验（24h 填充率 0.0%，严禁误用造假图表）：</strong>
+    <span class="code-chip">usage_logs.provider_cost_units</span>（上游成本在 <span class="code-chip">usage_attempts.supplier_cost_units</span>）、<span class="code-chip">request_class</span>、<span class="code-chip">agent_type</span>、<span class="code-chip">compaction</span>、<span class="code-chip">context_compacted</span>、<span class="code-chip">usage_attempts.client_aborted</span>、<span class="code-chip">continuous_retry</span>、<span class="code-chip">binding_intact</span>、<span class="code-chip">fallback_trigger</span>；此外 <span class="code-chip">quota_policies</span> 579 行当前全为 <span class="code-chip">user</span>/<span class="code-chip">user_key</span> 级，0 条 <span class="code-chip">provider*</span> 级策略。
+  </div>
+
+  <!-- Dedicated Vanity Metrics Subtraction Callout Box -->
+  <div class="vanity-box">
+    <div class="vanity-head">
+      <h3>✂ 该做减法的虚荣指标（老板面板反自欺红线 · Paul Graham × 第一性原理）</h3>
+      <span class="badge badge-vermilion">严禁新增 / 优先砍掉 · 保持大盘锋利</span>
+    </div>
+    <div class="vanity-grid">
+      <div class="vanity-item">
+        <h4>1. 混入 60% 轮询的混合成功率</h4>
+        <div class="vanity-why">44,152 条零失败账单查询把 1.28% 真实失败率粉饰成 0.51%，大盘全绿但付费用户正在骂娘。</div>
+        <div class="vanity-fix">→ 强制限定 in_protocol IS NOT NULL</div>
+      </div>
+      <div class="vanity-item">
+        <h4>2. 无上下文 5m 原始成本总额</h4>
+        <div class="vanity-why">5 分钟金额看不出 Default Alive 现金流，且按量单价与 0 元订阅池混加毫无决策意义。</div>
+        <div class="vanity-fix">→ 改为分账毛利倒挂 + 未交付沉没税占比</div>
+      </div>
+      <div class="vanity-item">
+        <h4>3. 跨模型 / 跨客户端大锅饭均值</h4>
+        <div class="vanity-why">把 300ms Flash 与 6s 思考模型、把 Codex 主力与测试脚本拉平均，彻底抹平核心卡顿。</div>
+        <div class="vanity-fix">→ 按核心主力模型 × Coding 客户端分舱</div>
+      </div>
+      <div class="vanity-item">
+        <h4>4. 累计总请求 / 总 Token 里程碑</h4>
+        <div class="vanity-why">免费死循环脚本和垃圾流量能刷出暴涨虚荣曲线，但高毛利老客户照样静默流失。</div>
+        <div class="vanity-fix">→ 压低单人噪音，盯紧 VIP 受损收入与留存</div>
+      </div>
+      <div class="vanity-item">
+        <h4>5. 0~100 综合健康总分</h4>
+        <div class="vanity-why">伪精确数字无法对应具体动作，只会制造「88 分还不错」的虚假安全感与认知税。</div>
+        <div class="vanity-fix">→ 直接给受损收入占比、倒挂渠道与调权建议</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- =========================================================
+     TAB 4 · 过去 14 天历史数据回填方案
+     ========================================================= -->
+<section id="tab-backfill" class="tab-panel" role="tabpanel">
+  <!-- 5 Real Measured KPIs -->
+  <div class="kpi-strip">
+    <div class="card kpi-card">
+      <div class="kpi-label">备库可回溯跨度 · V2 覆盖</div>
+      <div class="kpi-val" style="color:var(--jade);">37+ 天 · 100%</div>
+      <div class="kpi-sub"><span class="mono">2026-11-07 ~ 12-14</span>（6 周分区）；缓存/TTFT/TPS 首日即入库</div>
+    </div>
+    <div class="card kpi-card">
+      <div class="kpi-label">14 天源表真实数据量</div>
+      <div class="kpi-val">244.8 万 / 115.5 万</div>
+      <div class="kpi-sub"><span class="mono">usage_logs</span> / <span class="mono">usage_attempts</span>；峰值日 <span class="mono">12-08</span> 22.1 万</div>
+    </div>
+    <div class="card kpi-card">
+      <div class="kpi-label">单 1h 切片实测耗时</div>
+      <div class="kpi-val" style="color:var(--blue);">55.6ms / 684.5ms</div>
+      <div class="kpi-sub">温缓存 / 峰值冷盘（纯 CPU ~145ms，PG 18.6 Skip Scan 0 溢出）</div>
+    </div>
+    <div class="card kpi-card">
+      <div class="kpi-label">14 天单连接限速总耗时</div>
+      <div class="kpi-val" style="color:var(--orange);">3 ~ 5 分钟</div>
+      <div class="kpi-sub">推荐方案 A（336 片 × 200ms 休眠）；保守方案 B 6~8 分钟</div>
+    </div>
+    <div class="card kpi-card">
+      <div class="kpi-label">SQLite 14d 增量 vs 5Gi PVC</div>
+      <div class="kpi-val" style="color:var(--jade);">144 ~ 188 MiB</div>
+      <div class="kpi-sub">仅占 <span class="mono">5Gi</span> PVC <strong>2.8% ~ 3.7%</strong>（实测 <span class="mono">440.3 B/行</span>）</div>
+    </div>
+  </div>
+
+  <!-- 14-Day Daily Measured Volume Interactive Chart -->
+  <div class="card backfill-chart-card">
+    <div class="chart-head">
+      <div>
+        <div class="section-label">EMPIRICAL 14-DAY DAILY PROFILE · cchp-postgres-3 (UTC 2026-12-01 ~ 12-14 10:33Z)</div>
+        <h2 class="section-title">过去 14 天逐日真实行数与 V2 遥测覆盖（悬停或点击任意日期柱查看明细）</h2>
+      </div>
+      <div class="svg-legend">
+        <span class="legend-item"><span class="legend-line" style="background:var(--blue); height:8px; width:10px; border-radius:2px;"></span>usage_logs 总行</span>
+        <span class="legend-item"><span class="legend-line" style="background:var(--orange); height:8px; width:10px; border-radius:2px;"></span>usage_attempts 总行</span>
+        <span class="legend-item"><span class="legend-line" style="background:var(--jade); height:2.5px;"></span>含 ttft_ms 行数</span>
+        <span class="legend-item"><span class="legend-line" style="background:var(--amber); height:2.5px; border-top:2px dashed var(--amber); background:none;"></span>含 cache_theo 行数</span>
+      </div>
+    </div>
+
+    <div class="blueprint-canvas" style="padding:10px 12px;">
+      <svg id="dailyChartSvg" viewBox="0 0 960 228" style="width:100%; height:auto; display:block;" role="img" aria-label="过去14天逐日真实数据量分布图"></svg>
+    </div>
+
+    <div class="day-inspector-strip" id="dayInspector"></div>
+  </div>
+
+  <!-- Current Guardrails vs Zero-Impact Backfill Architecture -->
+  <div class="compare-grid">
+    <div class="card compare-card is-limit">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+        <div>
+          <div class="section-label" style="color:var(--vermilion);">CURRENT CONSTRAINTS</div>
+          <h3 class="section-title">当前为什么无法直接看到过去 14 天？</h3>
+        </div>
+        <span class="badge badge-vermilion">3 处防护窗上限</span>
+      </div>
+      <ul class="compare-list">
+        <li><strong>PG 只读函数硬限 25h / 5m</strong>：<span class="code-chip">pulse_read.traffic_v1</span> 与 <span class="code-chip">traffic_v2</span> 强制检查 <span class="code-chip">to_at - from_at &lt;= 5 minutes</span> 且 <span class="code-chip">from_at &gt;= now() - 25 hours</span>，保护在线轮询不扫长历史。</li>
+        <li><strong>趋势 API 与前端上限 7d</strong>：<span class="code-chip">internal/httpapi/kline.go</span> 当前最大支持 <span class="code-chip">7d</span>（6h 柱），前端 <span class="code-chip">EventTrendView.tsx</span> 尚无 <span class="code-chip">14d</span> / <span class="code-chip">30d</span> 选项与 <span class="code-chip">MM-DD</span> 横轴格式。</li>
+        <li><strong>在线采集仅向前滚动</strong>：<span class="code-chip">runner.go</span> 每 60s 只拉最近 5 分钟写 <span class="code-chip">telemetry_1m</span>（48h）并滚动聚合到 <span class="code-chip">telemetry_5m</span>（已支持 30d 保留），部署前的历史空白不会自动补齐。</li>
+      </ul>
+    </div>
+
+    <div class="card compare-card is-solution">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+        <div>
+          <div class="section-label" style="color:var(--jade);">ZERO-IMPACT CHUNKED BACKFILL</div>
+          <h3 class="section-title">零影响分片回填架构（仅需 4 处小改动）</h3>
+        </div>
+        <div class="plan-switcher" role="group" aria-label="切换回填分片策略">
+          <button class="plan-btn active" type="button" data-plan="planA">推荐方案 A (1h)</button>
+          <button class="plan-btn" type="button" data-plan="planB">保守方案 B (15m)</button>
+        </div>
+      </div>
+
+      <div class="plan-stats-grid" id="planStats"></div>
+
+      <ul class="compare-list">
+        <li><strong>① 新增受控只读回填函数</strong>：在 <span class="code-chip">001_pulse_read_v1.sql</span> 新增 <span class="code-chip">pulse_read.traffic_5m_backfill_v1(from_at, to_at)</span>，允许单窗 <span class="code-chip">&lt;=1h</span>、回溯 <span class="code-chip">&lt;=35d</span>，按 5m 槽聚合输出，仍保持 <span class="code-chip">SECURITY DEFINER</span>、0 表 SELECT、0 PII、<span class="code-chip">work_mem=8MB</span>。</li>
+        <li><strong>② SQLite 存储层零改动</strong>：<span class="code-chip">telemetry_5m</span> 原生保留 30d、43 列全含 V2 字段且 <span class="code-chip">UpsertTrafficBuckets5m</span> 天然幂等覆盖；只写 <span class="code-chip">telemetry_5m</span>，不碰 <span class="code-chip">telemetry_1m</span> 与活跃告警状态机。</li>
+        <li><strong>③ 限速 CLI + ④ 解锁 14d/30d 趋势窗</strong>：新增 <span class="code-chip">cmd/gatepulse backfill</span> 顺序切片拉取；<span class="code-chip">kline.go</span> 放开 <span class="code-chip">14d (12h × 28柱)</span> 与 <span class="code-chip">30d (24h × 30柱)</span>，前端同步展示日期刻度。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- Execution Blueprint + PVC Capacity & Zero-Impact Checklist -->
+  <div class="bottom-two-col">
+    <div class="card card-pad">
+      <div class="section-label">EXECUTION BLUEPRINT · 4-STEP ROLLOUT</div>
+      <h3 class="section-title">分阶段执行步进图与索引加速实证</h3>
+      <div class="steps-track">
+        <div class="step-box">
+          <div class="step-num">STEP 01</div>
+          <h4>注册只读回填函数</h4>
+          <p>在主库受控变更中创建 <span class="code-chip">traffic_5m_backfill_v1</span>（仅增函数不改表结构），仅授 <span class="code-chip">EXECUTE</span> 给 <span class="code-chip">gatepulse_reader</span>。</p>
+        </div>
+        <div class="step-box">
+          <div class="step-num">STEP 02</div>
+          <h4>PG 18.6 Skip Scan 切片</h4>
+          <p>经备库 <span class="code-chip">cchp-postgres-ro</span> 触发周分区裁剪 + 唯一 B-Tree Skip Scan（全库 3 个 org，<strong>Index Searches: 3</strong>），CTE 峰值 ≤2.7 MB 零落盘。</p>
+        </div>
+        <div class="step-box">
+          <div class="step-num">STEP 03</div>
+          <h4>幂等写入 telemetry_5m</h4>
+          <p>单连接顺序遍历 <span class="code-chip">[now-14d, now)</span>，片间休眠 <span class="num">150~200ms</span>，直接 <span class="code-chip">UpsertTrafficBuckets5m</span>；断线可从上一切片续传。</p>
+        </div>
+        <div class="step-box">
+          <div class="step-num">STEP 04</div>
+          <h4>开放 14d / 30d 趋势窗</h4>
+          <p><span class="code-chip">handleKline</span> 路由 <span class="code-chip">prefer5m=true</span>，前端 <span class="code-chip">RANGES</span> 扩充至 <span class="code-chip">14d/30d</span>，并按 14 天基线支撑 VIP 留存与订阅池周期画像。</p>
+        </div>
+      </div>
+
+      <!-- PVC Capacity Gauge -->
+      <div class="pvc-bar-wrap" style="margin-top:14px; padding-top:12px; border-top:1px dashed var(--border);">
+        <div style="display:flex; justify-content:space-between; align-items:baseline; margin-bottom:5px; flex-wrap:wrap; gap:6px;">
+          <span style="font-size:12.2px; font-weight:700;">SQLite 空间占用实测 vs 现有 <span class="code-chip">gatepulse-data</span> 5Gi (5,120 MiB) PVC</span>
+          <span class="mono" style="font-size:11.5px; color:var(--jade); font-weight:700;">实测 440.3 B/行 · 4.20 MiB/万行</span>
+        </div>
+        <div class="pvc-bar" title="5Gi PVC 空间分配比例">
+          <div class="pvc-seg" style="width:2.81%; background:var(--jade);" title="14天均值: 144 MiB (2.8%)"></div>
+          <div class="pvc-seg" style="width:0.86%; background:var(--blue);" title="14天全峰值上限增量: 至 188 MiB (3.7%)"></div>
+          <div class="pvc-seg" style="width:4.18%; background:var(--amber);" title="30天全峰值满保留上限: 至 402 MiB (7.8%)"></div>
+        </div>
+        <div class="pvc-legend">
+          <span><strong style="color:var(--jade);">■ 14d 均值</strong>：<span class="num">34.3</span> 万行 ≈ <strong>144 MiB (2.8%)</strong></span>
+          <span><strong style="color:var(--blue);">■ 14d 峰上限</strong>：<span class="num">44.7</span> 万行 ≈ <strong>188 MiB (3.7%)</strong></span>
+          <span><strong style="color:var(--amber);">■ 30d 峰上限</strong>：<span class="num">95.7</span> 万行 ≈ <strong>402 MiB (7.8%)</strong></span>
+          <span><strong>□ 剩余空间</strong>：<strong>&gt; 4.7 GiB (92.2%)</strong></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Zero-Impact Safeguards Checklist -->
+    <div class="card card-pad">
+      <div class="section-label" style="color:var(--jade);">ZERO-IMPACT PRODUCTION SAFEGUARDS</div>
+      <h3 class="section-title">对主库与线上业务零影响 6 项硬保障</h3>
+      <div class="safeguards-grid">
+        <div class="safeguard-item">
+          <strong>1. 100% 路由只读备库</strong>
+          直连 <span class="code-chip">cchp-postgres-ro</span>（实测 <span class="code-chip">cchp-postgres-3</span> <span class="code-chip">pg_is_in_recovery()=t</span>），绝不触碰写主库连接与 I/O。
+        </div>
+        <div class="safeguard-item">
+          <strong>2. 单连接串行 + 主动限速</strong>
+          严格 1 连接顺序切片，每片间隔 <span class="code-chip">sleep 150~200ms</span>，与在线 60s 采集共用 <span class="code-chip">rolconnlimit=2</span> 围栏不争抢。
+        </div>
+        <div class="safeguard-item">
+          <strong>3. 零磁盘临时溢出</strong>
+          <span class="code-chip">work_mem='8MB'</span> 实测冷峰 CTE 仅占 <span class="num">2.67 MB + 1.24 MB</span>，纯 CPU 仅 <span class="num">~145ms</span>，不挤压共享内存与磁盘。
+        </div>
+        <div class="safeguard-item">
+          <strong>4. 只读事务 + 2s 硬熔断</strong>
+          每次查询包在 <span class="code-chip">BEGIN READ ONLY</span> 与 <span class="code-chip">statement_timeout=2s</span>，方案 B 单片冷峰 <span class="num">&lt;200ms</span>，备库压力瞬时自止。
+        </div>
+        <div class="safeguard-item">
+          <strong>5. 零告警重放 · 零状态污染</strong>
+          回填只写入 <span class="code-chip">telemetry_5m</span>，完全绕过 <span class="code-chip">detector.Evaluate</span>、SreNautix Outbox 与 Telegram 推送，绝不产生历史假告警。
+        </div>
+        <div class="safeguard-item">
+          <strong>6. 幂等 UPSERT · 随时可停</strong>
+          主键 <span class="code-chip">(source_id, grain, ..., ts)</span> 幂等覆盖，中途 <span class="code-chip">Ctrl+C</span> 或 Pod 重启后可精确断点续传，无需清理脏数据。
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<script>
+(function() {
+  'use strict';
+
+  /* =========================================================
+     THEME TOGGLE & PRIMARY TABS
+     ========================================================= */
+  const htmlEl = document.documentElement;
+  const themeBtn = document.getElementById('themeToggle');
+  const themeIcon = document.getElementById('themeIcon');
+  const themeText = document.getElementById('themeText');
+
+  themeBtn.addEventListener('click', () => {
+    const next = htmlEl.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    htmlEl.setAttribute('data-theme', next);
+    themeIcon.textContent = next === 'dark' ? '☀' : '☾';
+    themeText.textContent = next === 'dark' ? '暖瓷浅色' : '深色模式';
+  });
+
+  window.switchTab = function(tabId) {
+    document.querySelectorAll('.nav-tab').forEach(btn => {
+      const active = btn.dataset.tab === tabId;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.querySelectorAll('.tab-panel').forEach(panel => {
+      panel.classList.toggle('active', panel.id === tabId);
+    });
+    if (tabId === 'tab-grains') {
+      requestAnimationFrame(drawMapperRibbons);
+    }
+  };
+
+  document.querySelectorAll('.nav-tab').forEach(btn => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
+  /* =========================================================
+     TAB 1: ARCHITECTURE LINEAGE & TRACE PLAYBACK
+     ========================================================= */
+  const ARCH_NODES = [
+    {
+      id: 'pg_core', stage: 0, x: 16, y: 48, w: 142, h: 122,
+      title: 'CCHP PG 备库', badge: '8 张 FORCE RLS 表', badgeColor: 'jade',
+      sub1: 'cchp-postgres-3 · PG18', sub2: 'pg_is_in_recovery = t',
+      layer: 'L1 · 主数据源',
+      file: 'cchp-data ns · 宿主机 observability',
+      latency: '仅 9 活跃连接 · 周级 RANGE 分区',
+      cadence: '只读备库 · 跨度 37+ 天 (11-07~12-14)',
+      items: [
+        'public.usage_logs：129 列（已读 ~21），周分区 33.0 GB（含索引）',
+        'public.usage_attempts：94 列（已读 ~12），周分区 16.2 GB（含索引）',
+        'public.providers（14 列，37 家 / 36 启用） & provider_keys（44 列，495 密钥：141 active）',
+        'public.provider_key_upstream_states / suppressions / provider_group_bindings',
+        'public.quota_policies（12 列，579 条：370 user_key + 209 user）'
+      ],
+      security: '全部 8 张核心表实测 relrowsecurity=t 且 relforcerowsecurity=t（FORCE RLS），禁止直查原表。'
+    },
+    {
+      id: 'vm_metrics', stage: 0, x: 16, y: 186, w: 142, h: 86,
+      title: 'VictoriaMetrics', badge: '异常触发', badgeColor: 'blue',
+      sub1: 'vmsingle:8428', sub2: '代理 vs 直连分裂',
+      layer: 'L1 · 辅源指标',
+      file: 'internal/adapters/prometheus/adapter.go',
+      latency: '仅异常时按需拉取（正常 0 查询）',
+      cadence: '触发阈值：eligible≥10 & fail≥15%',
+      items: [
+        'cchp_gateway_upstream_attempts_total{network_route="proxy|direct"}',
+        'cchp_gateway_key_cooldown_transitions_total（密钥冷却迁移）',
+        'cchp_usage_journal_oldest_unprojected_seconds（投射滞后）',
+        '用于 Pass 2 区分代理出口故障 vs 上游直连故障'
+      ],
+      security: '只读 PromQL 预置查询模板，不暴露内部节点拓扑或代理 IP 列表。'
+    },
+    {
+      id: 'loki_logs', stage: 0, x: 16, y: 286, w: 142, h: 86,
+      title: 'Loki 白名单日志', badge: 'Proxy≥40%', badgeColor: 'blue',
+      sub1: 'loki:3100', sub2: '3 条固定模板',
+      layer: 'L1 · 辅源日志',
+      file: 'internal/adapters/loki/adapter.go',
+      latency: '严格条件触发（零全量扫日志）',
+      cadence: '仅当 ProxyFaultRatio ≥ 0.40',
+      items: [
+        '白名单 1：executor_upstream_proxy_failure（命中即升 confirmed）',
+        '白名单 2：executor_upstream_failure',
+        '白名单 3：request_server_error',
+        '严禁任意 LogQL，返回前强制剥离 proxy_route 与原始错误体'
+      ],
+      security: '零自由查询接口，彻底杜绝日志注入或将上游敏感响应体带入前端。'
+    },
+    {
+      id: 'cn_ai', stage: 0, x: 16, y: 386, w: 142, h: 74,
+      title: '只读国模 AI 解读', badge: '人工按需', badgeColor: 'amber',
+      sub1: 'ccx.autobits.cc/v1', sub2: 'glm-5-turbo 跨家族',
+      layer: 'L1 · 按需解读源',
+      file: 'internal/explain/explainer.go',
+      latency: '后台轮询 0 消耗 · 日限 200k tokens',
+      cadence: '仅 POST /api/phenomena/{id}/explain',
+      items: [
+        '主模型 glm-5-turbo → 回退 kimi-k2.5 → kimi-k2-turbo-preview → MiniMax-M2.5-highspeed',
+        '跨家族避让：若故障模型属 glm 家族则自动跳过并优先调用 kimi',
+        '单次最多试 2 模型，全失败自动回退确定性规则中文摘要'
+      ],
+      security: '输入仅含脱敏聚合证据，严禁改写现象状态机、配额校准基线或公开状态。'
+    },
+    {
+      id: 'pulse_read', stage: 1, x: 192, y: 52, w: 142, h: 158,
+      title: 'pulse_read 函数包', badge: '5 个函数', badgeColor: 'orange',
+      sub1: 'SECURITY DEFINER', sub2: '实测 40.2 ms / 80 行',
+      layer: 'L2 · 只读隔离层',
+      file: 'integrations/cchp/postgres/001_pulse_read_v1.sql',
+      latency: 'traffic_v2(5m) 实测 40.2 ms',
+      cadence: '优先 traffic_v2，42883/42501 降级 v1',
+      items: [
+        'traffic_v2(from_at, to_at)：40 列，含缓存/TPS/失败损耗/请求直方图',
+        'traffic_v1(from_at, to_at)：34 列，兼容兜底函数',
+        'top_users_v1(from_at, to_at)：Top 20，脱敏 U01..U20 + org_md5前8位',
+        'supply_v1()：23 列，row_kind ∈ {key, policy, binding, provider}',
+        'error_summary_v1(from_at, to_at)：限 50 组固定中文模板，零原文报错'
+      ],
+      security: 'owner=postgres + SET search_path = pg_catalog, pg_temp + SET work_mem = 8MB；gatepulse_reader 在 role_table_grants 为 0 行。'
+    },
+    {
+      id: 'sec_guard', stage: 1, x: 192, y: 232, w: 142, h: 112,
+      title: '执行围栏与脱敏', badge: 'connlimit=2', badgeColor: 'jade',
+      sub1: 'timeout 2s · lock 100ms', sub2: '25h 回看 / 5m 窗上限',
+      layer: 'L2 · 角色与事务围栏',
+      file: 'internal/adapters/cchp/adapter.go',
+      latency: '单次事务锁定 2s 熔断上限',
+      cadence: '每次查询 BEGIN READ ONLY',
+      items: [
+        'gatepulse_reader：rolsuper=f, rolbypassrls=f, rolconnlimit=2',
+        '角色默认：default_transaction_read_only=on, idle_in_tx=5s',
+        '窗口保护：to_at - from_at <= 5m 且 from_at >= now - 25h',
+        '零密文、零 API Key 原文、零用户邮箱/姓名流出库外'
+      ],
+      security: '双重纵深防护：PG 角色层参数 + Go 适配器每次 SET LOCAL 超时双重约束。'
+    },
+    {
+      id: 'collector', stage: 2, x: 366, y: 72, w: 134, h: 162,
+      title: '60s 采集调度器', badge: '4 独立粒度', badgeColor: 'orange',
+      sub1: 'runner.go · +0~5s 抖动', sub2: '连败 ≥3 退避至 5m',
+      layer: 'L3 · 采集与调度',
+      file: 'internal/collector/runner.go',
+      latency: '每 60s 拉取 [now-5m, now)',
+      cadence: '60s 轮询 · 每 10m 过期 GC',
+      items: [
+        '粒度 1：request_model（用户体验/缓存/TTFT/TPS/计费）',
+        '粒度 2：request_model_provider（渠道视角体验/缓存/TPS）',
+        '粒度 3：attempt_model_provider（供给健康/救回率/上游损耗）',
+        '粒度 4：attempt_model_key（单密钥 401/429/5xx 细分）',
+        '同步拉取 top_users_v1 与 supply_v1（失败时回退本地快照）'
+      ],
+      security: '四套粒度严格隔离存储，严禁跨粒度相加造成重复计数。'
+    },
+    {
+      id: 'enrich_gate', stage: 2, x: 366, y: 266, w: 134, h: 108,
+      title: '异常辅源门控', badge: '按需补证', badgeColor: 'blue',
+      sub1: 'eligible ≥ 10', sub2: 'fail_ratio ≥ 15%',
+      layer: 'L3 · 条件补证路由',
+      file: 'internal/collector/runner.go',
+      latency: '静默期零额外请求',
+      cadence: '仅当任一渠道 5m 桶越线时触发',
+      items: [
+        '命中门槛后并发拉取 error_summary_v1 与 VictoriaMetrics 代理指标',
+        '仅当 VM 显示 ProxyFaultRatio >= 0.40 才继续调用 Loki',
+        '大幅降低正常态下的 PG / VM / Loki 读放大'
+      ],
+      security: '条件触发防止故障雪崩期间放大可观测后端查询负载。'
+    },
+    {
+      id: 'sqlite_ts', stage: 3, x: 532, y: 66, w: 134, h: 152,
+      title: 'SQLite 时序双表', badge: '1m + 5m', badgeColor: 'jade',
+      sub1: 'telemetry_1m (48h)', sub2: 'telemetry_5m (30d)',
+      layer: 'L4 · 零 CGO 存储',
+      file: 'internal/store/sqlite/store.go',
+      latency: '实测 440.3 B/行 · WAL 模式',
+      cadence: '写 1m 并幂等 rollup5m',
+      items: [
+        'modernc.org/sqlite：WAL + synchronous=FULL + busy_timeout=5000',
+        '连接分离：严格单写连接（MaxOpenConns=1 + wmu）+ 4 只读连接（query_only=ON）',
+        'telemetry_1m / telemetry_5m 均为完整 43 列，含 V2 缓存/TPS/失败损耗',
+        'UpsertTrafficBuckets5m 天然幂等覆盖，14 天回填无需改动表结构'
+      ],
+      security: '金额 units 以十进制字符串持久化（math/big.Int），严禁 float64/JS Number 精度丢失。'
+    },
+    {
+      id: 'sqlite_state', stage: 3, x: 532, y: 248, w: 134, h: 142,
+      title: '状态与校准库', badge: '15 张治理表', badgeColor: 'neutral',
+      sub1: 'phenomena / supply', sub2: 'cliff / quota / outbox',
+      layer: 'L4 · 现象与基线状态',
+      file: 'internal/store/sqlite/store.go',
+      latency: '活跃现象按 fingerprint 唯一防重',
+      cadence: '保留：现象 30d · 用户错误 24h · Outbox 7d',
+      items: [
+        'supply_snapshots（30d）、user_error_buckets（24h）',
+        'phenomena & phenomenon_events（活跃唯一指纹，30m 复发复用）',
+        'cliff_samples、verification_feedback、quota_baselines（30d MAD 校准）',
+        'notification_outbox（有序投递）、audit_logs、silences'
+      ],
+      security: 'ExternalSignal 契约已预留只读槽位（最多 +10 分，禁触状态页与配额基线）。'
+    },
+    {
+      id: 'detector', stage: 4, x: 698, y: 74, w: 120, h: 168,
+      title: '5-Pass 判因引擎', badge: '确定性规则', badgeColor: 'orange',
+      sub1: '5m vs 30m 基线', sub2: '7 信号满分 100',
+      layer: 'L5 · 异常检测与判因',
+      file: 'internal/detector/engine.go',
+      latency: '内存确定性计算 < 5ms',
+      cadence: '每次 RunOnce 后立即 Evaluate',
+      items: [
+        '防自污染基线：优先选用 [now-35m, now-15m) 更健康早段基线',
+        'Pass 1 模型级供给 / Pass 2 代理出口 / Pass 3 单渠道（直证优先 + 7 信号打分）',
+        'Pass 4 单用户刷量降权（×0.20） / Pass 5 连续 3~5 轮 ≤5% 恢复滞回',
+        '分离用户体验（HotScore ×0.55）与供给隐患（SupplyRisk）'
+      ],
+      security: '纯推断上限为 suspected，只有实库直证或人工核实可升为 confirmed。'
+    },
+    {
+      id: 'outbox', stage: 4, x: 698, y: 274, w: 120, h: 108,
+      title: 'Outbox & SSE', badge: '实时推送', badgeColor: 'blue',
+      sub1: 'SreNautix Webhook', sub2: 'SSE tick 实时推送',
+      layer: 'L5 · 通知与广播',
+      file: 'internal/collector/runner.go',
+      latency: '按 per-episode 有序投递',
+      cadence: '每周期推送 SSE tick',
+      items: [
+        '有序 per-episode Outbox 投递严格 firing / resolved 载荷给 SreNautix',
+        '保持同一 episode 的 labels 与 starts_at 恒定确保指纹稳定',
+        'SSE broadcast("tick") 通知前端静默刷新最新大盘状态'
+      ],
+      security: '历史回填完全绕过此通道，杜绝历史数据重放触发线上通知风暴。'
+    },
+    {
+      id: 'api_ui', stage: 5, x: 848, y: 66, w: 116, h: 174,
+      title: 'API & 四视图大盘', badge: '5 卡 + 4 面板', badgeColor: 'jade',
+      sub1: '/api/overview', sub2: '/api/kline 趋势轴',
+      layer: 'L6 · 呈现与查询层',
+      file: 'internal/httpapi/server.go & kline.go',
+      latency: '4 只读连接并发毫秒级响应',
+      cadence: 'SSE 触发 + 按需时间窗切片',
+      items: [
+        '顶部 5 张体征卡：缓存命中 / 首字与均速 / 成功率 / 中断空输出 / 成本损耗',
+        '首页 4 大面板：热点问题 / 活跃模型健康表 / 实时走势 / 上游渠道分布',
+        'Level-2 趋势图：15m~7d（回填后扩 14d/30d）OHLC 波动带 + 真实基线'
+      ],
+      security: '只读投影展示，管理台认证隔离，所有数字 tabular-nums 精准呈现。'
+    },
+    {
+      id: 'drawer_ai', stage: 5, x: 848, y: 270, w: 116, h: 146,
+      title: '诊断抽屉 & AI', badge: 'Level-3 下钻', badgeColor: 'amber',
+      sub1: '5 类错误 + 密钥', sub2: '同行对照 + 群通告',
+      layer: 'L6 · 根因处置层',
+      file: 'web/src/components/SliceDiagnosticDrawer.tsx',
+      latency: '点击任意时间柱或热点即开',
+      cadence: '按需人工核实 + AI 解读',
+      items: [
+        '消费点击时间柱（401/403、429、5xx、中断、空输出）与受影响 Top-5 密钥',
+        '同模型 peer_providers 横向对比 + 确定性证据打分明细',
+        '一键触发国模只读研判 + 复制脱敏群通告 + 人工核实反馈回写校准'
+      ],
+      security: '仅人工确认样本才允许进入 30 天 MAD 抗污染额度校准。'
+    }
+  ];
+
+  const ARCH_EDGES = [
+    { id: 'e1', from: 'pg_core', to: 'pulse_read', stage: 1, dashed: false, path: 'M 158 106 L 192 106' },
+    { id: 'e2', from: 'pulse_read', to: 'sec_guard', stage: 1, dashed: true, path: 'M 263 210 L 263 232' },
+    { id: 'e3', from: 'pulse_read', to: 'collector', stage: 2, dashed: false, path: 'M 334 128 L 366 128' },
+    { id: 'e4', from: 'vm_metrics', to: 'enrich_gate', stage: 2, dashed: true, path: 'M 158 221 L 344 221 Q 354 221 354 231 L 354 284 Q 354 294 366 294' },
+    { id: 'e5', from: 'loki_logs', to: 'enrich_gate', stage: 2, dashed: true, path: 'M 158 358 L 366 358' },
+    { id: 'e6', from: 'collector', to: 'enrich_gate', stage: 2, dashed: true, path: 'M 433 234 L 433 266' },
+    { id: 'e7', from: 'collector', to: 'sqlite_ts', stage: 3, dashed: false, path: 'M 500 132 L 532 132' },
+    { id: 'e8', from: 'collector', to: 'sqlite_state', stage: 3, dashed: false, path: 'M 500 185 C 516 185, 516 286, 532 286' },
+    { id: 'e9', from: 'enrich_gate', to: 'sqlite_state', stage: 3, dashed: true, path: 'M 500 320 L 532 320' },
+    { id: 'e10', from: 'sqlite_ts', to: 'detector', stage: 4, dashed: false, path: 'M 666 142 L 698 142' },
+    { id: 'e11', from: 'sqlite_state', to: 'detector', stage: 4, dashed: false, path: 'M 666 286 C 682 286, 682 198, 698 198' },
+    { id: 'e12', from: 'detector', to: 'outbox', stage: 4, dashed: false, path: 'M 758 242 L 758 274' },
+    { id: 'e13', from: 'sqlite_ts', to: 'api_ui', stage: 5, dashed: false, path: 'M 666 102 C 750 42, 795 42, 848 102' },
+    { id: 'e14', from: 'detector', to: 'api_ui', stage: 5, dashed: false, path: 'M 818 148 L 848 148' },
+    { id: 'e15', from: 'outbox', to: 'api_ui', stage: 5, dashed: true, path: 'M 818 310 C 833 310, 833 212, 848 212' },
+    { id: 'e16', from: 'api_ui', to: 'drawer_ai', stage: 5, dashed: false, path: 'M 906 240 L 906 270' },
+    { id: 'e17', from: 'cn_ai', to: 'drawer_ai', stage: 5, dashed: true, path: 'M 158 432 C 420 462, 740 458, 848 366' }
+  ];
+
+  const STAGES = [
+    {
+      idx: 0, code: 'S1', name: '源库与辅源', focusNode: 'pg_core',
+      title: '阶段 1 · 源头数据层（CCHP PG 备库 + VM/Loki + 国模 AI）',
+      sql: 'cchp-postgres-3 (PG 18.6 备库) · 8 张 FORCE RLS 表',
+      latency: '全库仅 9 活跃连接 · 历史跨度 37+ 天',
+      columns: ['usage_logs (129列, 周分区)', 'usage_attempts (94列, 周分区)', 'providers / provider_keys / suppressions / quota_policies', 'VM proxy|direct 指标 + Loki 3 白名单模板'],
+      security: '8 张核心表全部 FORCE RLS；只连只读备库 cchp-postgres-3，绝不直查业务写主库。'
+    },
+    {
+      idx: 1, code: 'S2', name: '零表权限隔离', focusNode: 'pulse_read',
+      title: '阶段 2 · pulse_read SECURITY DEFINER 只读隔离层',
+      sql: 'pulse_read.traffic_v2(from_at, to_at) + 4 个辅助函数',
+      latency: '实测 40.2 ms（5m 窗，返回 80 行，work_mem=8MB）',
+      columns: ['40 列聚合输出：含缓存读/写/理论值、TPS、失败损耗、直方图', 'top_users_v1 脱敏 U01..U20 + org_md5前8位', 'supply_v1 按 key|policy|binding|provider 分行零密文'],
+      security: 'gatepulse_reader 在 role_table_grants 为 0 行（零表 SELECT 权限），硬设 connlimit=2 / timeout=2s / lock_timeout=100ms。'
+    },
+    {
+      idx: 2, code: 'S3', name: '60s 四粒度采集', focusNode: 'collector',
+      title: '阶段 3 · 60s Collector 调度与 4 严格独立粒度',
+      sql: 'internal/collector/runner.go → RunOnce([now-5m, now))',
+      latency: '60s 周期 + 0~5s 随机抖动（连败 ≥3 次退避 5m）',
+      columns: ['request_model / request_model_provider（用户端体验）', 'attempt_model_provider / attempt_model_key（上游供给）', '仅当 eligible≥10 且 fail≥15% 才触发 error_summary + VM/Loki'],
+      security: '4 套粒度严格独立落盘，绝不跨粒度混加；静默期零辅源查询压力。'
+    },
+    {
+      idx: 3, code: 'S4', name: 'SQLite 双层落盘', focusNode: 'sqlite_ts',
+      title: '阶段 4 · 零 CGO SQLite 1m/5m Rollup 与状态库',
+      sql: 'UpsertTrafficBuckets1m + rollup5m → UpsertTrafficBuckets5m',
+      latency: '实测 440.3 B/行 · WAL + 1 写 / 4 读连接分离',
+      columns: ['telemetry_1m（43 列，保留 48h，供近 35m 实时检测）', 'telemetry_5m（43 列，保留 30d，支撑长周期趋势与 14d 回填）', 'supply_snapshots / phenomena / cliff_samples / quota_baselines'],
+      security: '金额 units 全程 big.Int + 规范十进制字符串存储；活跃现象按 fingerprint 唯一索引防重。'
+    },
+    {
+      idx: 4, code: 'S5', name: '5-Pass 判因排序', focusNode: 'detector',
+      title: '阶段 5 · 确定性 5-Pass 判因与容灾救回分离',
+      sql: 'internal/detector/engine.go → Evaluate(5m vs 30m baseline)',
+      latency: '内存确定性计算 < 5 ms · 零 LLM 消耗',
+      columns: ['优先取 [now-35m, now-15m) 早段健康基线防自污染', '7 信号满分 100 订阅打满推断 + 4 级普遍度分级', '容灾救回 R/A≥80%：HotScore×0.55 同时保留 SupplyRisk'],
+      security: '确定性推断封顶 suspected；恢复需连续 3~5 轮 ≤5% 滞回确认，有序 Outbox 投递 SreNautix。'
+    },
+    {
+      idx: 5, code: 'S6', name: 'API 与四视图大盘', focusNode: 'api_ui',
+      title: '阶段 6 · HTTP API 投影、四视图大盘与诊断抽屉',
+      sql: 'GET /api/overview · GET /api/kline · POST /api/phenomena/{id}/explain',
+      latency: '4 只读 SQLite 连接并发毫秒级响应 + SSE tick',
+      columns: ['顶部 5 体征卡 + 首页 4 大面板（热点/模型表/走势/渠道分布）', 'Level-2 OHLC 波动带趋势图（线性插值 P95 + V1 空桶跳过）', 'Level-3 诊断抽屉：5 类错误 + Top-5 密钥 + 同行对照 + 国模跨家族研判'],
+      security: '全站只读呈现，人工核实样本经 MAD 抗污染校准后才可更新 30 天经验上限。'
+    }
+  ];
+
+  let activeStage = -1; // -1 = overview
+  let selectedNodeId = 'pulse_read';
+  let playTimer = null;
+
+  const archEdgesG = document.getElementById('archEdges');
+  const archPacketsG = document.getElementById('archPackets');
+  const archNodesG = document.getElementById('archNodes');
+  const stagePillsEl = document.getElementById('stagePills');
+  const inspectorEl = document.getElementById('lineageInspector');
+  const btnPlay = document.getElementById('btnPlay');
+
+  function svgEl(tag, attrs = {}) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+  }
+
+  function buildArchDiagram() {
+    // Render Stage Pills
+    stagePillsEl.innerHTML = '';
+    STAGES.forEach(s => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'stage-pill';
+      b.dataset.stage = s.idx;
+      b.innerHTML = `<span class="s-code">${s.code}</span><span>${s.name}</span>`;
+      b.addEventListener('click', () => {
+        stopPlayback();
+        setStage(s.idx);
+      });
+      stagePillsEl.appendChild(b);
+    });
+
+    // Render Edges
+    archEdgesG.innerHTML = '';
+    ARCH_EDGES.forEach(edge => {
+      const p = svgEl('path', {
+        id: `edge-${edge.id}`,
+        d: edge.path,
+        class: `svg-edge ${edge.dashed ? 'edge-dashed' : ''}`,
+        'marker-end': 'url(#arrow-muted)'
+      });
+      archEdgesG.appendChild(p);
+    });
+
+    // Render Nodes
+    archNodesG.innerHTML = '';
+    const colorMap = {
+      jade: ['var(--jade-bg)', 'var(--jade-border)', 'var(--jade)'],
+      amber: ['var(--amber-bg)', 'var(--amber-border)', 'var(--amber)'],
+      blue: ['var(--blue-bg)', 'var(--blue-border)', 'var(--blue)'],
+      orange: ['var(--orange-bg)', 'var(--orange-border)', 'var(--orange)'],
+      neutral: ['var(--bg-subtle)', 'var(--border)', 'var(--text-secondary)']
+    };
+
+    ARCH_NODES.forEach(n => {
+      const g = svgEl('g', { class: 'svg-node', id: `node-${n.id}`, tabindex: '0', role: 'button', 'aria-label': n.title });
+      g.appendChild(svgEl('rect', { class: 'node-box', x: n.x, y: n.y, width: n.w, height: n.h, rx: 7 }));
+
+      // Top accent strip
+      const [bgC, bdC, txC] = colorMap[n.badgeColor] || colorMap.neutral;
+      g.appendChild(svgEl('rect', { x: n.x + 8, y: n.y + 8, width: n.w - 16, height: 19, rx: 4, fill: bgC, stroke: bdC, 'stroke-width': 0.9 }));
+      const bTxt = svgEl('text', { x: n.x + n.w / 2, y: n.y + 20.5, 'text-anchor': 'middle', 'font-family': 'var(--font-mono)', 'font-size': '9.5', 'font-weight': '700', fill: txC });
+      bTxt.textContent = n.badge;
+      g.appendChild(bTxt);
+
+      // Node Title
+      const t = svgEl('text', { x: n.x + 9, y: n.y + 45, 'font-size': '11.8', 'font-weight': '700', fill: 'var(--text)' });
+      t.textContent = n.title;
+      g.appendChild(t);
+
+      // Subline 1
+      const s1 = svgEl('text', { x: n.x + 9, y: n.y + 62, 'font-family': 'var(--font-mono)', 'font-size': '9.0', fill: 'var(--text-secondary)' });
+      s1.textContent = n.sub1;
+      g.appendChild(s1);
+
+      // Subline 2
+      if (n.h >= 82) {
+        const s2 = svgEl('text', { x: n.x + 9, y: n.y + 77, 'font-family': 'var(--font-mono)', 'font-size': '8.9', fill: 'var(--text-muted)' });
+        s2.textContent = n.sub2;
+        g.appendChild(s2);
+      }
+
+      // Extra detail pill inside tall nodes
+      if (n.h >= 120) {
+        const lineY = n.y + n.h - 24;
+        g.appendChild(svgEl('line', { x1: n.x + 9, y1: lineY - 8, x2: n.x + n.w - 9, y2: lineY - 8, stroke: 'var(--border)', 'stroke-dasharray': '2 2' }));
+        const hint = svgEl('text', { x: n.x + 9, y: lineY + 8, 'font-family': 'var(--font-mono)', 'font-size': '8.8', fill: 'var(--orange)' });
+        hint.textContent = `S${n.stage + 1} · 点击查看明细 →`;
+        g.appendChild(hint);
+      }
+
+      g.addEventListener('click', () => {
+        stopPlayback();
+        activeStage = -1;
+        selectedNodeId = n.id;
+        renderArchState();
+      });
+      g.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          g.click();
+        }
+      });
+      archNodesG.appendChild(g);
+    });
+
+    renderArchState();
+  }
+
+  function renderArchState() {
+    // Update Stage Pills
+    stagePillsEl.querySelectorAll('.stage-pill').forEach(p => {
+      const idx = Number(p.dataset.stage);
+      p.classList.toggle('active', activeStage === idx);
+      p.classList.toggle('visited', activeStage > idx);
+    });
+
+    // Determine active nodes & edges
+    const connectedEdgeIds = new Set();
+    const connectedNodeIds = new Set();
+
+    if (activeStage >= 0) {
+      ARCH_NODES.forEach(n => { if (n.stage === activeStage) connectedNodeIds.add(n.id); });
+      ARCH_EDGES.forEach(e => {
+        if (e.stage === activeStage) {
+          connectedEdgeIds.add(e.id);
+          connectedNodeIds.add(e.from);
+          connectedNodeIds.add(e.to);
+        }
+      });
+    } else if (selectedNodeId) {
+      connectedNodeIds.add(selectedNodeId);
+      ARCH_EDGES.forEach(e => {
+        if (e.from === selectedNodeId || e.to === selectedNodeId) {
+          connectedEdgeIds.add(e.id);
+          connectedNodeIds.add(e.from);
+          connectedNodeIds.add(e.to);
+        }
+      });
+    }
+
+    ARCH_NODES.forEach(n => {
+      const g = document.getElementById(`node-${n.id}`);
+      const isSelected = activeStage < 0 && n.id === selectedNodeId;
+      const isStageMatch = activeStage >= 0 && n.stage === activeStage;
+      const isDim = (activeStage >= 0 && !connectedNodeIds.has(n.id)) ||
+                    (activeStage < 0 && selectedNodeId && !connectedNodeIds.has(n.id));
+      g.classList.toggle('is-selected', isSelected);
+      g.classList.toggle('is-stage-active', isStageMatch);
+      g.classList.toggle('is-dimmed', isDim);
+    });
+
+    archPacketsG.innerHTML = '';
+    ARCH_EDGES.forEach(e => {
+      const el = document.getElementById(`edge-${e.id}`);
+      const isActive = connectedEdgeIds.has(e.id);
+      const isFlowing = activeStage >= 0 && e.stage === activeStage;
+      el.classList.toggle('edge-active', isActive && !isFlowing);
+      el.classList.toggle('edge-flowing', isFlowing);
+      el.classList.toggle('edge-dimmed', !isActive && (activeStage >= 0 || !!selectedNodeId));
+      el.setAttribute('marker-end', isActive ? 'url(#arrow-active)' : 'url(#arrow-muted)');
+
+      if (isFlowing) {
+        const dot = svgEl('circle', { r: '3.6', fill: 'var(--orange)', stroke: 'var(--surface)', 'stroke-width': '1.2' });
+        const anim = svgEl('animateMotion', { dur: '1.15s', repeatCount: 'indefinite', path: e.path });
+        dot.appendChild(anim);
+        archPacketsG.appendChild(dot);
+      }
+    });
+
+    renderInspector();
+  }
+
+  function renderInspector() {
+    if (activeStage >= 0) {
+      const s = STAGES[activeStage];
+      inspectorEl.innerHTML = `
+        <div class="inspector-head">
+          <div>
+            <div class="section-label" style="color:var(--orange);">TRACE PLAYBACK · ${s.code} / S6</div>
+            <h3 class="inspector-title">${s.title}</h3>
+          </div>
+          <span class="badge badge-orange">回放中</span>
+        </div>
+        <div class="inspector-kv">
+          <div class="kv-box">
+            <div class="kv-label">核心函数 / 执行入口</div>
+            <div class="kv-val">${s.sql}</div>
+          </div>
+          <div class="kv-box">
+            <div class="kv-label">实测耗时 / 节奏</div>
+            <div class="kv-val">${s.latency}</div>
+          </div>
+        </div>
+        <div class="inspector-block">
+          <h4>本阶段读取字段与关键处理</h4>
+          <ul class="inspector-list">
+            ${s.columns.map(c => `<li>${c}</li>`).join('')}
+          </ul>
+        </div>
+        <div class="security-callout">
+          <strong>安全与隔离边界：</strong>${s.security}
+        </div>
+      `;
+      return;
+    }
+
+    const n = ARCH_NODES.find(x => x.id === selectedNodeId) || ARCH_NODES[4];
+    inspectorEl.innerHTML = `
+      <div class="inspector-head">
+        <div>
+          <div class="section-label">${n.layer}</div>
+          <h3 class="inspector-title">${n.title}</h3>
+          <div class="inspector-sub mono">${n.file}</div>
+        </div>
+        <span class="badge badge-${n.badgeColor}">${n.badge}</span>
+      </div>
+      <div class="inspector-kv">
+        <div class="kv-box">
+          <div class="kv-label">实测性能 / 规模</div>
+          <div class="kv-val">${n.latency}</div>
+        </div>
+        <div class="kv-box">
+          <div class="kv-label">触发节奏 / 条件</div>
+          <div class="kv-val">${n.cadence}</div>
+        </div>
+      </div>
+      <div class="inspector-block">
+        <h4>核心表、函数与字段事实</h4>
+        <ul class="inspector-list">
+          ${n.items.map(i => `<li>${i}</li>`).join('')}
+        </ul>
+      </div>
+      <div class="security-callout">
+        <strong>隐私与安全边界：</strong>${n.security}
+      </div>
+    `;
+  }
+
+  function setStage(idx) {
+    activeStage = idx;
+    selectedNodeId = STAGES[idx].focusNode;
+    renderArchState();
+  }
+
+  function stopPlayback() {
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
+    btnPlay.textContent = '▶ 播放全链路';
+  }
+
+  btnPlay.addEventListener('click', () => {
+    if (playTimer) {
+      stopPlayback();
+      return;
+    }
+    if (activeStage < 0 || activeStage >= STAGES.length - 1) {
+      setStage(0);
+    } else {
+      setStage(activeStage + 1);
+    }
+    btnPlay.textContent = '⏸ 暂停回放';
+    playTimer = setInterval(() => {
+      if (activeStage >= STAGES.length - 1) {
+        setStage(0);
+      } else {
+        setStage(activeStage + 1);
+      }
+    }, 2600);
+  });
+
+  document.getElementById('btnPrev').addEventListener('click', () => {
+    stopPlayback();
+    setStage(activeStage <= 0 ? STAGES.length - 1 : activeStage - 1);
+  });
+
+  document.getElementById('btnNext').addEventListener('click', () => {
+    stopPlayback();
+    setStage(activeStage < 0 || activeStage >= STAGES.length - 1 ? 0 : activeStage + 1);
+  });
+
+  document.getElementById('btnReset').addEventListener('click', () => {
+    stopPlayback();
+    activeStage = -1;
+    selectedNodeId = 'pulse_read';
+    renderArchState();
+  });
+
+  /* =========================================================
+     TAB 2: 4 GRAINS <-> 7 UI COMPONENTS MAPPER
+     ========================================================= */
+  const GRAINS = [
+    {
+      id: 'request_model', name: 'request_model', badge: 'usage_logs', rows: '3,518 行/峰值日',
+      dims: 'org=all · prov=all · key=""',
+      desc: '用户端最终体验：成功率、缓存命中、TTFT/Duration 10桶直方图、AvgTPS、客户端计费、单用户集中度'
+    },
+    {
+      id: 'request_model_provider', name: 'request_model_provider', badge: 'usage_logs', rows: '6,234 行/峰值日',
+      dims: 'model × provider（不含直方图）',
+      desc: '各渠道视角的用户体验、缓存命中（cache_read/theo）与输出均速 TPS'
+    },
+    {
+      id: 'attempt_model_provider', name: 'attempt_model_provider', badge: 'usage_attempts', rows: '9,274 行/峰值日',
+      dims: 'model × provider · 折叠救回 JOIN',
+      desc: '上游供给健康、尝试延迟直方图、失败请求数 A、容灾救回 R、上游成本与失败损耗、空输出率'
+    },
+    {
+      id: 'attempt_model_key', name: 'attempt_model_key', badge: 'usage_attempts', rows: '12,877 行/峰值日',
+      dims: 'model × provider × key',
+      desc: '单密钥级别失败细分（401/403 鉴权、429 限流、5xx 故障）与单密钥上游成本消耗'
+    },
+    {
+      id: 'supply_detector', name: 'supply_v1 + detector', badge: '状态与规则', rows: '495 Key / 37 渠道',
+      dims: 'key|policy|binding|provider + 现象状态机',
+      desc: '密钥抑制/余额状态、5-Pass 判因结果、7 信号证据链、Top-20 脱敏异常用户与按需 AI 研判'
+    }
+  ];
+
+  const UI_TARGETS = [
+    {
+      id: 'health_strip', name: '顶部 5 张体征卡', comp: 'HealthStrip.tsx', api: '/api/overview → business_health',
+      primary: ['request_model', 'attempt_model_provider'], secondary: [],
+      detail: '卡1 缓存命中 / 卡2 首字&均速 / 卡3 成功率主取 request_model（5m vs 30m 基线）；卡3 救回数、卡4 空输出、卡5 上游成本与无效损耗补取 attempt_model_provider（0 Cr 订阅池回显 client_credits_5m）。'
+    },
+    {
+      id: 'hot_issues', name: '热点问题排行', comp: 'HotIssueSurface.tsx', api: '/api/overview → ranked_issues',
+      primary: ['supply_detector', 'attempt_model_provider'], secondary: ['attempt_model_key'],
+      detail: '核心源自 detector 判因现象（含普遍度分级），读时叠加 attempt_model_provider 30m 基线、attempt_model_key Top-5 异常密钥及 supply_snapshots 余额/抑制态；支持重点关注/全部活跃/近期已恢复。'
+    },
+    {
+      id: 'model_table', name: '活跃模型健康表', comp: 'ModelHealthTable.tsx', api: '/api/overview → model_health_grid',
+      primary: ['request_model'], secondary: ['attempt_model_provider'],
+      detail: '主列（用户成功率、缓存率、P95 TTFT、AvgTPS、客户端计费）来自 request_model；兜底救回数、上游成本、空输出与无效损耗来自 attempt_model_provider 独立关联。'
+    },
+    {
+      id: 'platform_pulse', name: '全站体验实时走势', comp: 'PlatformPulseCard.tsx', api: '/api/overview → sparklines (6h)',
+      primary: ['request_model'], secondary: [],
+      detail: '读取近 6h telemetry_5m 的 request_model 桶，拼接最新 telemetry_1m 尾段去重（最多 24 点），驱动「缓存命中 / 首字时延 / 成功率」3 个实时曲线 Tab。'
+    },
+    {
+      id: 'provider_dist', name: '上游渠道健康分布', comp: 'ProviderHealthCard.tsx', api: '/api/overview → provider_health_grid',
+      primary: ['attempt_model_provider', 'supply_detector'], secondary: [],
+      detail: '基于 attempt_model_provider 5m 聚合算各渠道可用率、救回与损耗，结合 supply_snapshots 的活跃/受抑密钥数、余额与活跃异常计数。'
+    },
+    {
+      id: 'trend_kline', name: 'Level-2 趋势时间轴', comp: 'EventTrendView.tsx', api: 'GET /api/kline?model=&provider=&range=&metric=',
+      primary: ['request_model', 'request_model_provider', 'attempt_model_provider'], secondary: [],
+      detail: '动态路由：指定 provider 时 metric=cache 主用 request_model_provider，failure|latency 主用 attempt_model_provider；未指定 provider 时主用 request_model 并由 attempt_model_provider 补齐救回/上游损耗/空输出。'
+    },
+    {
+      id: 'diag_drawer', name: 'Level-3 时段诊断抽屉', comp: 'SliceDiagnosticDrawer.tsx', api: 'klineCandle + /api/phenomena/{id}/explain',
+      primary: ['attempt_model_key', 'supply_detector'], secondary: ['attempt_model_provider', 'request_model_provider'],
+      detail: '展示所点时间柱的 5 类错误 Chip（401/403、429、5xx、中断、空输出）、attempt_model_key 受影响密钥明细、同模型 peer_providers 横向对照、确定性证据链与一键国模 AI 研判。'
+    }
+  ];
+
+  let mapSelection = { type: 'grain', id: 'request_model' };
+
+  function buildMapper() {
+    const grainList = document.getElementById('grainList');
+    const uiList = document.getElementById('uiList');
+
+    GRAINS.forEach(g => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'grain-item';
+      btn.id = `grain-${g.id}`;
+      btn.innerHTML = `
+        <div class="item-top">
+          <span class="item-name mono">${g.name}</span>
+          <span class="badge badge-neutral mono">${g.rows}</span>
+        </div>
+        <div class="item-meta">${g.desc}</div>
+      `;
+      btn.addEventListener('click', () => {
+        mapSelection = { type: 'grain', id: g.id };
+        updateMapper();
+      });
+      grainList.appendChild(btn);
+    });
+
+    UI_TARGETS.forEach(u => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ui-item';
+      btn.id = `ui-${u.id}`;
+      btn.innerHTML = `
+        <div class="item-top">
+          <span class="item-name">${u.name}</span>
+          <span class="code-chip">${u.comp}</span>
+        </div>
+        <div class="item-meta mono">${u.api}</div>
+      `;
+      btn.addEventListener('click', () => {
+        mapSelection = { type: 'ui', id: u.id };
+        updateMapper();
+      });
+      uiList.appendChild(btn);
+    });
+
+    document.getElementById('btnClearMap').addEventListener('click', () => {
+      mapSelection = null;
+      updateMapper();
+    });
+
+    updateMapper();
+  }
+
+  function updateMapper() {
+    const activeGrainsPrimary = new Set();
+    const activeGrainsSecondary = new Set();
+    const activeUIsPrimary = new Set();
+    const activeUIsSecondary = new Set();
+
+    if (mapSelection) {
+      if (mapSelection.type === 'grain') {
+        UI_TARGETS.forEach(u => {
+          if (u.primary.includes(mapSelection.id)) activeUIsPrimary.add(u.id);
+          if (u.secondary.includes(mapSelection.id)) activeUIsSecondary.add(u.id);
+        });
+      } else {
+        const target = UI_TARGETS.find(u => u.id === mapSelection.id);
+        if (target) {
+          target.primary.forEach(g => activeGrainsPrimary.add(g));
+          target.secondary.forEach(g => activeGrainsSecondary.add(g));
+        }
+      }
+    }
+
+    GRAINS.forEach(g => {
+      const el = document.getElementById(`grain-${g.id}`);
+      const isSel = mapSelection && mapSelection.type === 'grain' && mapSelection.id === g.id;
+      const isPri = activeGrainsPrimary.has(g.id);
+      const isSec = activeGrainsSecondary.has(g.id);
+      el.classList.toggle('selected', isSel);
+      el.classList.toggle('linked-primary', !isSel && isPri);
+      el.classList.toggle('linked-secondary', !isSel && !isPri && isSec);
+      el.classList.toggle('dimmed', !!mapSelection && !isSel && !isPri && !isSec);
+    });
+
+    UI_TARGETS.forEach(u => {
+      const el = document.getElementById(`ui-${u.id}`);
+      const isSel = mapSelection && mapSelection.type === 'ui' && mapSelection.id === u.id;
+      const isPri = activeUIsPrimary.has(u.id);
+      const isSec = activeUIsSecondary.has(u.id);
+      el.classList.toggle('selected', isSel);
+      el.classList.toggle('linked-primary', !isSel && isPri);
+      el.classList.toggle('linked-secondary', !isSel && !isPri && isSec);
+      el.classList.toggle('dimmed', !!mapSelection && !isSel && !isPri && !isSec);
+    });
+
+    renderMappingDetail();
+    drawMapperRibbons();
+  }
+
+  function drawMapperRibbons() {
+    const svg = document.getElementById('mapperSvg');
+    const svgRect = svg.getBoundingClientRect();
+    if (!svgRect.width || !svgRect.height) return;
+
+    const W = 150;
+    const H = Math.max(410, Math.round(svgRect.height));
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.innerHTML = '';
+
+    const grainY = {};
+    GRAINS.forEach(g => {
+      const r = document.getElementById(`grain-${g.id}`).getBoundingClientRect();
+      grainY[g.id] = (r.top + r.height / 2) - svgRect.top;
+    });
+
+    const uiY = {};
+    UI_TARGETS.forEach(u => {
+      const r = document.getElementById(`ui-${u.id}`).getBoundingClientRect();
+      uiY[u.id] = (r.top + r.height / 2) - svgRect.top;
+    });
+
+    const connections = [];
+    UI_TARGETS.forEach(u => {
+      u.primary.forEach(gid => connections.push({ gid, uid: u.id, kind: 'primary' }));
+      u.secondary.forEach(gid => connections.push({ gid, uid: u.id, kind: 'secondary' }));
+    });
+
+    connections.forEach(c => {
+      const y1 = grainY[c.gid];
+      const y2 = uiY[c.uid];
+      if (y1 == null || y2 == null) return;
+
+      const isHit = !mapSelection ||
+        (mapSelection.type === 'grain' && mapSelection.id === c.gid) ||
+        (mapSelection.type === 'ui' && mapSelection.id === c.uid);
+
+      const d = `M 2 ${y1.toFixed(1)} C ${W * 0.46} ${y1.toFixed(1)}, ${W * 0.54} ${y2.toFixed(1)}, ${W - 2} ${y2.toFixed(1)}`;
+      const stroke = !isHit
+        ? 'var(--border)'
+        : (c.kind === 'primary' ? 'var(--jade)' : 'var(--blue)');
+
+      const path = svgEl('path', {
+        d,
+        fill: 'none',
+        stroke,
+        'stroke-width': isHit ? (c.kind === 'primary' ? '2.2' : '1.8') : '1',
+        'stroke-dasharray': c.kind === 'secondary' ? '4 3' : 'none',
+        opacity: isHit ? '0.92' : '0.22'
+      });
+      svg.appendChild(path);
+    });
+  }
+
+  function renderMappingDetail() {
+    const box = document.getElementById('mappingDetail');
+    if (!mapSelection) {
+      box.innerHTML = `
+        <div>
+          <div class="section-label">ALL-TO-ALL MAPPING</div>
+          <div style="font-weight:700; font-size:13.5px;">全部 4 粒度 + 供给状态 → 7 大界面组件</div>
+          <div style="font-size:11.8px; color:var(--text-muted); margin-top:3px;">峰值日 2026-12-08 合计 31,903 行 5m 桶</div>
+        </div>
+        <div style="font-size:12.3px; color:var(--text-secondary);">
+          点击左侧任意 <strong>粒度卡片</strong> 查看它喂给了哪些大盘卡片，或点击右侧任意 <strong>前端组件</strong> 查看其主/辅数据粒度与精确 API 路由契约。
+        </div>
+      `;
+      return;
+    }
+
+    if (mapSelection.type === 'grain') {
+      const g = GRAINS.find(x => x.id === mapSelection.id);
+      const pri = UI_TARGETS.filter(u => u.primary.includes(g.id));
+      const sec = UI_TARGETS.filter(u => u.secondary.includes(g.id));
+      box.innerHTML = `
+        <div>
+          <div class="section-label" style="color:var(--orange);">SELECTED GRAIN · ${g.badge}</div>
+          <div class="mono" style="font-weight:700; font-size:14px;">${g.name}</div>
+          <div class="mono" style="font-size:11.5px; color:var(--text-muted); margin-top:3px;">${g.dims} · ${g.rows}</div>
+        </div>
+        <div style="font-size:12.3px; color:var(--text-secondary); display:flex; flex-direction:column; gap:6px;">
+          <div><strong>核心产出字段：</strong>${g.desc}</div>
+          <div>
+            <strong>主驱动组件：</strong>${pri.length ? pri.map(u => `<span class="badge badge-jade" style="margin-right:4px;">${u.name}</span>`).join('') : '<span class="badge badge-neutral">无</span>'}
+            ${sec.length ? `<strong style="margin-left:8px;">辅助补齐：</strong>${sec.map(u => `<span class="badge badge-blue" style="margin-right:4px;">${u.name}</span>`).join('')}` : ''}
+          </div>
+        </div>
+      `;
+    } else {
+      const u = UI_TARGETS.find(x => x.id === mapSelection.id);
+      box.innerHTML = `
+        <div>
+          <div class="section-label" style="color:var(--orange);">SELECTED UI SURFACE</div>
+          <div style="font-weight:700; font-size:14px;">${u.name} <span class="code-chip">${u.comp}</span></div>
+          <div class="mono" style="font-size:11.3px; color:var(--text-muted); margin-top:3px;">${u.api}</div>
+        </div>
+        <div style="font-size:12.3px; color:var(--text-secondary); display:flex; flex-direction:column; gap:6px;">
+          <div>
+            <strong>主数据源：</strong>${u.primary.map(id => `<span class="badge badge-jade mono" style="margin-right:4px;">${id}</span>`).join('')}
+            ${u.secondary.length ? `<strong style="margin-left:6px;">辅源：</strong>${u.secondary.map(id => `<span class="badge badge-blue mono" style="margin-right:4px;">${id}</span>`).join('')}` : ''}
+          </div>
+          <div>${u.detail}</div>
+        </div>
+      `;
+    }
+  }
+
+  window.addEventListener('resize', () => {
+    if (document.getElementById('tab-grains').classList.contains('active')) {
+      drawMapperRibbons();
+    }
+  });
+
+  /* =========================================================
+     TAB 3: 4-PERSPECTIVE ROADMAP & FILTERING
+     ========================================================= */
+  const PERSPECTIVES = [
+    {
+      id: 'all', name: '全部视角汇总', badge: '10 项收敛维度',
+      headline: '四位顶级思维模型交叉收口：先砍噪音与虚荣指标，再以现有 CCHP 实库高填充列零改业务快速落地 P0',
+      summary: '马斯克盯物理成本与白痴税，Paul Graham 守住高价值大客户留存与信任，Karpathy 揭穿 HTTP 200 下的沉默降智，张一鸣把监控升级为渠道赛马与舆情飞轮。'
+    },
+    {
+      id: 'musk', name: '马斯克 · 第一性原理与成本', badge: '3 项维度',
+      headline: '第一性原理物理底线：1 次用户请求 → 1 次尝试 → 100% 理论缓存命中 → 100% 交付且正毛利',
+      summary: '对照 cchp-postgres-3 24h 实测，1.66× 冗余尝试扇出、51.3% 缓存撕裂、55%+ fallback 兜底估价与 141 活跃 Key 吃灰盲区正在悄悄吞噬老板利润。'
+    },
+    {
+      id: 'pg', name: 'Paul Graham · 留存与反虚荣', badge: '2 项维度 + 5 项减法',
+      headline: 'Founder Mode 核心追问：我现在是 Default Alive 还是正在失血？真正付钱的程序员用得爽吗？',
+      summary: '砍掉混入 60% 轮询的假绿与综合健康分，改按消费额锁定脱敏 Top-20 付费户算「受损收入占比」，死盯 Coding 主力（Codex 26.3k + Claude Code 3.6k）会话夭折与模型保真。'
+    },
+    {
+      id: 'karpathy', name: 'Karpathy · LLM 沉默降智', badge: '3 项维度',
+      headline: '超越 HTTP 5xx：LLM 的真实可靠性由 99%→99.9% 尾部行为（March of Nines）与锯齿状退化决定',
+      summary: 'HTTP 200 OK 时用户仍骂「变蠢/卡死」，根源在 17.1% 静默模型重映射、52.3% 思考 Token 膨胀、51.3% 缓存撕裂、19.1% 协议转换与上游排队 RTT 混叠。'
+    },
+    {
+      id: 'yiming', name: '张一鸣 · 渠道赛马与舆情飞轮', badge: '2 项维度',
+      headline: 'Context not Control：对抗规模扩大后的负规模效应，从「被动看盘」升级为「调度决策引擎」',
+      summary: '补齐尝试级速度/成本/对冲损耗盲区构建五维渠道赛马榜（变更后按 config_snapshot_version 闭环验证），并复用冻结的 ExternalSignal 契约构建 TG 群遥测领先度与绿盘盲区反查飞轮。'
+    }
+  ];
+
+  const ROADMAP_ITEMS = [
+    {
+      id: 'dim-musk-1', perspective: 'musk', pLabel: '马斯克 · 白痴指数', pColor: 'orange',
+      phases: ['P0'], phaseLabel: 'P0 · 现库立即可做', phaseBadge: 'jade',
+      title: '冗余扇出与未交付沉没税（1.66× 白痴税）',
+      pain: '24h 仅 29,476 次真实 LLM 请求却触发 49,074 次上游尝试（failover 10.6% + hedge 8.8% + retry 2.3%），约 1/4 尝试未交付给用户；现版过滤了 hedge_lost 导致 8.8% 对冲烧钱彻底隐身。',
+      cols: [
+        { name: 'usage_attempts.attempt_kind', rate: 'hedge 8.8% / failover 10.6%' },
+        { name: 'delivered_to_user', rate: '75.2%' },
+        { name: 'supplier_cost_units', rate: '36.5%>0' },
+        { name: 'platform_cost_units', rate: '16.9%>0' },
+        { name: 'result (含 hedge_lost)', rate: '100%' }
+      ],
+      display: '升级 Card 5 副卡 + 渠道级「Primary / Failover / Hedge / Retry」堆叠条与沉没税红警',
+      effort: '扩充 pulse_read 只读 SQL，零改业务代码'
+    },
+    {
+      id: 'dim-musk-2', perspective: 'musk', pLabel: '马斯克 · 物理损耗', pColor: 'orange',
+      phases: ['P0', 'P1'], phaseLabel: 'P0 归因 → P1 美元化', phaseBadge: 'jade',
+      title: 'Prompt 缓存撕裂美元账单',
+      pain: '实库 51.3% 尝试存在 cache_gap_tokens > 0，仅看命中率百分比无痛感；需拆清是路由失粘切号（43.8%）还是协议转换（19.1%）或配置发布在白烧真金白银。',
+      cols: [
+        { name: 'usage_attempts.cache_gap_tokens', rate: '51.3%>0' },
+        { name: 'affinity_matched', rate: '56.2%' },
+        { name: 'usage_logs.converted', rate: '19.1%' },
+        { name: 'cache_write_5m_tokens', rate: '0.8%>0' },
+        { name: 'config_snapshot_version', rate: '100%' }
+      ],
+      display: '缓存卡下钻「失粘 vs 转换撕裂瀑布条」+ 发版拐点竖线 + P1 折算额外损耗 Credits',
+      effort: 'P0 现库 Token 归因；P1 乘模型缓存价差表'
+    },
+    {
+      id: 'dim-musk-3', perspective: 'musk', pLabel: '马斯克 · 单位经济学', pColor: 'orange',
+      phases: ['P0', 'P1'], phaseLabel: 'P0 倒挂 → P1 月费 ROI', phaseBadge: 'jade',
+      title: '分账真实毛利倒挂 & 订阅池产出 ROI',
+      pain: '按量渠道与 0 上游单价订阅池混算掩盖倒挂；55%+ 账单走 fallback 估价，叠加 52.3% 高价思考 Token 极易倒贴；141 个活跃 Key 缺乏吃灰监控。',
+      cols: [
+        { name: 'usage_logs.billing_source', rate: 'fallback 55%+' },
+        { name: 'reasoning_tokens', rate: '52.3%>0' },
+        { name: 'billed_list_cost_units', rate: '63.0%>0' },
+        { name: 'providers.cost_multiplier_ppm', rate: '100%' },
+        { name: 'provider_keys.upstream_managed_group', rate: '76/495' }
+      ],
+      display: '「按量毛利倒挂红榜」与「订阅池 24h 牌价产出/吃灰榜」双分舱视图（严禁混加）',
+      effort: 'P0 现库分账；P1 仅在 SQLite subscription_profiles 增 monthly_fee_usd'
+    },
+    {
+      id: 'dim-pg-1', perspective: 'pg', pLabel: 'Paul Graham · 留存', pColor: 'purple',
+      phases: ['P0'], phaseLabel: 'P0 · 现库立即可做', phaseBadge: 'jade',
+      title: '高价值大客户受损预警（Revenue-at-Risk）',
+      pain: '1.28% 失败率如果砸在贡献 80% 营收的头部付费户头上就会直接掉大钱；现 top_users_v1 按 fails DESC 排序，榜首全被免费死循环脚本占满。',
+      cols: [
+        { name: 'usage_logs.cost_units', rate: '按消费降序' },
+        { name: 'user_id / org_id (脱敏 VIP-01..20)', rate: '零 PII' },
+        { name: 'health_outcome / status', rate: '100%' },
+        { name: 'ttft_ms', rate: '99.3%' },
+        { name: 'client_id', rate: '99.2%' }
+      ],
+      display: '首页「受损收入占比 %」条件警报条（平时静默，越线高亮）+ 脱敏 Top-20 付费户体验表',
+      effort: '新增只读函数 pulse_read.vip_impact_v1，零改业务'
+    },
+    {
+      id: 'dim-pg-2', perspective: 'pg', pLabel: 'Paul Graham · 口碑', pColor: 'purple',
+      phases: ['P0', 'P1', 'P2'], phaseLabel: 'P0 会话 → P1 留存 → P2 续费', phaseBadge: 'amber',
+      title: 'Coding 高峰心流夭折 & 模型保真红线',
+      pain: '主力编程用户（Codex 26.3k + Claude Code 3.6k）连续报错后直接放弃会话；17.1% 请求模型重映射若被视为「买满血给缩水」，会触发社区信任崩塌。',
+      cols: [
+        { name: 'usage_logs.client_id', rate: '99.2%' },
+        { name: 'client_session_id', rate: '73.1%' },
+        { name: 'requested_model vs final_model', rate: '差异 17.1%' },
+        { name: 'reasoning_effort vs effective', rate: '77.0%' },
+        { name: '14d 历史分区消费对比', rate: 'P1 复用' }
+      ],
+      display: '「Coding 主力舱」高峰无中断率 + 会话夭折率 + 保真红线徽章 + 14d 大客户静默流失抽屉',
+      effort: 'P0 现库即做；P1 借 14d 回填做 7d vs 前 7d 留存；P2 接外部续费/退坑'
+    },
+    {
+      id: 'dim-karpathy-1', perspective: 'karpathy', pLabel: 'Karpathy · 锯齿退化', pColor: 'blue',
+      phases: ['P0'], phaseLabel: 'P0 · 现库立即可做', phaseBadge: 'jade',
+      title: '纯净 LLM 口径 & 协议转换 / IDE 客户端锯齿切片',
+      pain: '原生接口全绿但 openaicompat→anthropic（3,637 次）或特定 IDE 客户端在某次配置发布后定向报错，是 LLM 网关最典型的锯齿凹陷点。',
+      cols: [
+        { name: 'usage_logs.in_protocol / out_protocol', rate: 'LLM 100%' },
+        { name: 'converted', rate: '19.1%' },
+        { name: 'client_id (cl_codex / cl_claude_code)', rate: '99.2%' },
+        { name: 'streaming', rate: '82.5%' },
+        { name: 'config_snapshot_version', rate: '100%' }
+      ],
+      display: '剥离非推理轮询 + 协议转换/客户端故障矩阵 + 趋势图 config_snapshot_version 变更竖线',
+      effort: '直接基于现有 usage_logs 枚举列扩展聚合'
+    },
+    {
+      id: 'dim-karpathy-2', perspective: 'karpathy', pLabel: 'Karpathy · 沉默降智', pColor: 'blue',
+      phases: ['P0'], phaseLabel: 'P0 · 现库立即可做', phaseBadge: 'jade',
+      title: 'HTTP 200 下的沉默降智与思考膨胀黑洞',
+      pain: '52.3% 请求有 reasoning_tokens > 0，当推理模型陷入思考死循环（高 thinking / 极短有效 output）或被静默压低 reasoning_effort_effective，HTTP 200 却让用户直呼「变蠢了」。',
+      cols: [
+        { name: 'usage_logs.reasoning_tokens', rate: '52.3%>0' },
+        { name: 'reasoning_effort / effective', rate: '77.0% / 77.2%' },
+        { name: 'requested_model != final_model', rate: '17.1%' },
+        { name: 'output_tokens / status=interrupted', rate: '100%' },
+        { name: 'failure_class=EMPTY_OUTPUT', rate: '已入库' }
+      ],
+      display: '模型健康表新增「静默降级率 / 思考膨胀比」列 + Level-3 诊断抽屉沉默退化告警 Chip',
+      effort: '零改业务，纯读现有 usage_logs 高填充字段'
+    },
+    {
+      id: 'dim-karpathy-3', perspective: 'karpathy', pLabel: 'Karpathy · 长尾 9', pColor: 'blue',
+      phases: ['P0', 'P1'], phaseLabel: 'P0 解耦 → P1 长尾分位', phaseBadge: 'amber',
+      title: '首字排队与网络 RTT 解耦 & 流式慢卡尾部',
+      pain: '全站 P95 TTFT 分不清是代理建连慢还是上游算力排队，且漏掉「未超时但 1~2 tok/s 折磨人」的流式慢卡尾部（注：chunk 级流内停顿归 P2 埋点）。',
+      cols: [
+        { name: 'usage_logs.ttfb_ms vs ttft_ms', rate: '99.3%' },
+        { name: 'usage_attempts.ttfb_ms / ttft_ms', rate: '75.2%' },
+        { name: 'usage_attempts.tps_milli', rate: '73.9%>0' },
+        { name: 'usage_logs.streaming', rate: '82.5%' },
+        { name: 'attempt_provider_count', rate: '>1 占 11.8%' }
+      ],
+      display: '趋势图「TTFB 网络 + 上游排队 (ttft-ttfb)」双层堆叠带与 P99 尾部线 + 渠道缓存保真散点图',
+      effort: 'P0 算网络/排队拆解；P1 扩充尝试级直方图分桶'
+    },
+    {
+      id: 'dim-yiming-1', perspective: 'yiming', pLabel: '张一鸣 · 供需赛马', pColor: 'jade',
+      phases: ['P1'], phaseLabel: 'P1 · 轻量扩展聚合', phaseBadge: 'amber',
+      title: '上游渠道五维综合赛马榜与只读调权建议',
+      pain: '现版丢失单渠道尝试级 TTFT/TPS 与对冲损耗，只知道「谁挂了」，不知道同模型下「该给谁加权、给谁降权、哪个订阅池每天几点必打满」。',
+      cols: [
+        { name: 'usage_attempts.ttft_ms / tps_milli', rate: '75.2% / 73.9%' },
+        { name: 'route_reason / candidate_score', rate: '100%' },
+        { name: 'group_tag / upstream_error_kind', rate: '99.6% / 20.3%' },
+        { name: 'cache_gap_tokens / supplier_cost', rate: '51.3% / 36.5%' },
+        { name: '14d 回填 telemetry_5m', rate: '24h×7d 周期' }
+      ],
+      display: '同模型五维赛马榜（稳度×首字×均速×缓存×成本）+ 订阅池 24h×7d 打满热力图 + 调权后按 config_snapshot_version 验证闭环',
+      effort: '扩展 attempt_model_provider 聚合列 + 复用 14d 历史回填'
+    },
+    {
+      id: 'dim-yiming-2', perspective: 'yiming', pLabel: '张一鸣 · 舆情飞轮', pColor: 'jade',
+      phases: ['P2'], phaseLabel: 'P2 · 接入外部 TG 源', phaseBadge: 'blue',
+      title: '内外双轨舆情飞轮：遥测领先度 Δt & 绿盘盲区反查',
+      pain: '规模扩大后最怕「TG 群已经炸锅，内部监控却一片绿」的负规模效应；无需无意义词云，只需量化监控是否跑在用户前面并反哺检测规则。',
+      cols: [
+        { name: 'domain.ExternalSignal (已冻结契约)', rate: '源码已预留' },
+        { name: 'source_kind=telegram_cluster', rate: '未来 /crawler' },
+        { name: 'topic: outage|slow|quota|auth|regression', rate: '固定枚举' },
+        { name: 'Δt = T_tg_cluster - T_telemetry', rate: '领先度度量' },
+        { name: '护栏: ≤+10 辅助分 / 禁触状态页', rate: '硬约束' }
+      ],
+      display: 'Level-2 趋势轴叠加 TG 吐槽气泡 + 「遥测领先 Δt」徽标 + 「绿盘吐槽盲区反查队列」（自动关联降级/思考/缓存/发版）',
+      effort: '独立只读 TG 脱敏聚类器对接既有 ExternalSignal 接口'
+    }
+  ];
+
+  let activePerspective = 'all';
+  let activePhase = 'ALL';
+
+  function buildPerspectivesTab() {
+    const pContainer = document.getElementById('perspectiveFilters');
+    const phContainer = document.getElementById('phaseFilters');
+
+    PERSPECTIVES.forEach(p => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'filter-pill';
+      b.dataset.pid = p.id;
+      b.innerHTML = `<span>${p.name}</span><span class="mono" style="font-size:10.5px; opacity:0.78;">${p.badge}</span>`;
+      b.addEventListener('click', () => {
+        activePerspective = p.id;
+        renderPerspectives();
+      });
+      pContainer.appendChild(b);
+    });
+
+    const PHASES = [
+      { id: 'ALL', label: '全部分期 (10)', cls: '' },
+      { id: 'P0', label: 'P0 · 现库字段立即可做 (8)', cls: 'phase-p0' },
+      { id: 'P1', label: 'P1 · 轻量扩展聚合 (5)', cls: 'phase-p1' },
+      { id: 'P2', label: 'P2 · 接入 TG 舆情等外部源 (2)', cls: 'phase-p2' }
+    ];
+
+    PHASES.forEach(ph => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `filter-pill ${ph.cls}`;
+      b.dataset.phase = ph.id;
+      b.textContent = ph.label;
+      b.addEventListener('click', () => {
+        activePhase = ph.id;
+        renderPerspectives();
+      });
+      phContainer.appendChild(b);
+    });
+
+    renderPerspectives();
+  }
+
+  function renderPerspectives() {
+    document.querySelectorAll('#perspectiveFilters .filter-pill').forEach(b => {
+      b.classList.toggle('active', b.dataset.pid === activePerspective);
+    });
+    document.querySelectorAll('#phaseFilters .filter-pill').forEach(b => {
+      b.classList.toggle('active', b.dataset.phase === activePhase);
+    });
+
+    const pObj = PERSPECTIVES.find(x => x.id === activePerspective) || PERSPECTIVES[0];
+    const filtered = ROADMAP_ITEMS.filter(item => {
+      const matchP = activePerspective === 'all' || item.perspective === activePerspective;
+      const matchPh = activePhase === 'ALL' || item.phases.includes(activePhase);
+      return matchP && matchPh;
+    });
+
+    document.getElementById('perspectiveBrief').innerHTML = `
+      <div class="perspective-brief-body">
+        <div class="section-label">${pObj.name}</div>
+        <h3>${pObj.headline}</h3>
+        <p>${pObj.summary}</p>
+      </div>
+      <div class="badge badge-orange mono">当前命中 ${filtered.length} / ${ROADMAP_ITEMS.length} 项维度</div>
+    `;
+
+    const grid = document.getElementById('roadmapGrid');
+    if (!filtered.length) {
+      grid.innerHTML = `<div class="card card-pad" style="grid-column:1/-1; text-align:center; color:var(--text-muted);">当前「视角 × 分期」组合下无匹配项，点击「全部分期」查看该视角的全部演进维度。</div>`;
+      return;
+    }
+
+    grid.innerHTML = filtered.map(item => `
+      <article class="card idea-card">
+        <div class="idea-top">
+          <h3 class="idea-title">${item.title}</h3>
+          <div class="idea-badges">
+            <span class="badge badge-${item.pColor}">${item.pLabel}</span>
+            <span class="badge badge-${item.phaseBadge}">${item.phaseLabel}</span>
+          </div>
+        </div>
+        <p class="idea-pain">${item.pain}</p>
+        <div class="idea-cols">
+          ${item.cols.map(c => `<span class="col-tag">${c.name}<span class="fill-rate">${c.rate}</span></span>`).join('')}
+        </div>
+        <div class="idea-footer">
+          <span><strong>展示形态：</strong>${item.display}</span>
+          <span class="mono" style="color:var(--text-muted);">${item.effort}</span>
+        </div>
+      </article>
+    `).join('');
+  }
+
+  /* =========================================================
+     TAB 4: 14-DAY BACKFILL EMPIRICAL CHART & PLAN SWITCHER
+     ========================================================= */
+  const DAILY_DATA = [
+    { date: '12-01', full: '2026-12-01', logs: 184245, client: 172654, cache: 65183, ttft: 125138, tps: 123315, att: 181669, nonHedge: 179403 },
+    { date: '12-02', full: '2026-12-02', logs: 203957, client: 193552, cache: 49684, ttft: 59212, tps: 57961, att: 80807, nonHedge: 78244 },
+    { date: '12-03', full: '2026-12-03', logs: 210723, client: 200967, cache: 53188, ttft: 61066, tps: 60316, att: 74570, nonHedge: 73284 },
+    { date: '12-04', full: '2026-12-04', logs: 154949, client: 145563, cache: 28966, ttft: 33387, tps: 32677, att: 47753, nonHedge: 46935 },
+    { date: '12-05', full: '2026-12-05', logs: 143743, client: 134247, cache: 24300, ttft: 27102, tps: 27028, att: 32844, nonHedge: 32612 },
+    { date: '12-06', full: '2026-12-06', logs: 191184, client: 181500, cache: 47181, ttft: 54403, tps: 54199, att: 85605, nonHedge: 84975 },
+    { date: '12-07', full: '2026-12-07', logs: 207671, client: 197945, cache: 67436, ttft: 78910, tps: 77938, att: 110518, nonHedge: 108890 },
+    { date: '12-08', full: '2026-12-08 (峰值日)', logs: 221107, client: 210870, cache: 69450, ttft: 81462, tps: 80603, att: 122757, nonHedge: 114896, peak: true },
+    { date: '12-09', full: '2026-12-09', logs: 197081, client: 187768, cache: 53456, ttft: 69437, tps: 68280, att: 103559, nonHedge: 97989 },
+    { date: '12-10', full: '2026-12-10', logs: 189348, client: 179321, cache: 60368, ttft: 69016, tps: 68132, att: 87264, nonHedge: 84881 },
+    { date: '12-11', full: '2026-12-11', logs: 179971, client: 170199, cache: 54305, ttft: 62393, tps: 61758, att: 81105, nonHedge: 78319 },
+    { date: '12-12', full: '2026-12-12', logs: 163452, client: 153697, cache: 47851, ttft: 54561, tps: 54206, att: 70766, nonHedge: 67205 },
+    { date: '12-13', full: '2026-12-13', logs: 137954, client: 128421, cache: 33658, ttft: 37150, tps: 36938, att: 47699, nonHedge: 45873 },
+    { date: '12-14*', full: '2026-12-14 (至 10:33Z)', logs: 62630, client: 59125, cache: 17747, ttft: 20252, tps: 19776, att: 27913, nonHedge: 26749 }
+  ];
+
+  let selectedDayIdx = 7; // Default to peak day 2026-12-08
+
+  function fmt(n) {
+    return n.toLocaleString('en-US');
+  }
+
+  function buildDailyChart() {
+    const svg = document.getElementById('dailyChartSvg');
+    svg.innerHTML = '';
+
+    const padL = 52, padR = 16, padT = 18, padB = 30;
+    const W = 960, H = 228;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxY = 240000;
+
+    // Horizontal grid lines
+    [0, 60000, 120000, 180000, 240000].forEach(val => {
+      const y = padT + plotH - (val / maxY) * plotH;
+      svg.appendChild(svgEl('line', { x1: padL, y1: y, x2: W - padR, y2: y, stroke: 'var(--border)', 'stroke-dasharray': val === 0 ? 'none' : '3 3' }));
+      const lbl = svgEl('text', { x: padL - 7, y: y + 3.5, 'text-anchor': 'end', 'font-family': 'var(--font-mono)', 'font-size': '9.5', fill: 'var(--text-muted)' });
+      lbl.textContent = val === 0 ? '0' : `${val / 1000}k`;
+      svg.appendChild(lbl);
+    });
+
+    const step = plotW / DAILY_DATA.length;
+    const ttftPts = [];
+    const cachePts = [];
+
+    DAILY_DATA.forEach((d, i) => {
+      const cx = padL + step * i + step / 2;
+      const barW = Math.min(20, step * 0.30);
+
+      // Hover/click band
+      const band = svgEl('rect', {
+        x: padL + step * i + 2, y: padT, width: step - 4, height: plotH + 22, rx: 4,
+        fill: i === selectedDayIdx ? 'var(--orange-bg)' : 'transparent',
+        stroke: i === selectedDayIdx ? 'var(--orange-border)' : 'none',
+        style: 'cursor:pointer;'
+      });
+      band.addEventListener('mouseenter', () => { selectedDayIdx = i; buildDailyChart(); });
+      band.addEventListener('click', () => { selectedDayIdx = i; buildDailyChart(); });
+      svg.appendChild(band);
+
+      // usage_logs bar
+      const hLog = (d.logs / maxY) * plotH;
+      svg.appendChild(svgEl('rect', {
+        x: cx - barW - 1.5, y: padT + plotH - hLog, width: barW, height: hLog, rx: 2.5,
+        fill: d.peak ? 'var(--blue)' : 'var(--blue)',
+        opacity: i === selectedDayIdx ? '0.95' : '0.68',
+        style: 'pointer-events:none;'
+      }));
+
+      // usage_attempts bar
+      const hAtt = (d.att / maxY) * plotH;
+      svg.appendChild(svgEl('rect', {
+        x: cx + 1.5, y: padT + plotH - hAtt, width: barW, height: hAtt, rx: 2.5,
+        fill: 'var(--orange)',
+        opacity: i === selectedDayIdx ? '0.95' : '0.68',
+        style: 'pointer-events:none;'
+      }));
+
+      // Peak tag
+      if (d.peak) {
+        const pt = svgEl('text', { x: cx, y: padT + plotH - hLog - 5, 'text-anchor': 'middle', 'font-family': 'var(--font-mono)', 'font-size': '9', 'font-weight': '700', fill: 'var(--vermilion)' });
+        pt.textContent = '峰值 221k';
+        svg.appendChild(pt);
+      }
+
+      // Line coords
+      ttftPts.push(`${cx.toFixed(1)},${(padT + plotH - (d.ttft / maxY) * plotH).toFixed(1)}`);
+      cachePts.push(`${cx.toFixed(1)},${(padT + plotH - (d.cache / maxY) * plotH).toFixed(1)}`);
+
+      // X axis label
+      const xl = svgEl('text', {
+        x: cx, y: H - 10, 'text-anchor': 'middle', 'font-family': 'var(--font-mono)', 'font-size': '10',
+        'font-weight': i === selectedDayIdx ? '700' : '400',
+        fill: i === selectedDayIdx ? 'var(--orange)' : 'var(--text-muted)',
+        style: 'pointer-events:none;'
+      });
+      xl.textContent = d.date;
+      svg.appendChild(xl);
+    });
+
+    // TTFT & Cache polylines
+    svg.appendChild(svgEl('polyline', {
+      points: ttftPts.join(' '), fill: 'none', stroke: 'var(--jade)', 'stroke-width': '2.1', style: 'pointer-events:none;'
+    }));
+    svg.appendChild(svgEl('polyline', {
+      points: cachePts.join(' '), fill: 'none', stroke: 'var(--amber)', 'stroke-width': '1.8', 'stroke-dasharray': '4 3', style: 'pointer-events:none;'
+    }));
+
+    // Highlight dots on selected day
+    const sd = DAILY_DATA[selectedDayIdx];
+    const scx = padL + step * selectedDayIdx + step / 2;
+    svg.appendChild(svgEl('circle', { cx: scx, cy: padT + plotH - (sd.ttft / maxY) * plotH, r: 4, fill: 'var(--jade)', stroke: 'var(--surface)', 'stroke-width': 1.5, style: 'pointer-events:none;' }));
+    svg.appendChild(svgEl('circle', { cx: scx, cy: padT + plotH - (sd.cache / maxY) * plotH, r: 3.8, fill: 'var(--amber)', stroke: 'var(--surface)', 'stroke-width': 1.5, style: 'pointer-events:none;' }));
+
+    // Update strip
+    document.getElementById('dayInspector').innerHTML = `
+      <div>
+        <span class="badge badge-orange mono" style="margin-right:6px;">${sd.full}</span>
+        <span style="color:var(--text-secondary);">14 天合计：<strong class="mono">2,448,015</strong> logs / <strong class="mono">1,154,829</strong> attempts</span>
+      </div>
+      <div class="day-metrics-inline">
+        <span>logs: <strong style="color:var(--blue);">${fmt(sd.logs)}</strong> (Client ${fmt(sd.client)})</span>
+        <span>attempts: <strong style="color:var(--orange);">${fmt(sd.att)}</strong> (非 hedge_lost ${fmt(sd.nonHedge)})</span>
+        <span>含 ttft_ms: <strong style="color:var(--jade);">${fmt(sd.ttft)}</strong></span>
+        <span>含 cache_theo: <strong style="color:var(--amber);">${fmt(sd.cache)}</strong></span>
+        <span>含 tps_milli: <strong>${fmt(sd.tps)}</strong></span>
+      </div>
+    `;
+  }
+
+  const BACKFILL_PLANS = {
+    planA: [
+      { k: '切片粒度 × 总片数', v: '1h × 336 片' },
+      { k: '单片实测耗时', v: '55.6ms 温 / 684.5ms 冷峰' },
+      { k: '片间限速休眠', v: '200ms (共 67s)' },
+      { k: '14 天预估总耗时', v: '3 ~ 5 分钟 (推荐)' }
+    ],
+    planB: [
+      { k: '切片粒度 × 总片数', v: '15m × 1,344 片' },
+      { k: '单片冷峰耗时', v: '< 200ms (极高安全裕量)' },
+      { k: '片间限速休眠', v: '150ms (共 202s)' },
+      { k: '14 天预估总耗时', v: '6 ~ 8 分钟 (超保守)' }
+    ]
+  };
+
+  function renderPlanStats(planKey) {
+    document.querySelectorAll('.plan-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.plan === planKey);
+    });
+    const list = BACKFILL_PLANS[planKey];
+    document.getElementById('planStats').innerHTML = list.map(item => `
+      <div class="plan-stat">
+        <div class="plan-stat-k">${item.k}</div>
+        <div class="plan-stat-v">${item.v}</div>
+      </div>
+    `).join('');
+  }
+
+  document.querySelectorAll('.plan-btn').forEach(b => {
+    b.addEventListener('click', () => renderPlanStats(b.dataset.plan));
+  });
+
+  /* =========================================================
+     BOOT
+     ========================================================= */
+  buildArchDiagram();
+  buildMapper();
+  buildPerspectivesTab();
+  buildDailyChart();
+  renderPlanStats('planA');
+})();
+</script>
+</body>
+</html>

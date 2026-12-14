@@ -1413,6 +1413,25 @@ func (s *Store) PruneExpired(ctx context.Context, now time.Time, retentionDays i
 	return total, nil
 }
 
+func (s *Store) PurgeModelTraffic(ctx context.Context, sourceID, modelRef string) (int64, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+
+	var total int64
+	for _, table := range []string{"telemetry_1m", "telemetry_5m"} {
+		res, err := s.writer.ExecContext(ctx,
+			fmt.Sprintf(`DELETE FROM %s WHERE source_id = ? AND model_ref = ?`, table),
+			sourceID, modelRef,
+		)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
+}
+
 func maxInt64(a, b int64) int64 {
 	if a > b {
 		return a

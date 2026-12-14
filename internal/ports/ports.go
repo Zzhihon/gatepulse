@@ -30,6 +30,18 @@ type GatewayAdapter interface {
 	ErrorSummary(ctx context.Context, w domain.Window) ([]domain.ErrorSignature, error)
 }
 
+// HistoricalBackfillAdapter is an optional GatewayAdapter capability for throttled
+// historical 5-minute rollup backfill (e.g. CCHP pulse_read.traffic_5m_backfill_v1).
+type HistoricalBackfillAdapter interface {
+	TrafficBackfill5m(ctx context.Context, w domain.Window) ([]domain.TrafficBucket, error)
+}
+
+// ModelTrafficPurger is an optional Store capability to clear stale polluted rows
+// for a given model_ref (e.g. legacy non-LLM "unknown" billing poll rows).
+type ModelTrafficPurger interface {
+	PurgeModelTraffic(ctx context.Context, sourceID, modelRef string) (int64, error)
+}
+
 // MetricsAdapter provides optional VictoriaMetrics/Prometheus supplementary evidence (e.g. proxy egress).
 type MetricsAdapter interface {
 	Evidence(ctx context.Context, entity domain.EntityRef, w domain.Window) (domain.MetricEvidence, error)

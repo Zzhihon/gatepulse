@@ -141,7 +141,10 @@ export function formatBucketLabel(iso: string, range: KlineRange): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
   const pad = (n: number) => String(n).padStart(2, '0');
-  if (range === '7d') {
+  if (range === '30d') {
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+  if (range === '7d' || range === '14d') {
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:00`;
   }
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -152,9 +155,16 @@ export function formatBucketWindow(iso: string, intervalSec: number, range: Klin
   if (Number.isNaN(start.getTime())) return '—';
   const end = new Date(start.getTime() + Math.max(60, intervalSec || 300) * 1000);
   const pad = (n: number) => String(n).padStart(2, '0');
+  const fmtMD = (d: Date) => `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   const fmtHM = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  if (range === '7d') {
-    return `${pad(start.getMonth() + 1)}-${pad(start.getDate())} ${fmtHM(start)} – ${fmtHM(end)}`;
+  if (range === '30d') {
+    return `${fmtMD(start)} 全天`;
+  }
+  if (range === '7d' || range === '14d') {
+    if (fmtMD(start) !== fmtMD(end)) {
+      return `${fmtMD(start)} ${fmtHM(start)} – ${fmtMD(end)} ${fmtHM(end)}`;
+    }
+    return `${fmtMD(start)} ${fmtHM(start)} – ${fmtHM(end)}`;
   }
   return `${fmtHM(start)} – ${fmtHM(end)}`;
 }

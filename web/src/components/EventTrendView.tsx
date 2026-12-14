@@ -59,7 +59,7 @@ interface EventTrendViewProps {
   onSelectSlice: (idx: number | null, data: KlineResponse | null, metric: KlineMetric, range: KlineRange) => void;
 }
 
-const RANGES: KlineRange[] = ['15m', '1h', '6h', '24h', '7d'];
+const RANGES: KlineRange[] = ['15m', '1h', '6h', '24h', '7d', '14d', '30d'];
 const METRICS: { id: KlineMetric; label: string }[] = [
   { id: 'failure', label: '失败率' },
   { id: 'latency', label: 'P95 时延' },

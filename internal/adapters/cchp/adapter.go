@@ -131,7 +131,15 @@ func (a *Adapter) Traffic(ctx context.Context, w domain.Window) ([]domain.Traffi
 	return a.trafficV1(ctx, w)
 }
 
+func (a *Adapter) TrafficBackfill5m(ctx context.Context, w domain.Window) ([]domain.TrafficBucket, error) {
+	return a.queryTrafficV2(ctx, "traffic_5m_backfill_v1", w)
+}
+
 func (a *Adapter) trafficV2(ctx context.Context, w domain.Window) ([]domain.TrafficBucket, error) {
+	return a.queryTrafficV2(ctx, "traffic_v2", w)
+}
+
+func (a *Adapter) queryTrafficV2(ctx context.Context, fnName string, w domain.Window) ([]domain.TrafficBucket, error) {
 	var out []domain.TrafficBucket
 	q := fmt.Sprintf(`
 		SELECT
@@ -145,13 +153,13 @@ func (a *Adapter) trafficV2(ctx context.Context, w domain.Window) ([]domain.Traf
 			ttft_histogram, latency_histogram,
 			cache_read_tokens, cache_write_tokens, cache_theoretical_tokens,
 			tps_milli_sum, tps_count, failed_supplier_cost_units::text
-		FROM %s.traffic_v2($1, $2)
-	`, a.schema)
+		FROM %s.%s($1, $2)
+	`, a.schema, sanitizeIdentifier(fnName))
 
 	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, q, w.From.UTC(), w.To.UTC())
 		if err != nil {
-			return fmt.Errorf("query traffic_v2: %w", err)
+			return fmt.Errorf("query %s: %w", fnName, err)
 		}
 		defer rows.Close()
 
@@ -170,7 +178,7 @@ func (a *Adapter) trafficV2(ctx context.Context, w domain.Window) ([]domain.Traf
 				&b.CacheReadTokens, &b.CacheWriteTokens, &b.CacheTheoreticalTokens,
 				&b.TPSMilliSum, &b.TPSCount, &failSupU,
 			); err != nil {
-				return fmt.Errorf("scan traffic_v2: %w", err)
+				return fmt.Errorf("scan %s: %w", fnName, err)
 			}
 			b.SourceID = a.id
 			b.Grain = domain.Grain(grainStr)

@@ -1223,3 +1223,74 @@ func TestOverviewSparklinesProviderGridAndLegacyNormalization(t *testing.T) {
 		t.Fatalf("expected legacy 0-user summary normalized, got %q", pLeg2.Summary)
 	}
 }
+
+func TestKline14dAnd30dRanges(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	const sourceID = "cchp-prod"
+	now := time.Now().UTC().Truncate(time.Hour)
+	var b5 []domain.TrafficBucket
+	for d := 0; d < 20; d++ {
+		ts := now.AddDate(0, 0, -d)
+		b5 = append(b5, domain.TrafficBucket{
+			SourceID:               sourceID,
+			Grain:                  domain.GrainRequestModel,
+			OrgRef:                 "all",
+			ModelRef:               "glm-5",
+			ProviderRef:            "all",
+			BucketAt:               ts,
+			Eligible:               200,
+			Succeeded:              196,
+			Failed:                 4,
+			CacheReadTokens:        9500,
+			CacheTheoreticalTokens: 10000,
+		})
+	}
+	if err := st.UpsertTrafficBuckets5m(ctx, b5); err != nil {
+		t.Fatalf("seed 5m: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.Auth.Mode = "none"
+	srv := New(cfg, st, nil, nil, nil, sourceID)
+	h := srv.Handler(nil)
+
+	for _, tc := range []struct {
+		rng      string
+		metric   string
+		wantInt  int64
+		minCount int
+	}{
+		{"14d", "cache", 43200, 14},
+		{"30d", "failure", 86400, 19},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/kline?range="+tc.rng+"&metric="+tc.metric, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("range=%s status=%d body=%s", tc.rng, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			IntervalSeconds int64         `json:"interval_seconds"`
+			Baseline        float64       `json:"baseline"`
+			HasCacheData    bool          `json:"has_cache_data"`
+			Candles         []klineCandle `json:"candles"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal range=%s: %v", tc.rng, err)
+		}
+		if out.IntervalSeconds != tc.wantInt {
+			t.Fatalf("range=%s interval=%d want %d", tc.rng, out.IntervalSeconds, tc.wantInt)
+		}
+		if len(out.Candles) < tc.minCount {
+			t.Fatalf("range=%s candles=%d want >= %d", tc.rng, len(out.Candles), tc.minCount)
+		}
+		if tc.metric == "cache" && (!out.HasCacheData || out.Baseline < 0.90) {
+			t.Fatalf("range=%s expected cache baseline >=0.90, got has=%v base=%v", tc.rng, out.HasCacheData, out.Baseline)
+		}
+	}
+}

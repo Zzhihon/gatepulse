@@ -3,7 +3,7 @@ export type Confidence = 'observed' | 'suspected' | 'confirmed';
 export type PrevalenceLevel = 'widespread' | 'frequent' | 'localized' | 'isolated';
 export type ImpactDomain = 'experience' | 'latency' | 'quota' | 'cost' | 'auth' | 'cache';
 export type ModelHealthStatus = 'healthy' | 'degraded' | 'critical';
-export type KlineRange = '15m' | '1h' | '6h' | '24h' | '7d';
+export type KlineRange = '15m' | '1h' | '6h' | '24h' | '7d' | '14d' | '30d';
 export type KlineMetric = 'failure' | 'latency' | 'cache';
 
 export interface EvidenceItem {

@@ -78,6 +78,8 @@ func (s *Server) Handler(publicHandler http.Handler) http.Handler {
 	// Authenticated internal APIs
 	mux.HandleFunc("GET /api/overview", s.requireAuth(s.handleOverview))
 	mux.HandleFunc("GET /api/kline", s.requireAuth(s.handleKline))
+	mux.HandleFunc("GET /api/backfill", s.requireAuth(s.handleGetBackfill))
+	mux.HandleFunc("POST /api/backfill", s.requireAuth(s.handleStartBackfill))
 	mux.HandleFunc("GET /api/phenomena", s.requireAuth(s.handleListPhenomena))
 	mux.HandleFunc("GET /api/phenomena/{id}", s.requireAuth(s.handleGetPhenomenon))
 	mux.HandleFunc("POST /api/phenomena/{id}/feedback", s.requireAuth(s.handleFeedback))
@@ -1208,4 +1210,62 @@ func mergeLatencyHist(dst, src []int64) []int64 {
 
 func roundRatio4(v float64) float64 {
 	return math.Round(v*10000) / 10000
+}
+
+func (s *Server) handleGetBackfill(w http.ResponseWriter, _ *http.Request, _ string) {
+	if s.runner == nil {
+		writeJSON(w, http.StatusOK, collector.BackfillStatus{Supported: false})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.runner.BackfillStatus())
+}
+
+func (s *Server) handleStartBackfill(w http.ResponseWriter, r *http.Request, _ string) {
+	if s.runner == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": collector.ErrBackfillUnsupported.Error()})
+		return
+	}
+	opts := collector.BackfillOptions{
+		Days:         14,
+		ChunkMinutes: 30,
+		SleepMs:      150,
+		PurgeUnknown: true,
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		var req struct {
+			Days         *int  `json:"days"`
+			ChunkMinutes *int  `json:"chunk_minutes"`
+			SleepMs      *int  `json:"sleep_ms"`
+			PurgeUnknown *bool `json:"purge_unknown"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		if req.Days != nil {
+			opts.Days = *req.Days
+		}
+		if req.ChunkMinutes != nil {
+			opts.ChunkMinutes = *req.ChunkMinutes
+		}
+		if req.SleepMs != nil {
+			opts.SleepMs = *req.SleepMs
+		}
+		if req.PurgeUnknown != nil {
+			opts.PurgeUnknown = *req.PurgeUnknown
+		}
+	}
+	st, err := s.runner.StartBackfill(opts)
+	if err != nil {
+		switch {
+		case strings.Contains(err.Error(), "already running"):
+			writeJSON(w, http.StatusConflict, st)
+		case strings.Contains(err.Error(), "does not support"):
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, st)
 }

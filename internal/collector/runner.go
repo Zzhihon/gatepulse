@@ -29,11 +29,15 @@ type Runner struct {
 	logger     *slog.Logger
 
 	mu           sync.RWMutex
+	runCtx       context.Context
 	lastPollOKAt time.Time
 	lastError    string
 	consecFails  int
 	lastSnap     *domain.PublicSnapshot
 	subscribers  map[chan string]struct{}
+
+	backfillMu    sync.Mutex
+	backfillState BackfillStatus
 }
 
 func NewRunner(
@@ -143,6 +147,9 @@ func (r *Runner) LatestPublicSnapshot() *domain.PublicSnapshot {
 
 // Run starts the blocking polling loop until ctx is cancelled.
 func (r *Runner) Run(ctx context.Context) {
+	r.mu.Lock()
+	r.runCtx = ctx
+	r.mu.Unlock()
 	// Immediate initial bootstrap cycle (2 back-to-back ticks in demo mode so hysteresis settles for preview)
 	r.RunOnce(ctx, time.Now().UTC())
 	if r.cfg.Gateway.Type == "demo" {
