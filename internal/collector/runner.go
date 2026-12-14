@@ -145,6 +145,55 @@ func (r *Runner) LatestPublicSnapshot() *domain.PublicSnapshot {
 	return r.lastSnap
 }
 
+// SupportsSessionSamples reports whether the configured gateway adapter supports session drilldown.
+func (r *Runner) SupportsSessionSamples() bool {
+	if r == nil || r.gateway == nil {
+		return false
+	}
+	_, ok := r.gateway.(ports.SessionSampleAdapter)
+	return ok
+}
+
+// SampleSessions queries optional on-demand anomalous request samples from the gateway adapter.
+func (r *Runner) SampleSessions(ctx context.Context, w domain.Window, model, provider string, limit int) ([]domain.SessionSample, bool, error) {
+	if r == nil || r.gateway == nil {
+		return nil, false, nil
+	}
+	sampler, ok := r.gateway.(ports.SessionSampleAdapter)
+	if !ok {
+		return nil, false, nil
+	}
+	items, err := sampler.SampleSessions(ctx, w, model, provider, limit)
+	if err != nil {
+		return nil, true, err
+	}
+	if items == nil {
+		items = []domain.SessionSample{}
+	}
+	return items, true, nil
+}
+
+// P0Insights queries optional multi-perspective executive insights from the gateway adapter.
+// A nil result with nil error means the backing database does not expose p0_insights_v1 yet.
+func (r *Runner) P0Insights(ctx context.Context, w domain.Window) (*domain.P0Insights, bool, error) {
+	if r == nil || r.gateway == nil {
+		return nil, false, nil
+	}
+	provider, ok := r.gateway.(ports.P0InsightsAdapter)
+	if !ok {
+		return nil, false, nil
+	}
+	ins, err := provider.P0Insights(ctx, w)
+	if err != nil {
+		return nil, true, err
+	}
+	if ins == nil {
+		return nil, false, nil
+	}
+	ins.Normalize()
+	return ins, true, nil
+}
+
 // Run starts the blocking polling loop until ctx is cancelled.
 func (r *Runner) Run(ctx context.Context) {
 	r.mu.Lock()

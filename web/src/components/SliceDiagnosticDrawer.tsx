@@ -16,6 +16,7 @@ import {
   causeLabel,
   copyToClipboard,
   displayIssueTitle,
+  formatBalanceDisplay,
   formatBucketWindow,
   formatCredits,
   formatLatencyMs,
@@ -26,6 +27,7 @@ import {
   prevalenceInfo,
   resolveIssueProviderName,
 } from '../utils/format';
+import { SessionSamplesPanel } from './SessionSamplesPanel';
 
 interface SliceDiagnosticDrawerProps {
   open: boolean;
@@ -79,6 +81,22 @@ export function SliceDiagnosticDrawer({
   const candles = kline?.candles ?? [];
   const candle: KlineCandle | null =
     sliceIdx !== null && sliceIdx >= 0 && sliceIdx < candles.length ? candles[sliceIdx] : null;
+
+  const sliceSessionWindow = useMemo(() => {
+    if (!candle) return null;
+    const startMs = new Date(candle.ts).getTime();
+    if (!Number.isFinite(startMs)) return null;
+    const intervalSec = Math.max(60, kline?.interval_seconds ?? 300);
+    let endMs = startMs + intervalSec * 1000;
+    const upperBoundMs = kline?.to ? new Date(kline.to).getTime() : Date.now();
+    if (Number.isFinite(upperBoundMs) && endMs > upperBoundMs) {
+      endMs = Math.max(startMs + 1000, upperBoundMs);
+    }
+    return {
+      from: new Date(startMs).toISOString(),
+      to: new Date(endMs).toISOString(),
+    };
+  }, [candle, kline?.interval_seconds, kline?.to]);
 
   // Resolve same-model peer providers from issue or fallback to live matrix rows for the same model
   const peerProviders: PeerProviderSummary[] = useMemo(() => {
@@ -245,6 +263,19 @@ export function SliceDiagnosticDrawer({
             </div>
           )}
 
+          {/* 2.5 Time-Slice Scoped Session ID & Request ID Samples */}
+          {sliceSessionWindow && (
+            <SessionSamplesPanel
+              model={issue?.model_ref || targetModel || ''}
+              provider={issue?.provider_ref || targetProvider || ''}
+              from={sliceSessionWindow.from}
+              to={sliceSessionWindow.to}
+              limit={8}
+              variant="drawer"
+              onNotify={onNotify}
+            />
+          )}
+
           {/* 3. Affected Keys Table */}
           {affectedKeys.length > 0 && (
             <div>
@@ -278,7 +309,7 @@ export function SliceDiagnosticDrawer({
                           <td>
                             <span className={`badge badge-${st.cls}`}>{st.label}</span>
                             {k.balance_display && (
-                              <div className="cell-sub text-muted">{k.balance_display}</div>
+                              <div className="cell-sub text-muted">{formatBalanceDisplay(k.balance_display)}</div>
                             )}
                           </td>
                         </tr>

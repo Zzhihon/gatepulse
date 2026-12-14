@@ -3,20 +3,23 @@
 --
 -- Security invariants:
 -- 1. Reader role `gatepulse_reader` has LOGIN, NOSUPERUSER, NOBYPASSRLS, CONNECTION LIMIT 2,
---    and ONLY EXECUTE on pulse_read.*_v1 functions (ZERO table/view SELECT privileges).
+--    and ONLY EXECUTE on pulse_read.* functions (ZERO table/view SELECT privileges).
 -- 2. All functions pin `SET search_path = pg_catalog, pg_temp` and explicitly qualify `public.*`.
 -- 3. ZERO PII / ZERO secret columns are ever referenced or returned:
---    no api_key_enc, new_api_management_token_enc, user_email, user_name, session_id,
---    decision_summary_json, network_proxies, balance_query_url, or raw upstream error bodies.
--- 4. Every fact query constrains `started_at >= $1 AND started_at < $2` with a hard 5-minute window
---    cap and 25-hour lookback cap to guarantee native RANGE(started_at) partition pruning.
+--    no api_key_enc, new_api_management_token_enc, user_email, user_name, raw user_id,
+--    internal session_id, decision_summary_json, network_proxies, balance_query_url,
+--    or raw upstream error bodies. (`sample_sessions_v1` and `p0_insights_v1` may expose
+--    opaque client-supplied `client_session_id` + `request_id` for session drilldown only.)
+-- 4. Every fact query constrains `started_at >= $1 AND started_at < $2` with strict window
+--    and lookback caps (5m/25h for live polling, 1h/35d for backfill, 7d/35d for sample
+--    sessions, 25h/35d for p0 insights) to guarantee native RANGE(started_at) partition pruning.
 --
 -- NOTE on FORCE ROW LEVEL SECURITY:
 -- - Recommended strict mode: create NOLOGIN/NOBYPASSRLS role `gatepulse_owner`, register its SELECT
 --   policy in CCHP tenantdb, and make `gatepulse_owner` the owner of `pulse_read.*` functions.
 -- - Standalone single-owner / superuser bootstrap mode (matching cchp-k8s-ops srenautix_audit):
 --   run this script as database owner/superuser; `gatepulse_reader` still gets ZERO table privileges
---   and can only invoke the 4 whitelisted aggregation functions below.
+--   and can only invoke the 8 whitelisted aggregation/drilldown functions below.
 
 BEGIN;
 
@@ -1687,6 +1690,867 @@ BEGIN
 END;
 $$;
 
+-- =============================================================================
+-- 7. pulse_read.sample_sessions_v1(from_at, to_at, p_model, p_provider, p_limit)
+--    Zero-PII drilldown returning recent anomalous/noteworthy LLM requests and
+--    their opaque client_session_id / request_id (including failover-rescued
+--    provider errors when p_provider is specified).
+-- =============================================================================
+CREATE OR REPLACE FUNCTION pulse_read.sample_sessions_v1(
+    from_at    timestamptz,
+    to_at      timestamptz,
+    p_model    text DEFAULT '',
+    p_provider text DEFAULT '',
+    p_limit    integer DEFAULT 20
+)
+RETURNS TABLE (
+    started_at          timestamptz,
+    request_id          text,
+    client_session_id   text,
+    client_id           text,
+    model_ref           text,
+    final_model         text,
+    provider_ref        text,
+    provider_name       text,
+    status              text,
+    http_status         integer,
+    error_category      text,
+    ttft_ms             integer,
+    duration_ms         integer,
+    attempt_count       integer,
+    reasoning_tokens    bigint,
+    cache_hit_ratio_ppm integer,
+    cost_units          numeric(38, 0),
+    user_ref            text
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+SET work_mem = '8MB'
+AS $$
+DECLARE
+    has_allowlist boolean;
+    v_limit       integer;
+    v_model       text;
+    v_provider    text;
+BEGIN
+    IF from_at IS NULL OR to_at IS NULL
+       OR to_at <= from_at
+       OR (to_at - from_at) > interval '7 days'
+       OR to_at > statement_timestamp() + interval '5 seconds'
+       OR from_at < statement_timestamp() - interval '35 days'
+    THEN
+        RAISE EXCEPTION 'invalid sample window [%, %)', from_at, to_at
+            USING ERRCODE = '22023';
+    END IF;
+
+    v_limit := LEAST(GREATEST(COALESCE(p_limit, 20), 1), 30);
+    v_model := btrim(COALESCE(p_model, ''));
+    v_provider := btrim(COALESCE(p_provider, ''));
+
+    SELECT EXISTS (
+        SELECT 1 FROM pulse_read.authorized_orgs WHERE reader_role = session_user
+    ) INTO has_allowlist;
+
+    RETURN QUERY
+    SELECT
+        l.started_at,
+        l.request_id::text AS request_id,
+        COALESCE(l.client_session_id, '')::text AS client_session_id,
+        COALESCE(l.client_id, '')::text AS client_id,
+        COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown')::text AS model_ref,
+        COALESCE(l.final_model, '')::text AS final_model,
+        COALESCE(NULLIF(v_provider, ''), NULLIF(l.provider_id, ''), 'unassigned')::text AS provider_ref,
+        COALESCE(
+            NULLIF(p.name, ''),
+            CASE WHEN v_provider = '' THEN NULLIF(l.provider_name, '') ELSE NULL END,
+            NULLIF(v_provider, ''),
+            NULLIF(l.provider_id, ''),
+            'unassigned'
+        )::text AS provider_name,
+        COALESCE(l.status::text, '')::text AS status,
+        COALESCE(l.http_status, 0)::integer AS http_status,
+        COALESCE(l.error_category::text, '')::text AS error_category,
+        COALESCE(l.ttft_ms, 0)::integer AS ttft_ms,
+        COALESCE(l.duration_ms, 0)::integer AS duration_ms,
+        COALESCE(l.attempt_provider_count, 1)::integer AS attempt_count,
+        COALESCE(l.reasoning_tokens, 0)::bigint AS reasoning_tokens,
+        COALESCE(l.cache_hit_ratio_ppm, 0)::integer AS cache_hit_ratio_ppm,
+        COALESCE(l.cost_units, 0)::numeric(38, 0) AS cost_units,
+        CASE
+            WHEN NULLIF(l.user_id, '') IS NOT NULL
+                THEN ('u_' || substr(md5(l.user_id), 1, 8))::text
+            ELSE ''::text
+        END AS user_ref
+    FROM public.usage_logs AS l
+    LEFT JOIN public.providers AS p
+      ON p.id = COALESCE(NULLIF(v_provider, ''), l.provider_id)
+     AND p.organization_id = l.organization_id
+    WHERE l.started_at >= from_at
+      AND l.started_at < to_at
+      AND NULLIF(l.in_protocol, '') IS NOT NULL
+      AND (l.request_origin IS NULL OR l.request_origin = 'client')
+      AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+      AND (
+          NOT has_allowlist
+          OR EXISTS (
+              SELECT 1 FROM pulse_read.authorized_orgs ao
+              WHERE ao.reader_role = session_user AND ao.organization_id = l.organization_id
+          )
+      )
+      AND (
+          v_model = ''
+          OR COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown') = v_model
+      )
+      AND (
+          (
+              v_provider = ''
+              AND (
+                  l.health_outcome = 'failure'
+                  OR l.status IN ('interrupted', 'timed_out')
+                  OR COALESCE(l.http_status, 0) >= 400
+                  OR COALESCE(l.ttft_ms, 0) >= 15000
+              )
+          )
+          OR (
+              v_provider <> ''
+              AND (
+                  (
+                      l.provider_id = v_provider
+                      AND (
+                          l.health_outcome = 'failure'
+                          OR l.status IN ('interrupted', 'timed_out')
+                          OR COALESCE(l.http_status, 0) >= 400
+                          OR COALESCE(l.ttft_ms, 0) >= 15000
+                      )
+                  )
+                  OR (
+                      (
+                          l.attempt_provider_count > 1
+                          OR l.decisive_attempt_no IS NULL
+                          OR l.decisive_attempt_no > 1
+                          OR l.status <> 'succeeded'
+                      )
+                      AND EXISTS (
+                          SELECT 1
+                          FROM public.usage_attempts AS a
+                          WHERE a.organization_id = l.organization_id
+                            AND a.started_at >= from_at
+                            AND a.started_at < to_at
+                            AND a.request_id = l.request_id
+                            AND a.provider_id = v_provider
+                            AND a.health_outcome = 'failure'
+                            AND a.result <> 'hedge_lost'
+                      )
+                  )
+              )
+          )
+      )
+    ORDER BY l.started_at DESC
+    LIMIT v_limit;
+END;
+$$;
+
+-- =============================================================================
+-- 8. pulse_read.p0_insights_v1(from_at, to_at)
+--    Returns exactly 4 executive insight JSONB sections over [from_at, to_at):
+--      1. fanout_tax         (includes hedge_lost attempts for true fanout/hedge spend)
+--      2. cache_tearing      (theoretical vs actual cache gap + affinity/conversion split)
+--      3. silent_degradation (model remaps, effort downgrade, reasoning share, RTT vs prefill, clients, protocol conversions)
+--      4. vip_impact         (zero-PII top-12 spenders, revenue-at-risk, latest failed session)
+-- =============================================================================
+CREATE OR REPLACE FUNCTION pulse_read.p0_insights_v1(
+    from_at timestamptz,
+    to_at   timestamptz
+)
+RETURNS TABLE (
+    section text,
+    payload jsonb
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+SET work_mem = '8MB'
+AS $$
+DECLARE
+    has_allowlist boolean;
+BEGIN
+    IF from_at IS NULL OR to_at IS NULL
+       OR to_at <= from_at
+       OR (to_at - from_at) > interval '25 hours'
+       OR to_at > statement_timestamp() + interval '5 seconds'
+       OR from_at < statement_timestamp() - interval '35 days'
+    THEN
+        RAISE EXCEPTION 'invalid insights window [%, %)', from_at, to_at
+            USING ERRCODE = '22023';
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1 FROM pulse_read.authorized_orgs WHERE reader_role = session_user
+    ) INTO has_allowlist;
+
+    RETURN QUERY
+    WITH scoped_logs AS (
+        SELECT
+            l.organization_id::text AS organization_id,
+            l.request_id::text AS request_id,
+            l.started_at,
+            NULLIF(l.user_id, '')::text AS user_id,
+            NULLIF(l.requested_model, '')::text AS requested_model,
+            NULLIF(l.final_model, '')::text AS final_model,
+            NULLIF(l.in_protocol, '')::text AS in_protocol,
+            NULLIF(l.out_protocol, '')::text AS out_protocol,
+            COALESCE(l.converted, false) AS converted,
+            COALESCE(l.status::text, '')::text AS status,
+            COALESCE(l.health_outcome::text, '')::text AS health_outcome,
+            l.ttft_ms::integer AS ttft_ms,
+            l.ttfb_ms::integer AS ttfb_ms,
+            COALESCE(l.output_tokens, 0)::bigint AS output_tokens,
+            COALESCE(l.reasoning_tokens, 0)::bigint AS reasoning_tokens,
+            COALESCE(l.reasoning_effort, '')::text AS reasoning_effort,
+            l.reasoning_effort_effective::text AS reasoning_effort_effective,
+            COALESCE(l.cache_write_5m_tokens, 0)::bigint AS cache_write_5m_tokens,
+            COALESCE(l.cost_units, 0)::numeric(38, 0) AS cost_units,
+            COALESCE(l.billing_source, '')::text AS billing_source,
+            NULLIF(l.client_id, '')::text AS client_id,
+            NULLIF(l.client_session_id, '')::text AS client_session_id
+        FROM public.usage_logs AS l
+        WHERE l.started_at >= from_at
+          AND l.started_at < to_at
+          AND NULLIF(l.in_protocol, '') IS NOT NULL
+          AND (l.request_origin IS NULL OR l.request_origin = 'client')
+          AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+          AND (
+              NOT has_allowlist
+              OR EXISTS (
+                  SELECT 1 FROM pulse_read.authorized_orgs ao
+                  WHERE ao.reader_role = session_user AND ao.organization_id = l.organization_id
+              )
+          )
+    ),
+    -- Intentionally includes result = 'hedge_lost' so real hedge spend and fanout are visible.
+    scoped_attempts AS (
+        SELECT
+            a.organization_id::text AS organization_id,
+            a.request_id::text AS request_id,
+            COALESCE(NULLIF(a.provider_id, ''), 'unassigned')::text AS provider_ref,
+            COALESCE(a.attempt_kind::text, 'primary')::text AS attempt_kind,
+            COALESCE(a.result::text, '')::text AS result,
+            COALESCE(a.delivered_to_user, false) AS delivered_to_user,
+            COALESCE(a.supplier_cost_units, 0)::numeric(38, 0) AS supplier_cost_units,
+            COALESCE(a.affinity_matched, false) AS affinity_matched,
+            COALESCE(a.theoretical_cache_tokens, 0)::bigint AS theoretical_cache_tokens,
+            COALESCE(a.actual_cache_tokens, 0)::bigint AS actual_cache_tokens,
+            GREATEST(COALESCE(a.cache_gap_tokens, 0), 0)::bigint AS cache_gap_tokens,
+            COALESCE(a.cache_hit_estimated, false) AS cache_hit_estimated,
+            COALESCE(a.cache_simulated, false) AS cache_simulated
+        FROM public.usage_attempts AS a
+        WHERE a.started_at >= from_at
+          AND a.started_at < to_at
+          AND (a.request_origin IS NULL OR a.request_origin = 'client')
+          AND (
+              NOT has_allowlist
+              OR EXISTS (
+                  SELECT 1 FROM pulse_read.authorized_orgs ao
+                  WHERE ao.reader_role = session_user AND ao.organization_id = a.organization_id
+              )
+          )
+    ),
+    provider_names AS (
+        SELECT
+            p.id::text AS provider_ref,
+            max(NULLIF(p.name, ''))::text AS provider_name
+        FROM public.providers AS p
+        WHERE (
+            NOT has_allowlist
+            OR EXISTS (
+                SELECT 1 FROM pulse_read.authorized_orgs ao
+                WHERE ao.reader_role = session_user AND ao.organization_id = p.organization_id
+            )
+        )
+        GROUP BY p.id
+    ),
+
+    -- -------------------------------------------------------------------------
+    -- Section 1: fanout_tax
+    -- -------------------------------------------------------------------------
+    fanout_logs AS (
+        SELECT
+            count(*)::bigint AS llm_requests,
+            COALESCE(sum(cost_units), 0)::numeric(38, 0) AS total_client_cost_units,
+            count(*) FILTER (WHERE billing_source <> '')::bigint AS billed_source_count,
+            count(*) FILTER (WHERE billing_source = 'fallback')::bigint AS fallback_billing_count
+        FROM scoped_logs
+    ),
+    fanout_attempts AS (
+        SELECT
+            count(*)::bigint AS total_attempts,
+            count(*) FILTER (WHERE attempt_kind = 'primary')::bigint AS primary_attempts,
+            count(*) FILTER (WHERE attempt_kind = 'failover')::bigint AS failover_attempts,
+            count(*) FILTER (WHERE attempt_kind = 'hedge')::bigint AS hedge_attempts,
+            count(*) FILTER (WHERE result = 'hedge_lost')::bigint AS hedge_lost_attempts,
+            count(*) FILTER (WHERE attempt_kind = 'retry')::bigint AS retry_attempts,
+            count(*) FILTER (WHERE delivered_to_user)::bigint AS delivered_attempts,
+            count(*) FILTER (WHERE NOT delivered_to_user)::bigint AS undelivered_attempts,
+            COALESCE(sum(supplier_cost_units), 0)::numeric(38, 0) AS total_supplier_cost_units,
+            COALESCE(sum(supplier_cost_units) FILTER (WHERE NOT delivered_to_user), 0)::numeric(38, 0) AS undelivered_supplier_cost_units,
+            COALESCE(sum(supplier_cost_units) FILTER (WHERE result = 'hedge_lost'), 0)::numeric(38, 0) AS hedge_lost_supplier_cost_units
+        FROM scoped_attempts
+    ),
+    fanout_top_leaks AS (
+        SELECT
+            a.provider_ref,
+            COALESCE(pn.provider_name, a.provider_ref)::text AS provider_name,
+            count(*)::bigint AS total_attempts,
+            count(*) FILTER (WHERE NOT a.delivered_to_user)::bigint AS undelivered_attempts,
+            count(*) FILTER (WHERE a.result = 'hedge_lost')::bigint AS hedge_lost_attempts,
+            COALESCE(sum(a.supplier_cost_units) FILTER (WHERE NOT a.delivered_to_user), 0)::numeric(38, 0) AS undelivered_supplier_cost_units
+        FROM scoped_attempts AS a
+        LEFT JOIN provider_names AS pn ON pn.provider_ref = a.provider_ref
+        GROUP BY a.provider_ref, pn.provider_name
+        HAVING count(*) FILTER (WHERE NOT a.delivered_to_user) > 0
+        ORDER BY
+            COALESCE(sum(a.supplier_cost_units) FILTER (WHERE NOT a.delivered_to_user), 0) DESC,
+            count(*) FILTER (WHERE NOT a.delivered_to_user) DESC,
+            a.provider_ref ASC
+        LIMIT 5
+    ),
+    fanout_section AS (
+        SELECT
+            'fanout_tax'::text AS sec,
+            jsonb_build_object(
+                'llm_requests', fl.llm_requests,
+                'total_attempts', fa.total_attempts,
+                'amplification_ratio', CASE
+                    WHEN fl.llm_requests > 0
+                        THEN round(fa.total_attempts::numeric / fl.llm_requests::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'primary_attempts', fa.primary_attempts,
+                'failover_attempts', fa.failover_attempts,
+                'hedge_attempts', fa.hedge_attempts,
+                'hedge_lost_attempts', fa.hedge_lost_attempts,
+                'retry_attempts', fa.retry_attempts,
+                'delivered_ratio', CASE
+                    WHEN fa.total_attempts > 0
+                        THEN round(fa.delivered_attempts::numeric / fa.total_attempts::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'undelivered_attempts', fa.undelivered_attempts,
+                'total_supplier_cost_units', fa.total_supplier_cost_units::text,
+                'undelivered_supplier_cost_units', fa.undelivered_supplier_cost_units::text,
+                'hedge_lost_supplier_cost_units', fa.hedge_lost_supplier_cost_units::text,
+                'total_client_cost_units', fl.total_client_cost_units::text,
+                'fallback_billing_ratio', CASE
+                    WHEN fl.billed_source_count > 0
+                        THEN round(fl.fallback_billing_count::numeric / fl.billed_source_count::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'top_cost_leaks', COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'provider_ref', t.provider_ref,
+                                'provider_name', t.provider_name,
+                                'total_attempts', t.total_attempts,
+                                'undelivered_attempts', t.undelivered_attempts,
+                                'hedge_lost_attempts', t.hedge_lost_attempts,
+                                'undelivered_supplier_cost_units', t.undelivered_supplier_cost_units::text
+                            )
+                            ORDER BY t.undelivered_supplier_cost_units DESC, t.undelivered_attempts DESC, t.provider_ref ASC
+                        )
+                        FROM fanout_top_leaks AS t
+                    ),
+                    '[]'::jsonb
+                )
+            ) AS body
+        FROM fanout_logs AS fl
+        CROSS JOIN fanout_attempts AS fa
+    ),
+
+    -- -------------------------------------------------------------------------
+    -- Section 2: cache_tearing
+    -- -------------------------------------------------------------------------
+    cache_attempts AS (
+        SELECT
+            a.provider_ref,
+            a.affinity_matched,
+            a.theoretical_cache_tokens,
+            GREATEST(a.actual_cache_tokens, 0)::bigint AS actual_cache_tokens,
+            a.cache_gap_tokens,
+            COALESCE(l.converted, false) AS converted
+        FROM scoped_attempts AS a
+        LEFT JOIN (
+            SELECT organization_id, request_id, converted
+            FROM scoped_logs
+        ) AS l
+          ON l.organization_id = a.organization_id
+         AND l.request_id = a.request_id
+        WHERE a.theoretical_cache_tokens > 0
+          AND NOT a.cache_hit_estimated
+          AND NOT a.cache_simulated
+    ),
+    cache_totals AS (
+        SELECT
+            count(*)::bigint AS cache_attempt_count,
+            COALESCE(sum(theoretical_cache_tokens), 0)::bigint AS theoretical_cache_tokens,
+            COALESCE(sum(actual_cache_tokens), 0)::bigint AS actual_cache_tokens,
+            COALESCE(sum(cache_gap_tokens), 0)::bigint AS cache_gap_tokens,
+            count(*) FILTER (WHERE affinity_matched)::bigint AS affinity_matched_count,
+            COALESCE(sum(cache_gap_tokens) FILTER (WHERE NOT affinity_matched), 0)::bigint AS affinity_miss_gap_tokens,
+            COALESCE(sum(cache_gap_tokens) FILTER (WHERE converted), 0)::bigint AS converted_gap_tokens
+        FROM cache_attempts
+    ),
+    cache_log_totals AS (
+        SELECT
+            count(*)::bigint AS total_logs,
+            count(*) FILTER (WHERE converted)::bigint AS converted_logs,
+            COALESCE(sum(cache_write_5m_tokens), 0)::bigint AS cache_write_5m_tokens
+        FROM scoped_logs
+    ),
+    cache_top_providers AS (
+        SELECT
+            ca.provider_ref,
+            COALESCE(pn.provider_name, ca.provider_ref)::text AS provider_name,
+            count(*)::bigint AS attempts,
+            COALESCE(sum(ca.cache_gap_tokens), 0)::bigint AS cache_gap_tokens,
+            COALESCE(sum(ca.theoretical_cache_tokens), 0)::bigint AS theoretical_cache_tokens,
+            CASE
+                WHEN COALESCE(sum(ca.theoretical_cache_tokens), 0) > 0
+                    THEN round(sum(ca.cache_gap_tokens)::numeric / sum(ca.theoretical_cache_tokens)::numeric, 4)::double precision
+                ELSE 0::double precision
+            END AS gap_ratio,
+            CASE
+                WHEN count(*) > 0
+                    THEN round((count(*) FILTER (WHERE ca.affinity_matched))::numeric / count(*)::numeric, 4)::double precision
+                ELSE 0::double precision
+            END AS affinity_matched_ratio
+        FROM cache_attempts AS ca
+        LEFT JOIN provider_names AS pn ON pn.provider_ref = ca.provider_ref
+        GROUP BY ca.provider_ref, pn.provider_name
+        HAVING COALESCE(sum(ca.cache_gap_tokens), 0) > 0
+        ORDER BY COALESCE(sum(ca.cache_gap_tokens), 0) DESC, count(*) DESC, ca.provider_ref ASC
+        LIMIT 5
+    ),
+    cache_section AS (
+        SELECT
+            'cache_tearing'::text AS sec,
+            jsonb_build_object(
+                'theoretical_cache_tokens', ct.theoretical_cache_tokens,
+                'actual_cache_tokens', ct.actual_cache_tokens,
+                'cache_gap_tokens', ct.cache_gap_tokens,
+                'gap_ratio', CASE
+                    WHEN ct.theoretical_cache_tokens > 0
+                        THEN round(ct.cache_gap_tokens::numeric / ct.theoretical_cache_tokens::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'affinity_matched_ratio', CASE
+                    WHEN ct.cache_attempt_count > 0
+                        THEN round(ct.affinity_matched_count::numeric / ct.cache_attempt_count::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'converted_ratio', CASE
+                    WHEN cl.total_logs > 0
+                        THEN round(cl.converted_logs::numeric / cl.total_logs::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'affinity_miss_gap_tokens', ct.affinity_miss_gap_tokens,
+                'converted_gap_tokens', ct.converted_gap_tokens,
+                'cache_write_5m_tokens', cl.cache_write_5m_tokens,
+                'top_tearing_providers', COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'provider_ref', tp.provider_ref,
+                                'provider_name', tp.provider_name,
+                                'attempts', tp.attempts,
+                                'cache_gap_tokens', tp.cache_gap_tokens,
+                                'theoretical_cache_tokens', tp.theoretical_cache_tokens,
+                                'gap_ratio', tp.gap_ratio,
+                                'affinity_matched_ratio', tp.affinity_matched_ratio
+                            )
+                            ORDER BY tp.cache_gap_tokens DESC, tp.attempts DESC, tp.provider_ref ASC
+                        )
+                        FROM cache_top_providers AS tp
+                    ),
+                    '[]'::jsonb
+                )
+            ) AS body
+        FROM cache_totals AS ct
+        CROSS JOIN cache_log_totals AS cl
+    ),
+
+    -- -------------------------------------------------------------------------
+    -- Section 3: silent_degradation
+    -- -------------------------------------------------------------------------
+    effort_scored AS (
+        SELECT
+            requested_model,
+            final_model,
+            reasoning_effort,
+            reasoning_effort_effective,
+            output_tokens,
+            reasoning_tokens,
+            ttfb_ms,
+            ttft_ms,
+            CASE lower(reasoning_effort)
+                WHEN 'none'    THEN 0
+                WHEN 'minimal' THEN 1
+                WHEN 'low'     THEN 2
+                WHEN 'medium'  THEN 3
+                WHEN 'high'    THEN 4
+                WHEN 'xhigh'   THEN 5
+                WHEN 'max'     THEN 6
+                ELSE NULL
+            END AS req_effort_rank,
+            CASE
+                WHEN reasoning_effort_effective IS NULL THEN NULL
+                WHEN reasoning_effort_effective = '' THEN 0
+                WHEN lower(reasoning_effort_effective) = 'none' THEN 0
+                WHEN lower(reasoning_effort_effective) = 'minimal' THEN 1
+                WHEN lower(reasoning_effort_effective) = 'low' THEN 2
+                WHEN lower(reasoning_effort_effective) = 'medium' THEN 3
+                WHEN lower(reasoning_effort_effective) = 'high' THEN 4
+                WHEN lower(reasoning_effort_effective) = 'xhigh' THEN 5
+                WHEN lower(reasoning_effort_effective) = 'max' THEN 6
+                ELSE NULL
+            END AS eff_effort_rank
+        FROM scoped_logs
+    ),
+    degradation_totals AS (
+        SELECT
+            count(*)::bigint AS total_llm_requests,
+            count(*) FILTER (
+                WHERE requested_model IS NOT NULL
+                  AND final_model IS NOT NULL
+                  AND requested_model <> final_model
+            )::bigint AS model_remap_count,
+            count(*) FILTER (
+                WHERE reasoning_effort <> ''
+                  AND lower(reasoning_effort) <> 'none'
+                  AND reasoning_effort_effective IS NOT NULL
+            )::bigint AS effort_eligible_count,
+            count(*) FILTER (
+                WHERE reasoning_effort <> ''
+                  AND lower(reasoning_effort) <> 'none'
+                  AND reasoning_effort_effective IS NOT NULL
+                  AND (
+                      (req_effort_rank IS NOT NULL AND eff_effort_rank IS NOT NULL AND eff_effort_rank < req_effort_rank)
+                      OR (req_effort_rank IS NULL AND eff_effort_rank = 0)
+                  )
+            )::bigint AS effort_downgrade_count,
+            count(*) FILTER (
+                WHERE output_tokens > 0
+                  AND reasoning_tokens > 0
+                  AND (reasoning_tokens::numeric / output_tokens::numeric) >= 0.70
+            )::bigint AS reasoning_heavy_count,
+            COALESCE(
+                round(
+                    avg(LEAST(reasoning_tokens::numeric / output_tokens::numeric, 1.0))
+                        FILTER (WHERE output_tokens > 0 AND reasoning_tokens > 0),
+                    4
+                )::double precision,
+                0::double precision
+            ) AS avg_reasoning_to_output_ratio,
+            COALESCE(
+                round(avg(ttfb_ms) FILTER (WHERE ttfb_ms IS NOT NULL AND ttfb_ms >= 0))::integer,
+                0
+            ) AS avg_ttfb_ms,
+            COALESCE(
+                round(avg(ttft_ms - ttfb_ms) FILTER (WHERE ttft_ms IS NOT NULL AND ttfb_ms IS NOT NULL AND ttft_ms >= ttfb_ms))::integer,
+                0
+            ) AS avg_prefill_queue_ms
+        FROM effort_scored
+    ),
+    top_remaps AS (
+        SELECT
+            requested_model,
+            final_model,
+            count(*)::bigint AS cnt
+        FROM scoped_logs
+        WHERE requested_model IS NOT NULL
+          AND final_model IS NOT NULL
+          AND requested_model <> final_model
+        GROUP BY requested_model, final_model
+        ORDER BY count(*) DESC, requested_model ASC, final_model ASC
+        LIMIT 5
+    ),
+    top_clients AS (
+        SELECT
+            COALESCE(client_id, 'unknown')::text AS client_id,
+            count(*)::bigint AS requests,
+            CASE
+                WHEN count(*) FILTER (WHERE health_outcome IN ('success', 'failure')) > 0
+                    THEN round(
+                        (count(*) FILTER (WHERE health_outcome = 'success'))::numeric
+                        / (count(*) FILTER (WHERE health_outcome IN ('success', 'failure')))::numeric,
+                        4
+                    )::double precision
+                WHEN count(*) > 0
+                    THEN round((count(*) FILTER (WHERE status = 'succeeded'))::numeric / count(*)::numeric, 4)::double precision
+                ELSE 0::double precision
+            END AS success_ratio,
+            CASE
+                WHEN count(*) > 0
+                    THEN round((count(*) FILTER (WHERE status = 'interrupted'))::numeric / count(*)::numeric, 4)::double precision
+                ELSE 0::double precision
+            END AS interrupted_ratio,
+            COALESCE(
+                round(avg(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL AND ttft_ms > 0))::integer,
+                0
+            ) AS avg_ttft_ms
+        FROM scoped_logs
+        GROUP BY COALESCE(client_id, 'unknown')
+        ORDER BY count(*) DESC, client_id ASC
+        LIMIT 6
+    ),
+    top_conversions AS (
+        SELECT
+            in_protocol,
+            out_protocol,
+            count(*)::bigint AS requests,
+            CASE
+                WHEN count(*) FILTER (WHERE health_outcome IN ('success', 'failure')) > 0
+                    THEN round(
+                        (count(*) FILTER (WHERE health_outcome = 'failure'))::numeric
+                        / (count(*) FILTER (WHERE health_outcome IN ('success', 'failure')))::numeric,
+                        4
+                    )::double precision
+                ELSE 0::double precision
+            END AS failure_ratio
+        FROM scoped_logs
+        WHERE converted
+          AND in_protocol IS NOT NULL
+          AND out_protocol IS NOT NULL
+        GROUP BY in_protocol, out_protocol
+        ORDER BY count(*) DESC, in_protocol ASC, out_protocol ASC
+        LIMIT 5
+    ),
+    degradation_section AS (
+        SELECT
+            'silent_degradation'::text AS sec,
+            jsonb_build_object(
+                'total_llm_requests', dt.total_llm_requests,
+                'model_remap_count', dt.model_remap_count,
+                'model_remap_ratio', CASE
+                    WHEN dt.total_llm_requests > 0
+                        THEN round(dt.model_remap_count::numeric / dt.total_llm_requests::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'effort_downgrade_count', dt.effort_downgrade_count,
+                'effort_downgrade_ratio', CASE
+                    WHEN dt.effort_eligible_count > 0
+                        THEN round(dt.effort_downgrade_count::numeric / dt.effort_eligible_count::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'reasoning_heavy_count', dt.reasoning_heavy_count,
+                'reasoning_heavy_ratio', CASE
+                    WHEN dt.total_llm_requests > 0
+                        THEN round(dt.reasoning_heavy_count::numeric / dt.total_llm_requests::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'avg_reasoning_to_output_ratio', dt.avg_reasoning_to_output_ratio,
+                'avg_ttfb_ms', dt.avg_ttfb_ms,
+                'avg_prefill_queue_ms', dt.avg_prefill_queue_ms,
+                'top_remaps', COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'requested_model', tr.requested_model,
+                                'final_model', tr.final_model,
+                                'count', tr.cnt
+                            )
+                            ORDER BY tr.cnt DESC, tr.requested_model ASC, tr.final_model ASC
+                        )
+                        FROM top_remaps AS tr
+                    ),
+                    '[]'::jsonb
+                ),
+                'top_clients', COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'client_id', tc.client_id,
+                                'requests', tc.requests,
+                                'success_ratio', tc.success_ratio,
+                                'interrupted_ratio', tc.interrupted_ratio,
+                                'avg_ttft_ms', tc.avg_ttft_ms
+                            )
+                            ORDER BY tc.requests DESC, tc.client_id ASC
+                        )
+                        FROM top_clients AS tc
+                    ),
+                    '[]'::jsonb
+                ),
+                'protocol_conversions', COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'in_protocol', pc.in_protocol,
+                                'out_protocol', pc.out_protocol,
+                                'requests', pc.requests,
+                                'failure_ratio', pc.failure_ratio
+                            )
+                            ORDER BY pc.requests DESC, pc.in_protocol ASC, pc.out_protocol ASC
+                        )
+                        FROM top_conversions AS pc
+                    ),
+                    '[]'::jsonb
+                )
+            ) AS body
+        FROM degradation_totals AS dt
+    ),
+
+    -- -------------------------------------------------------------------------
+    -- Section 4: vip_impact
+    -- -------------------------------------------------------------------------
+    vip_per_user AS (
+        SELECT
+            organization_id,
+            user_id,
+            COALESCE(
+                mode() WITHIN GROUP (ORDER BY client_id) FILTER (WHERE client_id IS NOT NULL),
+                ''
+            )::text AS top_client_id,
+            COALESCE(
+                mode() WITHIN GROUP (ORDER BY COALESCE(requested_model, final_model, 'unknown')),
+                'unknown'
+            )::text AS top_model,
+            count(*)::bigint AS requests,
+            count(*) FILTER (WHERE health_outcome = 'failure')::bigint AS failed,
+            CASE
+                WHEN count(*) FILTER (WHERE health_outcome IN ('success', 'failure')) > 0
+                    THEN round(
+                        (count(*) FILTER (WHERE health_outcome = 'failure'))::numeric
+                        / (count(*) FILTER (WHERE health_outcome IN ('success', 'failure')))::numeric,
+                        4
+                    )::double precision
+                ELSE 0::double precision
+            END AS failure_ratio,
+            count(*) FILTER (WHERE status = 'interrupted')::bigint AS interrupted,
+            COALESCE(sum(cost_units), 0)::numeric(38, 0) AS cost_units,
+            COALESCE(
+                (percentile_disc(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL AND ttft_ms > 0))::integer,
+                0
+            ) AS p95_ttft_ms
+        FROM scoped_logs
+        WHERE user_id IS NOT NULL
+        GROUP BY organization_id, user_id
+    ),
+    vip_top12 AS (
+        SELECT
+            row_number() OVER (ORDER BY cost_units DESC, requests DESC, organization_id ASC, user_id ASC)::integer AS rank,
+            v.*
+        FROM vip_per_user AS v
+        ORDER BY cost_units DESC, requests DESC, organization_id ASC, user_id ASC
+        LIMIT 12
+    ),
+    vip_latest_fail AS (
+        SELECT DISTINCT ON (l.organization_id, l.user_id)
+            l.organization_id,
+            l.user_id,
+            COALESCE(l.client_session_id, '')::text AS latest_failed_session_id,
+            l.request_id::text AS latest_failed_request_id
+        FROM scoped_logs AS l
+        JOIN vip_top12 AS vt
+          ON vt.organization_id = l.organization_id
+         AND vt.user_id = l.user_id
+        WHERE l.health_outcome = 'failure'
+           OR l.status IN ('interrupted', 'timed_out')
+        ORDER BY
+            l.organization_id,
+            l.user_id,
+            (l.client_session_id IS NULL) ASC,
+            l.started_at DESC
+    ),
+    vip_enriched AS (
+        SELECT
+            vt.rank,
+            ('VIP-' || lpad(vt.rank::text, 2, '0'))::text AS vip_ref,
+            ('org_' || substr(md5(vt.organization_id), 1, 8))::text AS org_ref,
+            vt.top_client_id,
+            vt.top_model,
+            vt.requests,
+            vt.failed,
+            vt.failure_ratio,
+            vt.interrupted,
+            vt.cost_units,
+            vt.p95_ttft_ms,
+            COALESCE(lf.latest_failed_session_id, '')::text AS latest_failed_session_id,
+            COALESCE(lf.latest_failed_request_id, '')::text AS latest_failed_request_id,
+            (
+                (vt.failed >= 2 AND vt.failure_ratio >= 0.05)
+                OR (vt.interrupted >= 2 AND vt.requests > 0 AND (vt.interrupted::numeric / vt.requests::numeric) >= 0.05)
+                OR vt.p95_ttft_ms >= 15000
+            ) AS is_degraded
+        FROM vip_top12 AS vt
+        LEFT JOIN vip_latest_fail AS lf
+          ON lf.organization_id = vt.organization_id
+         AND lf.user_id = vt.user_id
+    ),
+    vip_summary AS (
+        SELECT
+            COALESCE(sum(cost_units), 0)::numeric(38, 0) AS top_vip_cost_units,
+            COALESCE(sum(cost_units) FILTER (WHERE is_degraded), 0)::numeric(38, 0) AS degraded_vip_cost_units,
+            count(*) FILTER (WHERE is_degraded)::integer AS degraded_vip_count
+        FROM vip_enriched
+    ),
+    vip_section AS (
+        SELECT
+            'vip_impact'::text AS sec,
+            jsonb_build_object(
+                'total_client_cost_units', fl.total_client_cost_units::text,
+                'top_vip_cost_share', CASE
+                    WHEN fl.total_client_cost_units > 0
+                        THEN round(vs.top_vip_cost_units::numeric / fl.total_client_cost_units::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'revenue_at_risk_ratio', CASE
+                    WHEN fl.total_client_cost_units > 0
+                        THEN round(vs.degraded_vip_cost_units::numeric / fl.total_client_cost_units::numeric, 4)::double precision
+                    ELSE 0::double precision
+                END,
+                'degraded_vip_count', vs.degraded_vip_count,
+                'vips', COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'rank', ve.rank,
+                                'vip_ref', ve.vip_ref,
+                                'org_ref', ve.org_ref,
+                                'top_client_id', ve.top_client_id,
+                                'top_model', ve.top_model,
+                                'requests', ve.requests,
+                                'failed', ve.failed,
+                                'failure_ratio', ve.failure_ratio,
+                                'interrupted', ve.interrupted,
+                                'cost_units', ve.cost_units::text,
+                                'p95_ttft_ms', ve.p95_ttft_ms,
+                                'latest_failed_session_id', ve.latest_failed_session_id,
+                                'latest_failed_request_id', ve.latest_failed_request_id
+                            )
+                            ORDER BY ve.rank ASC
+                        )
+                        FROM vip_enriched AS ve
+                    ),
+                    '[]'::jsonb
+                )
+            ) AS body
+        FROM fanout_logs AS fl
+        CROSS JOIN vip_summary AS vs
+    )
+    SELECT fs.sec, fs.body FROM fanout_section AS fs
+    UNION ALL
+    SELECT cs.sec, cs.body FROM cache_section AS cs
+    UNION ALL
+    SELECT ds.sec, ds.body FROM degradation_section AS ds
+    UNION ALL
+    SELECT vs.sec, vs.body FROM vip_section AS vs;
+END;
+$$;
+
 -- Exact least-privilege grants inside the same transaction
 REVOKE ALL ON FUNCTION pulse_read.traffic_v1(timestamptz, timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.traffic_v2(timestamptz, timestamptz) FROM PUBLIC;
@@ -1694,6 +2558,8 @@ REVOKE ALL ON FUNCTION pulse_read.traffic_5m_backfill_v1(timestamptz, timestampt
 REVOKE ALL ON FUNCTION pulse_read.top_users_v1(timestamptz, timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.supply_v1() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.error_summary_v1(timestamptz, timestamptz) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pulse_read.sample_sessions_v1(timestamptz, timestamptz, text, text, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pulse_read.p0_insights_v1(timestamptz, timestamptz) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pulse_read.traffic_v1(timestamptz, timestamptz) TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.traffic_v2(timestamptz, timestamptz) TO gatepulse_reader;
@@ -1701,5 +2567,7 @@ GRANT EXECUTE ON FUNCTION pulse_read.traffic_5m_backfill_v1(timestamptz, timesta
 GRANT EXECUTE ON FUNCTION pulse_read.top_users_v1(timestamptz, timestamptz) TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.supply_v1() TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.error_summary_v1(timestamptz, timestamptz) TO gatepulse_reader;
+GRANT EXECUTE ON FUNCTION pulse_read.sample_sessions_v1(timestamptz, timestamptz, text, text, integer) TO gatepulse_reader;
+GRANT EXECUTE ON FUNCTION pulse_read.p0_insights_v1(timestamptz, timestamptz) TO gatepulse_reader;
 
 COMMIT;

@@ -12,6 +12,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +32,9 @@ type Server struct {
 	auth      *authenticator
 	webFS     fs.FS
 	sourceID  string
+
+	insightsMu    sync.Mutex
+	insightsCache map[string]cachedP0Insights
 }
 
 func New(
@@ -42,13 +46,14 @@ func New(
 	sourceID string,
 ) *Server {
 	return &Server{
-		cfg:       cfg,
-		store:     st,
-		runner:    runner,
-		explainer: explainer,
-		auth:      newAuthenticator(cfg.Auth),
-		webFS:     webFS,
-		sourceID:  sourceID,
+		cfg:           cfg,
+		store:         st,
+		runner:        runner,
+		explainer:     explainer,
+		auth:          newAuthenticator(cfg.Auth),
+		webFS:         webFS,
+		sourceID:      sourceID,
+		insightsCache: make(map[string]cachedP0Insights),
 	}
 }
 
@@ -78,6 +83,8 @@ func (s *Server) Handler(publicHandler http.Handler) http.Handler {
 	// Authenticated internal APIs
 	mux.HandleFunc("GET /api/overview", s.requireAuth(s.handleOverview))
 	mux.HandleFunc("GET /api/kline", s.requireAuth(s.handleKline))
+	mux.HandleFunc("GET /api/sessions", s.requireAuth(s.handleSessions))
+	mux.HandleFunc("GET /api/insights", s.requireAuth(s.handleInsights))
 	mux.HandleFunc("GET /api/backfill", s.requireAuth(s.handleGetBackfill))
 	mux.HandleFunc("POST /api/backfill", s.requireAuth(s.handleStartBackfill))
 	mux.HandleFunc("GET /api/phenomena", s.requireAuth(s.handleListPhenomena))

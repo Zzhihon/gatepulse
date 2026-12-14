@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import type { MatrixRow, Phenomenon, ProviderHealthRow } from '../types/api';
 import {
+  formatBalanceDisplay,
   formatLatencyMs,
   formatPct,
   isRawUUID,
@@ -242,7 +243,7 @@ export function ProviderHealthCard({
                     </span>
                     <span className="prov-key-meta">
                       <span className={`key-inline-${keySt.cls}`}>{keySt.label}</span>
-                      {row.balance_display ? ` · ${row.balance_display}` : ''}
+                      {row.balance_display ? ` · ${formatBalanceDisplay(row.balance_display)}` : ''}
                     </span>
                   </div>
                 </button>

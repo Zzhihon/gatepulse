@@ -20,6 +20,13 @@ import (
 	"github.com/Zzhihon/gatepulse/internal/ports"
 )
 
+var (
+	_ ports.GatewayAdapter            = (*Adapter)(nil)
+	_ ports.HistoricalBackfillAdapter = (*Adapter)(nil)
+	_ ports.SessionSampleAdapter      = (*Adapter)(nil)
+	_ ports.P0InsightsAdapter         = (*Adapter)(nil)
+)
+
 // Adapter reads normalized telemetry from CCHP PostgreSQL strictly through the
 // whitelisted `pulse_read.*_v1` / `traffic_v2` SECURITY DEFINER function pack.
 type Adapter struct {
@@ -521,6 +528,168 @@ func (a *Adapter) ErrorSummary(ctx context.Context, w domain.Window) ([]domain.E
 		return rows.Err()
 	})
 	return out, err
+}
+
+// SampleSessions fetches recent anomalous/noteworthy requests with sessionId / request_id
+// via pulse_read.sample_sessions_v1. Gracefully returns an empty slice and nil error on
+// older databases where the function has not been installed yet.
+func (a *Adapter) SampleSessions(ctx context.Context, w domain.Window, model, provider string, limit int) ([]domain.SessionSample, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 30 {
+		limit = 30
+	}
+	q := fmt.Sprintf(`
+		SELECT
+			started_at, request_id, client_session_id, client_id,
+			model_ref, final_model, provider_ref, provider_name,
+			status, http_status, error_category,
+			ttft_ms, duration_ms, attempt_count,
+			reasoning_tokens, cache_hit_ratio_ppm,
+			cost_units::text, user_ref
+		FROM %s.sample_sessions_v1($1, $2, $3, $4, $5)
+	`, a.schema)
+
+	out := []domain.SessionSample{}
+	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, q, w.From.UTC(), w.To.UTC(), strings.TrimSpace(model), strings.TrimSpace(provider), limit)
+		if err != nil {
+			return fmt.Errorf("query sample_sessions_v1: %w", err)
+		}
+		defer rows.Close()
+
+		parsed, err := collectSessionSamples(rows)
+		if err != nil {
+			return err
+		}
+		out = parsed
+		return nil
+	})
+	if err != nil {
+		if isUndefinedFunctionErr(err) {
+			slog.Info("cchp pulse_read.sample_sessions_v1 unavailable; returning empty session samples", "source_id", a.id)
+			return []domain.SessionSample{}, nil
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+func collectSessionSamples(rows supplyRowIterator) ([]domain.SessionSample, error) {
+	out := make([]domain.SessionSample, 0)
+	for rows.Next() {
+		var startedAt time.Time
+		var reqID, sessID, clientID, modelRef, finalModel, provRef, provName, status, errCat, costUnits, userRef sql.NullString
+		var httpStatus, ttftMs, durMs, attemptCount, cachePPM sql.NullInt32
+		var reasoningTok sql.NullInt64
+
+		if err := rows.Scan(
+			&startedAt, &reqID, &sessID, &clientID,
+			&modelRef, &finalModel, &provRef, &provName,
+			&status, &httpStatus, &errCat,
+			&ttftMs, &durMs, &attemptCount,
+			&reasoningTok, &cachePPM,
+			&costUnits, &userRef,
+		); err != nil {
+			return nil, fmt.Errorf("scan sample_sessions_v1: %w", err)
+		}
+		out = append(out, domain.SessionSample{
+			StartedAt:        startedAt.UTC(),
+			RequestID:        nullStringVal(reqID),
+			ClientSessionID:  nullStringVal(sessID),
+			ClientID:         nullStringVal(clientID),
+			ModelRef:         nullStringVal(modelRef),
+			FinalModel:       nullStringVal(finalModel),
+			ProviderRef:      nullStringVal(provRef),
+			ProviderName:     nullStringVal(provName),
+			Status:           nullStringVal(status),
+			HTTPStatus:       int(httpStatus.Int32),
+			ErrorCategory:    nullStringVal(errCat),
+			TTFTMs:           int(ttftMs.Int32),
+			DurationMs:       int(durMs.Int32),
+			AttemptCount:     int(attemptCount.Int32),
+			ReasoningTokens:  reasoningTok.Int64,
+			CacheHitRatioPPM: int(cachePPM.Int32),
+			CostCredits:      domain.FormatUnitsCredits(nullStringVal(costUnits)),
+			UserRef:          nullStringVal(userRef),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// P0Insights queries the four multi-perspective insight sections from pulse_read.p0_insights_v1.
+// Gracefully returns (nil, nil) on older databases where the function does not exist yet.
+func (a *Adapter) P0Insights(ctx context.Context, w domain.Window) (*domain.P0Insights, error) {
+	q := fmt.Sprintf(`
+		SELECT section, payload::text
+		FROM %s.p0_insights_v1($1, $2)
+	`, a.schema)
+
+	var ins *domain.P0Insights
+	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, q, w.From.UTC(), w.To.UTC())
+		if err != nil {
+			return fmt.Errorf("query p0_insights_v1: %w", err)
+		}
+		defer rows.Close()
+
+		parsed, err := collectP0Insights(rows)
+		if err != nil {
+			return err
+		}
+		ins = parsed
+		return nil
+	})
+	if err != nil {
+		if isUndefinedFunctionErr(err) {
+			slog.Info("cchp pulse_read.p0_insights_v1 unavailable; marking insights unsupported", "source_id", a.id)
+			return nil, nil
+		}
+		return nil, err
+	}
+	return ins, nil
+}
+
+func collectP0Insights(rows supplyRowIterator) (*domain.P0Insights, error) {
+	ins := &domain.P0Insights{}
+	for rows.Next() {
+		var section, payload sql.NullString
+		if err := rows.Scan(&section, &payload); err != nil {
+			return nil, fmt.Errorf("scan p0_insights_v1: %w", err)
+		}
+		raw := strings.TrimSpace(nullStringVal(payload))
+		if raw == "" || raw == "null" {
+			continue
+		}
+		sec := strings.TrimSpace(nullStringVal(section))
+		switch sec {
+		case "fanout_tax":
+			if err := json.Unmarshal([]byte(raw), &ins.FanoutTax); err != nil {
+				return nil, fmt.Errorf("decode p0_insights_v1 fanout_tax: %w", err)
+			}
+		case "cache_tearing":
+			if err := json.Unmarshal([]byte(raw), &ins.CacheTearing); err != nil {
+				return nil, fmt.Errorf("decode p0_insights_v1 cache_tearing: %w", err)
+			}
+		case "silent_degradation":
+			if err := json.Unmarshal([]byte(raw), &ins.SilentDegradation); err != nil {
+				return nil, fmt.Errorf("decode p0_insights_v1 silent_degradation: %w", err)
+			}
+		case "vip_impact":
+			if err := json.Unmarshal([]byte(raw), &ins.VIPImpact); err != nil {
+				return nil, fmt.Errorf("decode p0_insights_v1 vip_impact: %w", err)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	ins.Normalize()
+	return ins, nil
 }
 
 // parsePublishedBalance strictly follows CCHP's published_balance contract:

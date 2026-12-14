@@ -1,19 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ChevronRight, RefreshCw } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Copy, RefreshCw, Sparkles } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  ExplanationResponse,
   KlineCandle,
   KlineMetric,
   KlineRange,
   KlineResponse,
   MatrixRow,
   ModelHealthRow,
+  PeerProviderSummary,
   Phenomenon,
   ProviderHealthRow,
 } from '../types/api';
 import {
+  buildGroupNotice,
   causeLabel,
+  copyToClipboard,
   displayIssueTitle,
+  formatBalanceDisplay,
   formatBucketLabel,
   formatBucketWindow,
   formatCredits,
@@ -34,6 +39,7 @@ import {
   roundedTopBarPath,
   type Point2D,
 } from '../utils/spline';
+import { SessionSamplesPanel } from './SessionSamplesPanel';
 
 export interface TrendTarget {
   kind: 'issue' | 'model' | 'provider' | 'platform';
@@ -56,10 +62,23 @@ interface EventTrendViewProps {
   selectedSliceIdx: number | null;
   onBack: () => void;
   onSwitchIssue: (issue: Phenomenon) => void;
+  onPivotProvider: (providerRef: string, providerName: string, metric?: KlineMetric) => void;
+  onPivotModel: (row: ModelHealthRow, preferredMetric?: KlineMetric) => void;
+  onPivotModelByRef: (modelRef: string, preferredMetric?: KlineMetric) => void;
   onSelectSlice: (idx: number | null, data: KlineResponse | null, metric: KlineMetric, range: KlineRange) => void;
+  onNotify: (msg: string) => void;
 }
 
 const RANGES: KlineRange[] = ['15m', '1h', '6h', '24h', '7d', '14d', '30d'];
+const RANGE_WINDOW_MS: Record<KlineRange, number> = {
+  '15m': 15 * 60_000,
+  '1h': 60 * 60_000,
+  '6h': 6 * 60 * 60_000,
+  '24h': 24 * 60 * 60_000,
+  '7d': 7 * 24 * 60 * 60_000 - 60_000,
+  '14d': 7 * 24 * 60 * 60_000 - 60_000,
+  '30d': 7 * 24 * 60 * 60_000 - 60_000,
+};
 const METRICS: { id: KlineMetric; label: string }[] = [
   { id: 'failure', label: '失败率' },
   { id: 'latency', label: 'P95 时延' },
@@ -83,19 +102,30 @@ export function EventTrendView({
   selectedSliceIdx,
   onBack,
   onSwitchIssue,
+  onPivotProvider,
+  onPivotModel,
+  onPivotModelByRef,
   onSelectSlice,
+  onNotify,
 }: EventTrendViewProps) {
   const [range, setRange] = useState<KlineRange>('24h');
   const [metric, setMetric] = useState<KlineMetric>(initialMetric);
   const [kline, setKline] = useState<KlineResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [settledKey, setSettledKey] = useState('');
   const [error, setError] = useState('');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const [hudLeft, setHudLeft] = useState<number>(20);
+  const [hudLeft, setHudLeft] = useState<number>(16);
+  const [explanations, setExplanations] = useState<Record<string, ExplanationResponse>>({});
+  const [explainingId, setExplainingId] = useState<string | null>(null);
+  const [explainErr, setExplainErr] = useState<string>('');
   const stageRef = useRef<HTMLDivElement | null>(null);
+
+  const klineRequestKey = `${target.model ?? ''}|${target.provider ?? ''}|${range}|${metric}|${refreshTick}`;
 
   useEffect(() => {
     setMetric(initialMetric);
+    setExplainErr('');
   }, [initialMetric, target.kind, target.model, target.provider, target.issue?.id]);
 
   useEffect(() => {
@@ -120,12 +150,15 @@ export function EventTrendView({
         setKline(null);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+          setSettledKey(klineRequestKey);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [target.model, target.provider, range, metric, refreshTick]);
+  }, [klineRequestKey, target.model, target.provider, range, metric]);
 
   const candles = kline?.candles ?? [];
   const issue = target.issue ?? null;
@@ -258,15 +291,120 @@ export function EventTrendView({
 
   const totalReqs = candles.reduce((s, c) => s + c.requests, 0);
   const totalFailed = candles.reduce((s, c) => s + c.failed, 0);
+  const totalRescued = candles.reduce((s, c) => s + c.rescued, 0);
   const peakUsers = candles.reduce((m, c) => Math.max(m, c.affected_users), issue?.affected_users ?? matchedProviderRow?.affected_users ?? 0);
   const totalSupCredits = candles.reduce((s, c) => s + parseCredits(c.supplier_credits), 0);
   const totalWasteCredits = candles.reduce((s, c) => s + parseCredits(c.wasted_fail_credits), 0);
 
+  // Window-aggregated error breakdown chips across all candles in active range
+  const windowErrorChips = useMemo(() => {
+    let auth = 0;
+    let limited = 0;
+    let up5xx = 0;
+    let interrupted = 0;
+    let empty = 0;
+    for (const c of candles) {
+      auth += c.auth_failed || 0;
+      limited += c.upstream_limited || 0;
+      up5xx += c.upstream_5xx || 0;
+      interrupted += c.interrupted || 0;
+      empty += c.empty_output || 0;
+    }
+    return [
+      auth > 0 ? { label: `401/403 鉴权 ×${auth.toLocaleString()}`, cls: 'crit' } : null,
+      limited > 0 ? { label: `429 上游限流 ×${limited.toLocaleString()}`, cls: 'warn' } : null,
+      up5xx > 0 ? { label: `5xx 上游错误 ×${up5xx.toLocaleString()}`, cls: 'crit' } : null,
+      interrupted > 0 ? { label: `中途中断 ×${interrupted.toLocaleString()}`, cls: 'warn' } : null,
+      empty > 0 ? { label: `空输出 ×${empty.toLocaleString()}`, cls: 'warn' } : null,
+    ].filter((x): x is { label: string; cls: string } => x !== null);
+  }, [candles]);
+
+  // Same-model peer providers for issue/model views
+  const peerProviders: PeerProviderSummary[] = useMemo(() => {
+    if (issue?.peer_providers && issue.peer_providers.length > 0) {
+      return issue.peer_providers;
+    }
+    const modelRef = issue?.model_ref || target.model;
+    if (!modelRef) return [];
+    const curProv = issue?.provider_ref || target.provider || '';
+    return matrix
+      .filter((r) => r.model_ref === modelRef)
+      .map((r) => ({
+        provider_ref: r.provider_ref,
+        provider_name: r.provider_name,
+        eligible: r.eligible,
+        failed: r.failed,
+        failure_ratio: r.failure_ratio,
+        rescued_ratio: r.rescued_ratio,
+        is_current: Boolean(curProv && r.provider_ref === curProv),
+      }))
+      .sort((a, b) => Number(b.is_current) - Number(a.is_current) || b.failure_ratio - a.failure_ratio || b.eligible - a.eligible);
+  }, [issue, target.model, target.provider, matrix]);
+
+  // Models served by this provider (for provider-only trend view)
+  const providerModels = useMemo(() => {
+    if (target.kind !== 'provider' || !target.provider) return [];
+    return matrix
+      .filter((r) => r.provider_ref === target.provider)
+      .slice()
+      .sort((a, b) => b.failure_ratio - a.failure_ratio || b.failed - a.failed || b.eligible - a.eligible);
+  }, [target.kind, target.provider, matrix]);
+
+  // Platform top models sorted by active metric (for platform trend view)
+  const sortedPlatformModels = useMemo(() => {
+    if (target.kind !== 'platform') return [];
+    return modelGrid
+      .slice()
+      .sort((a, b) => {
+        if (metric === 'latency') {
+          const la = a.p95_ttft_ms || a.p95_latency_ms || 0;
+          const lb = b.p95_ttft_ms || b.p95_latency_ms || 0;
+          return lb - la;
+        }
+        if (metric === 'cache') {
+          const ha = a.has_cache_data ?? a.cache_hit_ratio > 0 ? 1 : 0;
+          const hb = b.has_cache_data ?? b.cache_hit_ratio > 0 ? 1 : 0;
+          if (hb !== ha) return hb - ha;
+          return a.cache_hit_ratio - b.cache_hit_ratio;
+        }
+        if (a.success_ratio !== b.success_ratio) return a.success_ratio - b.success_ratio;
+        return b.failed - a.failed;
+      })
+      .slice(0, 6);
+  }, [target.kind, modelGrid, metric]);
+
+  const affectedKeys = issue?.affected_keys ?? [];
+  const evidence = issue?.evidence ?? [];
+  const explanation = issue ? explanations[issue.id] : undefined;
+  const isExplaining = Boolean(issue && explainingId === issue.id);
+
   const keyState = keyStateInfo(
     issue?.active_key_state || matchedProviderRow?.active_key_state || matchedMatrixRow?.active_key_state,
   );
-  const balanceText =
-    issue?.balance_display || matchedProviderRow?.balance_display || matchedMatrixRow?.balance_display || '全站汇总';
+  const rawBalance =
+    issue?.balance_display || matchedProviderRow?.balance_display || matchedMatrixRow?.balance_display || '';
+  const balanceText = formatBalanceDisplay(rawBalance) || '全站汇总';
+
+  const runExplain = async () => {
+    if (!issue) return;
+    setExplainingId(issue.id);
+    setExplainErr('');
+    try {
+      const res = await api.explain(issue.id);
+      setExplanations((prevMap) => ({ ...prevMap, [issue.id]: res }));
+      onNotify(`已完成 AI 深度解读（${res.model || '只读研判'}）`);
+    } catch (err) {
+      setExplainErr(err instanceof Error ? err.message : 'AI 解读请求失败');
+    } finally {
+      setExplainingId(null);
+    }
+  };
+
+  const handleCopyNotice = async () => {
+    const text = buildGroupNotice(issue, latest, metric, target.title, explanation?.public_notice_hint);
+    const ok = await copyToClipboard(text);
+    onNotify(ok ? '已复制脱敏群通告到剪贴板' : '复制失败，请手动选中复制');
+  };
 
   const handleRangeChange = (next: KlineRange) => {
     setRange(next);
@@ -283,13 +421,13 @@ export function EventTrendView({
     setHoverIdx(idx);
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const hudW = 248;
-    const padX = 18;
+    const hudW = 232;
+    const padX = 14;
     const cursorX = padX + cxRatio * Math.max(0, rect.width - padX * 2);
     const left =
       cxRatio < 0.56
-        ? Math.min(rect.width - hudW - padX, Math.max(padX, cursorX + 18))
-        : Math.max(padX, cursorX - hudW - 18);
+        ? Math.min(rect.width - hudW - padX, Math.max(padX, cursorX + 14))
+        : Math.max(padX, cursorX - hudW - 14);
     setHudLeft(left);
   };
 
@@ -299,6 +437,26 @@ export function EventTrendView({
 
   const metricLabel = METRICS.find((m) => m.id === metric)?.label ?? '趋势';
   const metricTone = metric === 'cache' ? 'jade' : metric === 'latency' ? 'amber' : 'vermilion';
+
+  // Scoped session sample window (clamped strictly <= 7d to match pulse_read.sample_sessions_v1 guard)
+  const sessionWindow = useMemo(() => {
+    const maxSpanMs = 7 * 24 * 60 * 60_000 - 60_000;
+    const toMs = kline?.to ? new Date(kline.to).getTime() : Date.now();
+    const validToMs = Number.isFinite(toMs) ? toMs : Date.now();
+    let fromMs = kline?.from ? new Date(kline.from).getTime() : validToMs - RANGE_WINDOW_MS[range];
+    if (!Number.isFinite(fromMs) || fromMs >= validToMs) {
+      fromMs = validToMs - RANGE_WINDOW_MS[range];
+    }
+    const clamped = validToMs - fromMs > maxSpanMs;
+    if (clamped) {
+      fromMs = validToMs - maxSpanMs;
+    }
+    return {
+      from: new Date(fromMs).toISOString(),
+      to: new Date(validToMs).toISOString(),
+      clamped,
+    };
+  }, [kline?.from, kline?.to, range]);
 
   return (
     <div className="trend-page">
@@ -420,212 +578,583 @@ export function EventTrendView({
         </div>
       </section>
 
-      {/* Primary Trend Timeline Panel */}
-      <section className={`panel chart-panel chart-metric-${metric}`}>
-        <div className="chart-toolbar">
-          <div className="chart-toolbar-left">
-            <div className="seg-group" role="group" aria-label="时间跨度">
-              {RANGES.map((r) => (
-                <button
-                  key={r}
-                  type="button"
-                  className={`seg-btn ${range === r ? 'active' : ''}`}
-                  onClick={() => handleRangeChange(r)}
-                >
-                  {r}
-                </button>
-              ))}
-            </div>
-
-            <div className="seg-group" role="group" aria-label="观察指标">
-              {METRICS.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  className={`seg-btn ${metric === m.id ? 'active' : ''}`}
-                  onClick={() => handleMetricChange(m.id)}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="chart-legend">
-            <span>
-              <i className={`legend-dot-pill tone-${metricTone}`} />
-              {metricLabel}曲线
-            </span>
-            <span>
-              <i className={`legend-swatch sw-band-${metricTone}`} />
-              区间波动带
-            </span>
-            <span>
-              <i className="legend-line line-base" />
-              基线参考
-            </span>
-            {missingCacheCount > 0 && (
-              <span>
-                <i className="legend-hollow-dot" />
-                无 V2 缓存采集
-              </span>
-            )}
-            <span>
-              <i className="legend-swatch sw-fail" />
-              失败量
-            </span>
-          </div>
-        </div>
-
-        {/* Inline Summary Stats Bar directly above the chart canvas */}
-        {!loading && !error && candles.length > 0 && !(metric === 'cache' && !hasCacheData) && (
-          <div className="chart-stats-strip">
-            <div className="chart-stat-pill">
-              <span className="chart-stat-k">窗口均值</span>
-              <span className="chart-stat-v mono">
-                {windowStats.avg !== null ? formatMetricValue(windowStats.avg, metric) : '—'}
-              </span>
-            </div>
-            <div className="chart-stat-pill">
-              <span className="chart-stat-k">窗口峰值</span>
-              <span className={`chart-stat-v mono tone-text-${metricTone}`}>
-                {windowStats.max !== null ? formatMetricValue(windowStats.max, metric) : '—'}
-              </span>
-            </div>
-            <div className="chart-stat-pill">
-              <span className="chart-stat-k">窗口最低</span>
-              <span className="chart-stat-v mono">
-                {windowStats.min !== null ? formatMetricValue(windowStats.min, metric) : '—'}
-              </span>
-            </div>
-            <div className={`chart-stat-pill ${windowStats.anomalyCount > 0 ? 'is-alert' : ''}`}>
-              <span className="chart-stat-k">异常时段</span>
-              <span className={`chart-stat-v mono ${windowStats.anomalyCount > 0 ? 'text-warn' : ''}`}>
-                {windowStats.anomalyCount} 个
-              </span>
-            </div>
-            {missingCacheCount > 0 && (
-              <div className="chart-stat-note">
-                前 {missingCacheCount} 个 V1 历史桶未采集缓存字段，已自动跳过不拉低基线
+      {/* Compact 2-Column Investigation Workspace */}
+      <div className="trend-workspace">
+        {/* LEFT COLUMN (~60%): Compact Trend Chart + Session ID Sample Inspector */}
+        <div className="trend-left-col">
+          <section className={`panel chart-panel chart-compact chart-metric-${metric}`}>
+            <div className="chart-toolbar chart-toolbar-compact">
+              <div className="seg-group seg-compact" role="group" aria-label="时间跨度">
+                {RANGES.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    className={`seg-btn ${range === r ? 'active' : ''}`}
+                    onClick={() => handleRangeChange(r)}
+                  >
+                    {r}
+                  </button>
+                ))}
               </div>
-            )}
-          </div>
-        )}
 
-        <div
-          className="chart-stage"
-          ref={stageRef}
-          onMouseLeave={() => setHoverIdx(null)}
-        >
-          {loading ? (
-            <div className="chart-state-box">
-              <RefreshCw size={18} className="spin-icon" />
-              <span>正在加载 {range} 时间轴数据…</span>
+              <div className="seg-group seg-compact" role="group" aria-label="观察指标">
+                {METRICS.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`seg-btn ${metric === m.id ? 'active' : ''}`}
+                    onClick={() => handleMetricChange(m.id)}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
             </div>
-          ) : error ? (
-            <div className="chart-state-box text-crit">
-              <span>趋势数据加载失败：{error}</span>
-            </div>
-          ) : metric === 'cache' && !hasCacheData ? (
-            <div className="chart-state-box">
-              <strong>当前窗口暂无缓存命中率数据</strong>
-              <span className="text-muted">该数据源当前运行于 V1 遥测采集，启用 traffic_v2 后将自动绘制 Prompt 缓存命中率趋势与区间波动。</span>
-            </div>
-          ) : candles.length === 0 ? (
-            <div className="chart-state-box">
-              <strong>该时间跨度（{range}）内暂无采样数据点</strong>
-              <span className="text-muted">请切换更宽时间跨度（如 24h 或 7d），或等待下一轮采集写入。</span>
-            </div>
-          ) : (
-            <>
-              <EditorialTrendSvg
-                candles={candles}
-                metric={metric}
-                range={range}
-                baselineVal={baselineVal}
-                peakIdx={peakIdx}
-                troughIdx={troughIdx}
-                hoverIdx={hoverIdx}
-                selectedIdx={selectedSliceIdx}
-                onHover={handleHoverBucket}
-                onSelect={(idx) => onSelectSlice(idx, kline, metric, range)}
-              />
 
-              {/* Non-overlapping Upper-Canvas Floating HUD */}
-              {hoveredCandle && (
-                <div
-                  className="trend-hud"
-                  style={{ left: hudLeft, top: 16 }}
-                >
-                  <div className="hud-head">
-                    <span className="hud-head-left">
-                      <i className={`hud-dot tone-${hoveredValid ? metricTone : 'muted'}`} />
-                      <span className="mono">
-                        {formatBucketWindow(hoveredCandle.ts, kline?.interval_seconds ?? 300, range)}
-                      </span>
+            {/* Combined Compact Inline Summary Stats + Legend Strip */}
+            <div className="chart-stats-strip chart-stats-compact">
+              {!loading && !error && candles.length > 0 && !(metric === 'cache' && !hasCacheData) && (
+                <div className="chart-stats-pills">
+                  <div className="chart-stat-pill">
+                    <span className="chart-stat-k">均值</span>
+                    <span className="chart-stat-v mono">
+                      {windowStats.avg !== null ? formatMetricValue(windowStats.avg, metric) : '—'}
                     </span>
-                    <span className="hud-reqs mono">{hoveredCandle.requests.toLocaleString()} 次</span>
                   </div>
-
-                  <div className="hud-rows">
-                    {!hoveredValid && metric === 'cache' ? (
-                      <div className="hud-gap-note">
-                        无 V2 缓存采集（V1 历史桶），不计入缓存曲线与基线
-                      </div>
-                    ) : (
-                      <>
-                        <div>
-                          <span className="hud-k">{metricLabel}</span>
-                          <span className={`hud-v mono tone-text-${metricTone}`}>
-                            {formatMetricValue(hoveredCandle.close, metric)}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="hud-k">区间波动</span>
-                          <span className="hud-v mono">
-                            {Math.abs(hoveredCandle.high - hoveredCandle.low) < 1e-6
-                              ? '平稳无波动'
-                              : `${formatMetricValue(hoveredCandle.low, metric)} ~ ${formatMetricValue(hoveredCandle.high, metric)}`}
-                          </span>
-                        </div>
-                      </>
-                    )}
-                    <div>
-                      <span className="hud-k">失败 / 总请求</span>
-                      <span className={`hud-v mono ${hoveredCandle.failed > 0 ? 'text-crit' : ''}`}>
-                        {hoveredCandle.failed} / {hoveredCandle.requests}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="hud-k">波及人数{hoveredCandle.rescued > 0 ? ' · 容灾' : ''}</span>
-                      <span className="hud-v mono">
-                        {hoveredCandle.affected_users} 人
-                        {hoveredCandle.rescued > 0 ? ` · 兜底 ${hoveredCandle.rescued}` : ''}
-                      </span>
-                    </div>
+                  <div className="chart-stat-pill">
+                    <span className="chart-stat-k">峰值</span>
+                    <span className={`chart-stat-v mono tone-text-${metricTone}`}>
+                      {windowStats.max !== null ? formatMetricValue(windowStats.max, metric) : '—'}
+                    </span>
                   </div>
-                  <div className="hud-cta">点击此时间点展开详细诊断 Card ›</div>
+                  <div className="chart-stat-pill">
+                    <span className="chart-stat-k">最低</span>
+                    <span className="chart-stat-v mono">
+                      {windowStats.min !== null ? formatMetricValue(windowStats.min, metric) : '—'}
+                    </span>
+                  </div>
+                  <div className={`chart-stat-pill ${windowStats.anomalyCount > 0 ? 'is-alert' : ''}`}>
+                    <span className="chart-stat-k">异常</span>
+                    <span className={`chart-stat-v mono ${windowStats.anomalyCount > 0 ? 'text-warn' : ''}`}>
+                      {windowStats.anomalyCount} 段
+                    </span>
+                  </div>
                 </div>
               )}
-            </>
-          )}
+
+              <div className="chart-legend chart-legend-compact">
+                <span>
+                  <i className={`legend-dot-pill tone-${metricTone}`} />
+                  {metricLabel}
+                </span>
+                <span>
+                  <i className={`legend-swatch sw-band-${metricTone}`} />
+                  波动带
+                </span>
+                <span>
+                  <i className="legend-line line-base" />
+                  基线
+                </span>
+                {missingCacheCount > 0 && (
+                  <span title={`前 ${missingCacheCount} 个 V1 历史桶未采集缓存字段，已自动跳过`}>
+                    <i className="legend-hollow-dot" />
+                    V1 跳过 ({missingCacheCount})
+                  </span>
+                )}
+                <span>
+                  <i className="legend-swatch sw-fail" />
+                  失败量
+                </span>
+              </div>
+            </div>
+
+            <div
+              className="chart-stage chart-stage-compact"
+              ref={stageRef}
+              onMouseLeave={() => setHoverIdx(null)}
+            >
+              {loading ? (
+                <div className="chart-state-box chart-state-compact">
+                  <RefreshCw size={16} className="spin-icon" />
+                  <span>正在加载 {range} 时间轴数据…</span>
+                </div>
+              ) : error ? (
+                <div className="chart-state-box chart-state-compact text-crit">
+                  <span>趋势数据加载失败：{error}</span>
+                </div>
+              ) : metric === 'cache' && !hasCacheData ? (
+                <div className="chart-state-box chart-state-compact">
+                  <strong>当前窗口暂无缓存命中率数据</strong>
+                  <span className="text-muted">该数据源当前运行于 V1 遥测采集，启用 traffic_v2 后将自动绘制 Prompt 缓存命中率趋势与区间波动。</span>
+                </div>
+              ) : candles.length === 0 ? (
+                <div className="chart-state-box chart-state-compact">
+                  <strong>该时间跨度（{range}）内暂无采样数据点</strong>
+                  <span className="text-muted">请切换更宽时间跨度（如 24h 或 7d），或等待下一轮采集写入。</span>
+                </div>
+              ) : (
+                <>
+                  <EditorialTrendSvg
+                    candles={candles}
+                    metric={metric}
+                    range={range}
+                    baselineVal={baselineVal}
+                    peakIdx={peakIdx}
+                    troughIdx={troughIdx}
+                    hoverIdx={hoverIdx}
+                    selectedIdx={selectedSliceIdx}
+                    onHover={handleHoverBucket}
+                    onSelect={(idx) => onSelectSlice(idx, kline, metric, range)}
+                  />
+
+                  {/* Non-overlapping Upper-Canvas Floating HUD */}
+                  {hoveredCandle && (
+                    <div
+                      className="trend-hud trend-hud-compact"
+                      style={{ left: hudLeft, top: 10 }}
+                    >
+                      <div className="hud-head">
+                        <span className="hud-head-left">
+                          <i className={`hud-dot tone-${hoveredValid ? metricTone : 'muted'}`} />
+                          <span className="mono">
+                            {formatBucketWindow(hoveredCandle.ts, kline?.interval_seconds ?? 300, range)}
+                          </span>
+                        </span>
+                        <span className="hud-reqs mono">{hoveredCandle.requests.toLocaleString()} 次</span>
+                      </div>
+
+                      <div className="hud-rows">
+                        {!hoveredValid && metric === 'cache' ? (
+                          <div className="hud-gap-note">
+                            无 V2 缓存采集（V1 历史桶），不计入缓存曲线与基线
+                          </div>
+                        ) : (
+                          <>
+                            <div>
+                              <span className="hud-k">{metricLabel}</span>
+                              <span className={`hud-v mono tone-text-${metricTone}`}>
+                                {formatMetricValue(hoveredCandle.close, metric)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="hud-k">区间波动</span>
+                              <span className="hud-v mono">
+                                {Math.abs(hoveredCandle.high - hoveredCandle.low) < 1e-6
+                                  ? '平稳无波动'
+                                  : `${formatMetricValue(hoveredCandle.low, metric)} ~ ${formatMetricValue(hoveredCandle.high, metric)}`}
+                              </span>
+                            </div>
+                          </>
+                        )}
+                        <div>
+                          <span className="hud-k">失败 / 总请求</span>
+                          <span className={`hud-v mono ${hoveredCandle.failed > 0 ? 'text-crit' : ''}`}>
+                            {hoveredCandle.failed} / {hoveredCandle.requests}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="hud-k">波及人数{hoveredCandle.rescued > 0 ? ' · 容灾' : ''}</span>
+                          <span className="hud-v mono">
+                            {hoveredCandle.affected_users} 人
+                            {hoveredCandle.rescued > 0 ? ` · 兜底 ${hoveredCandle.rescued}` : ''}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="hud-cta">点击此时间点展开时段诊断与精确 Session ID ›</div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="chart-footer-bar chart-footer-compact">
+              <span className="click-cue">
+                点击任意时间点或柱体，展开该时段详细诊断与精确 Session ID
+              </span>
+              {latest && kline && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => onSelectSlice(candles.length - 1, kline, metric, range)}
+                >
+                  查看最新时段诊断 <ChevronRight size={13} />
+                </button>
+              )}
+            </div>
+          </section>
+
+          {/* Directly Underneath Compact Chart: Level-2 Session ID & Request ID Sample Inspector */}
+          <SessionSamplesPanel
+            model={target.model ?? ''}
+            provider={target.provider ?? ''}
+            from={sessionWindow.from}
+            to={sessionWindow.to}
+            limit={15}
+            variant="panel"
+            compact
+            windowLabel={sessionWindow.clamped ? '近 7 天最新样本' : `窗口 ${range}`}
+            showDate={range === '7d' || range === '14d' || range === '30d'}
+            waitingForWindow={settledKey !== klineRequestKey}
+            refreshKey={settledKey}
+            onNotify={onNotify}
+          />
         </div>
 
-        <div className="chart-footer-bar">
-          <span className="click-cue">
-            点击任意时间点或柱体，查看该时段详细诊断 Card
-          </span>
-          {latest && kline && (
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={() => onSelectSlice(candles.length - 1, kline, metric, range)}
-            >
-              查看最新时段诊断 <ChevronRight size={13} />
-            </button>
-          )}
+        {/* RIGHT COLUMN (~40%): 2 Compact Companion Diagnostic Views */}
+        <div className="trend-right-col">
+          {/* Companion Card 1: Peer Providers & Affected Keys (or Top Impacted Models on platform trend) */}
+          <section className="panel trend-side-card">
+            <div className="companion-head">
+              <div className="companion-head-title">
+                <h2 className="panel-title">
+                  {target.kind === 'platform'
+                    ? 'Top 影响模型分布'
+                    : target.kind === 'provider'
+                      ? '渠道模型分布与密钥'
+                      : '渠道与密钥对照'}
+                </h2>
+                <span className="panel-sub">
+                  {target.kind === 'platform'
+                    ? `按${metricLabel}排序 · 点击下钻`
+                    : target.kind === 'provider'
+                      ? '点击模型查看全渠道对照'
+                      : '点击同模型渠道切换'}
+                </span>
+              </div>
+              {target.kind !== 'platform' && (issue || matchedProviderRow || matchedMatrixRow) && (
+                <span className={`badge badge-${keyState.cls}`}>{keyState.label}</span>
+              )}
+            </div>
+
+            <div className="trend-side-body">
+              {target.kind === 'platform' ? (
+                sortedPlatformModels.length === 0 ? (
+                  <div className="insight-list-empty">当前暂无活跃模型统计</div>
+                ) : (
+                  <div className="side-pivot-list">
+                    {sortedPlatformModels.map((m) => {
+                      const val =
+                        metric === 'latency'
+                          ? (m.p95_ttft_ms || m.p95_latency_ms || 0)
+                          : metric === 'cache'
+                            ? m.cache_hit_ratio
+                            : 1 - m.success_ratio;
+                      const barPct =
+                        metric === 'latency'
+                          ? Math.min(100, Math.max(4, Math.round((val / 10000) * 100)))
+                          : metric === 'cache'
+                            ? Math.min(100, Math.max(4, Math.round(val * 100)))
+                            : Math.min(100, Math.max(3, Math.round(val * 100)));
+                      const barCls =
+                        metric === 'cache'
+                          ? val < 0.55
+                            ? 'crit'
+                            : val < 0.72
+                              ? 'warn'
+                              : 'ok'
+                          : metric === 'latency'
+                            ? val >= 5000
+                              ? 'crit'
+                              : val >= 2500
+                                ? 'warn'
+                                : 'ok'
+                            : val >= 0.1
+                              ? 'crit'
+                              : val >= 0.03
+                                ? 'warn'
+                                : 'ok';
+                      const metricText =
+                        metric === 'latency'
+                          ? formatLatencyMs(val)
+                          : metric === 'cache'
+                            ? (m.has_cache_data ?? m.cache_hit_ratio > 0)
+                              ? formatPct(val, 1)
+                              : '无 V2'
+                            : `${formatPct(val, 1)} 失败`;
+
+                      return (
+                        <button
+                          key={m.model_ref}
+                          type="button"
+                          className="side-pivot-row"
+                          onClick={() => onPivotModel(m, metric)}
+                          title={`点击查看 ${m.model_ref} 趋势`}
+                        >
+                          <div className="side-pivot-top">
+                            <span className="side-pivot-name mono">{m.model_ref}</span>
+                            <span className={`mono side-pivot-val text-${barCls}`}>
+                              {metricText}
+                              <ChevronRight size={12} className="side-pivot-arrow" />
+                            </span>
+                          </div>
+                          <div className="peer-bar-track">
+                            <div className={`peer-bar-fill ${barCls}`} style={{ width: `${barPct}%` }} />
+                          </div>
+                          <div className="side-pivot-meta mono">
+                            <span>近 5m {m.eligible.toLocaleString()} 次 · 失败 {m.failed}</span>
+                            <span>{m.active_issue_count > 0 ? `${m.active_issue_count} 活跃异常` : `波及 ${m.affected_users} 人`}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )
+              ) : target.kind === 'provider' ? (
+                <>
+                  <div className="side-key-banner mono">
+                    <span>
+                      密钥状态：<strong className={`key-inline-${keyState.cls}`}>{keyState.label}</strong>
+                    </span>
+                    <span className="text-muted">余额：{balanceText}</span>
+                  </div>
+                  {providerModels.length === 0 ? (
+                    <div className="insight-list-empty">近 5 分钟该渠道暂无分模型流量明细</div>
+                  ) : (
+                    <div className="side-pivot-list">
+                      {providerModels.slice(0, 6).map((r) => {
+                        const cls = r.failure_ratio >= 0.35 ? 'crit' : r.failure_ratio >= 0.1 ? 'warn' : 'ok';
+                        const w = Math.max(3, Math.min(100, Math.round(r.failure_ratio * 100)));
+                        return (
+                          <button
+                            key={r.model_ref}
+                            type="button"
+                            className="side-pivot-row"
+                            onClick={() => onPivotModelByRef(r.model_ref, metric)}
+                            title={`点击查看 ${r.model_ref} 全渠道趋势`}
+                          >
+                            <div className="side-pivot-top">
+                              <span className="side-pivot-name mono">{r.model_ref}</span>
+                              <span className={`mono side-pivot-val text-${cls}`}>
+                                {formatPct(r.failure_ratio, 1)} · {r.failed}/{r.eligible}
+                                <ChevronRight size={12} className="side-pivot-arrow" />
+                              </span>
+                            </div>
+                            <div className="peer-bar-track">
+                              <div className={`peer-bar-fill ${cls}`} style={{ width: `${w}%` }} />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  {/* Peer Providers horizontal comparison bars (clickable to pivot) */}
+                  {peerProviders.length > 0 && (
+                    <div className="side-sub-sec">
+                      <div className="side-sub-title">
+                        <span>同模型渠道对照（{issue?.model_ref || target.model}）</span>
+                        <span className="text-muted">区分单渠道 vs 全模型</span>
+                      </div>
+                      <div className="side-pivot-list">
+                        {peerProviders.slice(0, 6).map((p) => {
+                          const cls = p.failure_ratio >= 0.35 ? 'crit' : p.failure_ratio >= 0.1 ? 'warn' : 'ok';
+                          const statusWord = p.failure_ratio >= 0.35 ? '故障' : p.failure_ratio >= 0.1 ? '波动' : '健康';
+                          const w = Math.max(3, Math.min(100, Math.round(p.failure_ratio * 100)));
+                          return (
+                            <button
+                              key={p.provider_ref}
+                              type="button"
+                              className={`side-pivot-row ${p.is_current ? 'is-current' : ''}`}
+                              onClick={() => onPivotProvider(p.provider_ref, p.provider_name, metric)}
+                              title={`点击查看 ${p.provider_name} 上游渠道趋势`}
+                            >
+                              <div className="side-pivot-top">
+                                <span className={`side-pivot-name ${p.is_current ? 'peer-name-cur' : ''}`}>
+                                  {p.provider_name}
+                                  {p.is_current ? '（当前）' : ''}
+                                </span>
+                                <span className={`mono side-pivot-val text-${cls}`}>
+                                  {formatPct(p.failure_ratio, 1)} {statusWord} · {p.failed}/{p.eligible}
+                                  <ChevronRight size={12} className="side-pivot-arrow" />
+                                </span>
+                              </div>
+                              <div className="peer-bar-track">
+                                <div className={`peer-bar-fill ${cls}`} style={{ width: `${w}%` }} />
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Affected Keys compact table */}
+                  {affectedKeys.length > 0 && (
+                    <div className="side-sub-sec">
+                      <div className="side-sub-title">
+                        <span>异常密钥定位</span>
+                        <span className="text-muted">近 5m 实时状态</span>
+                      </div>
+                      <div className="drawer-table-box">
+                        <table className="editorial-table compact-table side-key-table">
+                          <thead>
+                            <tr>
+                              <th>密钥</th>
+                              <th className="num-col">失败 / 尝试</th>
+                              <th>状态与余额</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {affectedKeys.slice(0, 5).map((k) => {
+                              const st = keyStateInfo(k.key_state);
+                              const fCls = k.failure_ratio >= 0.4 ? 'text-crit' : k.failure_ratio >= 0.1 ? 'text-warn' : 'text-ok';
+                              const fmtBal = formatBalanceDisplay(k.balance_display);
+                              return (
+                                <tr key={k.key_ref}>
+                                  <td className="mono" style={{ fontWeight: 600 }}>
+                                    {k.key_name || k.key_ref.slice(0, 10)}
+                                  </td>
+                                  <td className={`num-col mono ${fCls}`}>
+                                    {k.failed}/{k.eligible} ({formatPct(k.failure_ratio, 0)})
+                                  </td>
+                                  <td>
+                                    <span className={`badge badge-${st.cls}`}>{st.label}</span>
+                                    {fmtBal && <div className="cell-sub text-muted">{fmtBal}</div>}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {peerProviders.length === 0 && affectedKeys.length === 0 && (
+                    <div className="insight-list-empty">当前对象暂无多渠道对照或异常密钥明细</div>
+                  )}
+                </>
+              )}
+            </div>
+          </section>
+
+          {/* Companion Card 2: Window Anomaly Breakdown, Evidence Chain & Quick Actions */}
+          <section className="panel trend-side-card">
+            <div className="companion-head">
+              <div className="companion-head-title">
+                <h2 className="panel-title">窗口异常构成与研判</h2>
+                <span className="mono text-muted" style={{ fontSize: 11 }}>
+                  {range} 汇总
+                </span>
+              </div>
+              <span className={`badge ${totalFailed > 0 ? 'badge-warn' : 'badge-ok'} mono`}>
+                {totalFailed > 0 ? `失败 ${totalFailed.toLocaleString()}` : '运行平稳'}
+              </span>
+            </div>
+
+            <div className="trend-side-body">
+              {/* Aggregated Window Error Chips */}
+              <div className="side-sub-sec">
+                <div className="side-sub-title">
+                  <span>错误构成（{range} 全窗口）</span>
+                  <span className="mono text-muted">
+                    容灾兜底 {totalRescued.toLocaleString()} · 损耗 {totalWasteCredits.toFixed(2)} Cr
+                  </span>
+                </div>
+                {windowErrorChips.length > 0 ? (
+                  <div className="sig-row">
+                    {windowErrorChips.map((chip) => (
+                      <span key={chip.label} className={`sig-chip ${chip.cls}`}>
+                        {chip.label}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="side-calm-pill">当前 {range} 窗口未观测到显式错误分布</div>
+                )}
+              </div>
+
+              {/* Deterministic Scored Evidence Chain */}
+              {evidence.length > 0 && (
+                <div className="side-sub-sec">
+                  <div className="side-sub-title">
+                    <span>确定性证据链</span>
+                    <span className="mono text-muted">
+                      命中 {evidence.filter((e) => e.passed).length}/{evidence.length}
+                    </span>
+                  </div>
+                  <div className="ev-list side-ev-scroll">
+                    {evidence.map((ev) => (
+                      <div key={ev.code} className={`ev-item ev-item-compact ${ev.passed ? 'passed' : 'missed'}`}>
+                        <span className={`ev-mark ${ev.passed ? 'pass' : 'miss'}`}>
+                          {ev.passed ? '✓' : '·'}
+                        </span>
+                        <div>
+                          <strong>{ev.title}</strong>
+                          {ev.points ? <span className="ev-pts">+{ev.points}</span> : null}
+                          <div className="ev-detail">{ev.detail}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Inline AI Deep-Dive Output (on-demand) */}
+              {explainErr && <div className="alert-error">{explainErr}</div>}
+
+              {isExplaining ? (
+                <div className="ai-panel ai-panel-compact">
+                  <div className="ai-thinking">
+                    <RefreshCw size={14} className="spin-icon" />
+                    <span>正在综合同模型对照与错误指纹生成只读研判…</span>
+                  </div>
+                </div>
+              ) : explanation ? (
+                <div className="ai-panel ai-panel-compact">
+                  <div className="ai-head">
+                    <span className="ai-title">
+                      <Sparkles size={13} /> AI 深度解读
+                    </span>
+                    <span className="mono text-muted" style={{ fontSize: 10.5 }}>
+                      {explanation.model}
+                    </span>
+                  </div>
+                  <div className="ai-summary-text" style={{ fontSize: 12 }}>{explanation.summary}</div>
+                  {explanation.likely_mechanism && (
+                    <div className="ai-body-text" style={{ fontSize: 11.5, marginTop: 5 }}>
+                      {explanation.likely_mechanism}
+                    </div>
+                  )}
+                </div>
+              ) : issue?.llm_explanation ? (
+                <div className="ai-panel ai-panel-compact">
+                  <div className="ai-head">
+                    <span className="ai-title">
+                      <Sparkles size={13} /> 最近解读记录
+                    </span>
+                  </div>
+                  <div className="ai-body-text" style={{ fontSize: 11.5, whiteSpace: 'pre-wrap' }}>
+                    {issue.llm_explanation}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="trend-side-foot">
+              {issue && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ai"
+                  disabled={isExplaining}
+                  onClick={() => void runExplain()}
+                >
+                  <Sparkles size={13} /> {isExplaining ? '解读中…' : explanation ? '重新解读' : 'AI 深度解读'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleCopyNotice()}
+              >
+                <Copy size={13} /> 复制脱敏群通告
+              </button>
+            </div>
+          </section>
         </div>
-      </section>
+      </div>
     </div>
   );
 }
@@ -655,15 +1184,15 @@ function EditorialTrendSvg({
   onHover,
   onSelect,
 }: EditorialTrendSvgProps) {
-  const W = 1080;
-  const H = 396;
-  const padL = 18;
-  const padR = 76;
-  const topY = 26;
-  const mainH = 224;
-  const volGap = 32;
+  const W = 820;
+  const H = 264;
+  const padL = 12;
+  const padR = 66;
+  const topY = 18;
+  const mainH = 158;
+  const volGap = 22;
   const volTop = topY + mainH + volGap;
-  const volH = 78;
+  const volH = 44;
   const plotW = W - padL - padR;
 
   const validFlags = candles.map((c) => isCandleValidForMetric(c, metric));
@@ -779,13 +1308,13 @@ function EditorialTrendSvg({
   const hudSpan = (() => {
     if (hoverIdx === null || hoverIdx < 0 || hoverIdx >= count) return null;
     const hx = xOf(hoverIdx);
-    const hudSvgW = 260;
-    const gap = 16;
+    const hudSvgW = 242;
+    const gap = 14;
     if (hx / W < 0.56) {
-      const left = Math.min(W - hudSvgW - 12, Math.max(12, hx + gap));
+      const left = Math.min(W - hudSvgW - 10, Math.max(10, hx + gap));
       return { x1: left - 6, x2: left + hudSvgW + 6 };
     }
-    const left = Math.max(12, hx - hudSvgW - gap);
+    const left = Math.max(10, hx - hudSvgW - gap);
     return { x1: left - 6, x2: left + hudSvgW + 6 };
   })();
 
@@ -915,13 +1444,13 @@ function EditorialTrendSvg({
             strokeDasharray="5,4"
             opacity="0.78"
           />
-          <rect x={W - padR + 4} y={baseTagY} width="68" height="18" rx="4.5" fill="var(--cobalt)" />
+          <rect x={W - padR + 4} y={baseTagY} width="60" height="17" rx="4.5" fill="var(--cobalt)" />
           <text
-            x={W - padR + 38}
-            y={baseTagY + 12.5}
+            x={W - padR + 34}
+            y={baseTagY + 12}
             textAnchor="middle"
             fill="#FFFFFF"
-            fontSize="10"
+            fontSize="9.8"
             fontWeight="700"
             fontFamily="var(--font-mono)"
           >
@@ -957,8 +1486,8 @@ function EditorialTrendSvg({
       ))}
 
       {/* Synced Volume Sub-Chart Frame */}
-      <line x1={padL} y1={volTop - 20} x2={W - padR} y2={volTop - 20} stroke="var(--border)" strokeWidth="1" />
-      <text x={padL} y={volTop - 7} fill="var(--muted)" fontSize="10.5" fontWeight="600">
+      <line x1={padL} y1={volTop - 16} x2={W - padR} y2={volTop - 16} stroke="var(--border)" strokeWidth="1" />
+      <text x={padL} y={volTop - 5} fill="var(--muted)" fontSize="10" fontWeight="600">
         各时段请求量（暖石色）与失败量（朱红色）· 与上方趋势点对齐
       </text>
       <line
@@ -1157,20 +1686,41 @@ function EditorialTrendSvg({
               />
             )}
 
-            {/* Aligned X-axis tick labels */}
-            {(idx % labelEvery === 0 || idx === count - 1) && (
-              <text
-                x={cx}
-                y={H - 9}
-                textAnchor="middle"
-                fill={isHov || isSel ? 'var(--ink)' : 'var(--muted)'}
-                fontSize="10.5"
-                fontWeight={isHov || isSel ? '700' : '400'}
-                fontFamily="var(--font-mono)"
-              >
-                {formatBucketLabel(c.ts, range)}
-              </text>
-            )}
+            {/* Aligned X-axis tick labels (edge-anchored & collision-free on 7d/14d wide labels) */}
+            {(() => {
+              const isFirst = idx === 0;
+              const isLast = idx === count - 1;
+              const isWideLabel = range === '7d' || range === '14d';
+              const minEdgeGap = isWideLabel ? 104 : 52;
+              const firstAnchorX = Math.max(padL, xOf(0) - barW / 2);
+              const lastAnchorX = Math.min(W - padR, xOf(count - 1) + barW / 2);
+              const showLabel =
+                isFirst ||
+                isLast ||
+                (idx % labelEvery === 0 &&
+                  cx - firstAnchorX >= minEdgeGap &&
+                  lastAnchorX - cx >= minEdgeGap);
+              if (!showLabel) return null;
+
+              const anchor: 'start' | 'middle' | 'end' =
+                count === 1 ? 'middle' : isFirst ? 'start' : isLast ? 'end' : 'middle';
+              const labelX =
+                count === 1 ? cx : isFirst ? firstAnchorX : isLast ? lastAnchorX : cx;
+
+              return (
+                <text
+                  x={labelX}
+                  y={H - 6}
+                  textAnchor={anchor}
+                  fill={isHov || isSel ? 'var(--ink)' : 'var(--muted)'}
+                  fontSize="10"
+                  fontWeight={isHov || isSel ? '700' : '400'}
+                  fontFamily="var(--font-mono)"
+                >
+                  {formatBucketLabel(c.ts, range)}
+                </text>
+              );
+            })()}
           </g>
         );
       })}

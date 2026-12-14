@@ -36,6 +36,18 @@ type HistoricalBackfillAdapter interface {
 	TrafficBackfill5m(ctx context.Context, w domain.Window) ([]domain.TrafficBucket, error)
 }
 
+// SessionSampleAdapter is an optional GatewayAdapter capability for on-demand
+// anomalous request sessionId / request_id drilldown (e.g. CCHP pulse_read.sample_sessions_v1).
+type SessionSampleAdapter interface {
+	SampleSessions(ctx context.Context, w domain.Window, model, provider string, limit int) ([]domain.SessionSample, error)
+}
+
+// P0InsightsAdapter is an optional GatewayAdapter capability for multi-perspective
+// P0 executive insights (e.g. CCHP pulse_read.p0_insights_v1).
+type P0InsightsAdapter interface {
+	P0Insights(ctx context.Context, w domain.Window) (*domain.P0Insights, error)
+}
+
 // ModelTrafficPurger is an optional Store capability to clear stale polluted rows
 // for a given model_ref (e.g. legacy non-LLM "unknown" billing poll rows).
 type ModelTrafficPurger interface {

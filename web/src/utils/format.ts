@@ -87,6 +87,15 @@ export function sanitizeText(raw?: string, providerName?: string): string {
     .replace(ZERO_SHARE_ONE_USER_RE, ' · 单用户偶发')
     .replace(ZERO_USER_CLAUSE_RE, '')
     .replace(ZERO_SHARE_TRAIL_RE, '')
+    .replace(/(^|[^\w.])(-?\d{1,3}(?:,\d{3})*\.\d{3,}|-?\d+\.\d{3,})/g, (_m, prefix: string, numStr: string) => {
+      const hasCommas = numStr.includes(',');
+      const parsed = Number(numStr.replace(/,/g, ''));
+      if (!Number.isFinite(parsed)) return `${prefix}${numStr}`;
+      const formatted = hasCommas
+        ? parsed.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+        : parsed.toFixed(2);
+      return `${prefix}${formatted}`;
+    })
     .replace(/\s*·\s*·\s*/g, ' · ')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -182,10 +191,125 @@ export function formatCredits(raw?: string): string {
   return n >= 100 ? n.toFixed(1) : n.toFixed(2);
 }
 
+export function formatBalanceDisplay(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  // Round decimal balance numbers (e.g. "388.15526329 USD" -> "388.16 USD", "$1,240.5678" -> "$1,240.57")
+  // while leaving clean integers, percentages ("92.5%"), latencies ("4.2s"), and model names ("gpt-6.3") intact.
+  return trimmed.replace(
+    /(^|[^\w.-])(-?\d{1,3}(?:,\d{3})*\.\d+|-?\d+\.\d+)(?!%|ms\b|s\b)/g,
+    (_match, prefix: string, numStr: string) => {
+      const hasCommas = numStr.includes(',');
+      const parsed = Number(numStr.replace(/,/g, ''));
+      if (!Number.isFinite(parsed)) return `${prefix}${numStr}`;
+      const formatted = hasCommas
+        ? parsed.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+        : parsed.toFixed(2);
+      return `${prefix}${formatted}`;
+    },
+  );
+}
+
 export function parseCredits(raw?: string): number {
   if (!raw) return 0;
   const n = Number(raw);
   return Number.isFinite(n) ? n : 0;
+}
+
+export function resolveInsightCredits(credits?: string, units?: string): string {
+  if (credits && credits.trim() !== '') {
+    return formatCredits(credits);
+  }
+  if (units && units.trim() !== '') {
+    const u = Number(units);
+    if (Number.isFinite(u)) {
+      const cr = u / 1e10;
+      return cr >= 100 ? cr.toFixed(1) : cr.toFixed(2);
+    }
+  }
+  return '0.00';
+}
+
+export function formatTokensCompact(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens >= 1e9) return `${(tokens / 1e9).toFixed(2)}B`;
+  if (tokens >= 1e6) return `${(tokens / 1e6).toFixed(tokens >= 1e8 ? 1 : 2)}M`;
+  if (tokens >= 1e3) return `${(tokens / 1e3).toFixed(tokens >= 1e5 ? 0 : 1)}K`;
+  return Math.round(tokens).toLocaleString();
+}
+
+export function abbreviateId(id?: string, head = 10, tail = 4): string {
+  if (!id) return '';
+  const s = id.trim();
+  if (s.length <= head + tail + 2) return s;
+  return `${s.slice(0, head)}…${s.slice(-tail)}`;
+}
+
+export function formatClockDate(iso?: string): { time: string; date: string } {
+  if (!iso) return { time: '—', date: '' };
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { time: '—', date: '' };
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return {
+    time: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
+    date: `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+  };
+}
+
+export function sessionFaultInfo(sample: {
+  status?: string;
+  http_status?: number;
+  error_category?: string;
+  ttft_ms?: number;
+}): { label: string; cls: 'crit' | 'warn' | 'cobalt' | 'neutral' } {
+  const status = (sample.status ?? '').toLowerCase();
+  const cat = (sample.error_category ?? '').toLowerCase();
+  const code = sample.http_status ?? 0;
+
+  const catLabel = (() => {
+    if (!cat) return '';
+    if (cat.includes('rate_limit') || cat.includes('quota') || cat.includes('429')) return '上游限流';
+    if (cat.includes('auth') || cat.includes('401') || cat.includes('403') || cat.includes('key')) return '鉴权失败';
+    if (cat.includes('timeout') || cat.includes('timed_out')) return '请求超时';
+    if (cat.includes('interrupt') || cat.includes('abort') || cat.includes('cancel') || cat.includes('eof')) return '中途中断';
+    if (cat.includes('overload') || cat.includes('capacity') || cat.includes('529') || cat.includes('503')) return '上游过载';
+    if (cat.includes('5xx') || cat.includes('upstream') || cat.includes('server') || cat.includes('bad_gateway')) return '上游报错';
+    if (cat.includes('network') || cat.includes('connect') || cat.includes('tls') || cat.includes('egress')) return '链路异常';
+    if (cat.includes('context') || cat.includes('token') || cat.includes('400')) return '参数/上下文';
+    if (cat.includes('empty')) return '空输出';
+    if (cat.includes('balance') || cat.includes('billing') || cat.includes('credit')) return '余额/计费';
+    return sample.error_category ?? '';
+  })();
+
+  if (status === 'interrupted') {
+    return { label: code >= 400 ? `${code} · 中途中断` : '中途中断', cls: 'warn' };
+  }
+  if (status === 'timed_out') {
+    return { label: code >= 400 ? `${code} · 请求超时` : '请求超时', cls: 'crit' };
+  }
+  if (code === 401 || code === 403) {
+    return { label: `${code} · ${catLabel || '鉴权失败'}`, cls: 'crit' };
+  }
+  if (code === 429) {
+    return { label: `429 · ${catLabel || '上游限流'}`, cls: 'warn' };
+  }
+  if (code >= 500) {
+    return { label: `${code} · ${catLabel || '上游错误'}`, cls: 'crit' };
+  }
+  if (code >= 400) {
+    return { label: `${code} · ${catLabel || '请求异常'}`, cls: 'warn' };
+  }
+  if (catLabel) {
+    return { label: catLabel, cls: 'warn' };
+  }
+  if ((sample.ttft_ms ?? 0) >= 15000) {
+    return { label: '首字极慢', cls: 'warn' };
+  }
+  if (status && status !== 'ok' && status !== 'completed' && status !== 'succeeded') {
+    return { label: status, cls: 'warn' };
+  }
+  return { label: '波动样本', cls: 'neutral' };
 }
 
 export function resolveIssueProviderName(p: Phenomenon): string {

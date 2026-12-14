@@ -49,6 +49,8 @@ func (f *fakeSupplyRows) Scan(dest ...any) error {
 			*dst = val.(int)
 		case *int64:
 			*dst = val.(int64)
+		case *time.Time:
+			*dst = val.(time.Time)
 		default:
 			return fmt.Errorf("col %d: unsupported dest %T", i, d)
 		}
@@ -223,7 +225,196 @@ func TestIsUndefinedFunctionErrDetectsTrafficV2Fallback(t *testing.T) {
 	if !isUndefinedFunctionErr(fmt.Errorf("query traffic_v2: %w", &pgconn.PgError{Code: "42501", Message: "permission denied for function traffic_v2"})) {
 		t.Fatalf("expected 42501 PgError to trigger traffic_v1 fallback")
 	}
+	if !isUndefinedFunctionErr(fmt.Errorf("query sample_sessions_v1: %w", &pgconn.PgError{Code: "42883", Message: "function pulse_read.sample_sessions_v1 does not exist"})) {
+		t.Fatalf("expected 42883 on sample_sessions_v1 to trigger graceful empty fallback")
+	}
+	if !isUndefinedFunctionErr(fmt.Errorf("query p0_insights_v1: %w", &pgconn.PgError{Code: "42883", Message: "function pulse_read.p0_insights_v1 does not exist"})) {
+		t.Fatalf("expected 42883 on p0_insights_v1 to trigger graceful unsupported fallback")
+	}
 	if isUndefinedFunctionErr(&pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}) {
 		t.Fatalf("statement timeout must NOT permanently disable traffic_v2")
+	}
+}
+
+func TestCollectSessionSamplesHandlesNullsAndFormatsCredits(t *testing.T) {
+	ts1 := time.Date(2026, 12, 14, 11, 55, 10, 0, time.UTC)
+	ts2 := time.Date(2026, 12, 14, 11, 52, 0, 0, time.UTC)
+
+	rows := &fakeSupplyRows{
+		rows: [][]any{
+			{
+				ts1, "req_001", "sess_codex_abc123", "cl_codex",
+				"gpt-6.3-astra", "gpt-6.3-astra", "prov-mdkj", "mdkj",
+				"failed", int64(429), "UPSTREAM_RATE_LIMIT",
+				int64(1850), int64(4200), int64(3),
+				int64(1240), int64(750000),
+				"123450000000", "u_a1b2c3d4",
+			},
+			// Row with NULL optional columns (empty session_id, zero cost, etc.)
+			{
+				ts2, "req_002", nil, nil,
+				"claude-sonnet-4-6", "claude-haiku-4-5", "prov-anth", "Anthropic Pool A",
+				"interrupted", int64(0), nil,
+				nil, int64(15000), int64(2),
+				nil, nil,
+				nil, nil,
+			},
+		},
+	}
+
+	got, err := collectSessionSamples(rows)
+	if err != nil {
+		t.Fatalf("collectSessionSamples unexpected error: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 session samples, got %d", len(got))
+	}
+	s1 := got[0]
+	if !s1.StartedAt.Equal(ts1) || s1.RequestID != "req_001" || s1.ClientSessionID != "sess_codex_abc123" ||
+		s1.ClientID != "cl_codex" || s1.ModelRef != "gpt-6.3-astra" || s1.ProviderName != "mdkj" ||
+		s1.HTTPStatus != 429 || s1.ErrorCategory != "UPSTREAM_RATE_LIMIT" || s1.TTFTMs != 1850 ||
+		s1.DurationMs != 4200 || s1.AttemptCount != 3 || s1.ReasoningTokens != 1240 ||
+		s1.CacheHitRatioPPM != 750000 || s1.CostCredits != "12.34" || s1.UserRef != "u_a1b2c3d4" {
+		t.Fatalf("unexpected sample 1: %+v", s1)
+	}
+	s2 := got[1]
+	if s2.ClientSessionID != "" || s2.ClientID != "" || s2.FinalModel != "claude-haiku-4-5" ||
+		s2.CostCredits != "0.00" || s2.UserRef != "" || s2.TTFTMs != 0 {
+		t.Fatalf("unexpected nullable sample 2: %+v", s2)
+	}
+}
+
+func TestCollectP0InsightsDecodesAllSectionsAndFormatsCredits(t *testing.T) {
+	rows := &fakeSupplyRows{
+		rows: [][]any{
+			{
+				"fanout_tax",
+				`{
+					"llm_requests": 1000,
+					"total_attempts": 1660,
+					"amplification_ratio": 1.66,
+					"primary_attempts": 1000,
+					"failover_attempts": 380,
+					"hedge_attempts": 200,
+					"hedge_lost_attempts": 140,
+					"retry_attempts": 80,
+					"delivered_ratio": 0.6024,
+					"undelivered_attempts": 660,
+					"total_supplier_cost_units": "4825000000000",
+					"undelivered_supplier_cost_units": "942500000000",
+					"hedge_lost_supplier_cost_units": "425000000000",
+					"total_client_cost_units": "6120000000000",
+					"fallback_billing_ratio": 0.145,
+					"top_cost_leaks": [
+						{
+							"provider_ref": "prov-mdkj",
+							"provider_name": "mdkj",
+							"total_attempts": 500,
+							"undelivered_attempts": 220,
+							"hedge_lost_attempts": 60,
+							"undelivered_supplier_cost_units": "384000000000"
+						}
+					]
+				}`,
+			},
+			{
+				"cache_tearing",
+				`{
+					"theoretical_cache_tokens": 100000000,
+					"actual_cache_tokens": 88000000,
+					"cache_gap_tokens": 12000000,
+					"gap_ratio": 0.12,
+					"affinity_matched_ratio": 0.85,
+					"converted_ratio": 0.18,
+					"affinity_miss_gap_tokens": 8000000,
+					"converted_gap_tokens": 3000000,
+					"cache_write_5m_tokens": 9000000,
+					"top_tearing_providers": null
+				}`,
+			},
+			{
+				"silent_degradation",
+				`{
+					"total_llm_requests": 1000,
+					"model_remap_count": 45,
+					"model_remap_ratio": 0.045,
+					"effort_downgrade_count": 20,
+					"effort_downgrade_ratio": 0.02,
+					"reasoning_heavy_count": 150,
+					"reasoning_heavy_ratio": 0.15,
+					"avg_reasoning_to_output_ratio": 0.41,
+					"avg_ttfb_ms": 480.5,
+					"avg_prefill_queue_ms": 1220,
+					"top_remaps": [{"requested_model":"claude-sonnet-4-6","final_model":"claude-haiku-4-5","count":45}],
+					"top_clients": [{"client_id":"cl_codex","requests":600,"success_ratio":0.95,"interrupted_ratio":0.02,"avg_ttft_ms":1840.2}],
+					"protocol_conversions": []
+				}`,
+			},
+			{
+				"vip_impact",
+				`{
+					"total_client_cost_units": "6120000000000",
+					"top_vip_cost_share": 0.68,
+					"revenue_at_risk_ratio": 0.24,
+					"degraded_vip_count": 1,
+					"vips": [
+						{
+							"rank": 1,
+							"vip_ref": "VIP-01",
+							"org_ref": "org_a1b2c3d4",
+							"top_client_id": "cl_codex",
+							"top_model": "gpt-6.3-astra",
+							"requests": 300,
+							"failed": 36,
+							"failure_ratio": 0.12,
+							"interrupted": 5,
+							"cost_units": "1285000000000",
+							"p95_ttft_ms": 4300,
+							"latest_failed_session_id": "sess_vip_01",
+							"latest_failed_request_id": "req_vip_01"
+						}
+					]
+				}`,
+			},
+			// Future unknown section should be ignored gracefully
+			{"future_section", `{"foo": "bar"}`},
+		},
+	}
+
+	ins, err := collectP0Insights(rows)
+	if err != nil {
+		t.Fatalf("collectP0Insights unexpected error: %v", err)
+	}
+	if ins.FanoutTax.AmplificationRatio != 1.66 ||
+		ins.FanoutTax.TotalSupplierCredits != "482.50" ||
+		ins.FanoutTax.UndeliveredSupplierCredits != "94.25" ||
+		ins.FanoutTax.HedgeLostSupplierCredits != "42.50" ||
+		ins.FanoutTax.TotalClientCredits != "612.00" {
+		t.Fatalf("unexpected fanout_tax credits: %+v", ins.FanoutTax)
+	}
+	if len(ins.FanoutTax.TopCostLeaks) != 1 || ins.FanoutTax.TopCostLeaks[0].UndeliveredSupplierCredits != "38.40" {
+		t.Fatalf("unexpected top_cost_leaks: %+v", ins.FanoutTax.TopCostLeaks)
+	}
+	if ins.CacheTearing.TopTearingProviders == nil || len(ins.CacheTearing.TopTearingProviders) != 0 {
+		t.Fatalf("expected non-nil empty top_tearing_providers slice, got %#v", ins.CacheTearing.TopTearingProviders)
+	}
+	if ins.SilentDegradation.AvgTTFBMs != 480.5 || ins.SilentDegradation.AvgPrefillQueueMs != 1220 ||
+		len(ins.SilentDegradation.TopClients) != 1 || ins.SilentDegradation.TopClients[0].AvgTTFTMs != 1840.2 {
+		t.Fatalf("unexpected silent_degradation: %+v", ins.SilentDegradation)
+	}
+	if ins.VIPImpact.TotalClientCredits != "612.00" || len(ins.VIPImpact.VIPs) != 1 ||
+		ins.VIPImpact.VIPs[0].CostCredits != "128.50" || ins.VIPImpact.VIPs[0].LatestFailedSessionID != "sess_vip_01" {
+		t.Fatalf("unexpected vip_impact: %+v", ins.VIPImpact)
+	}
+}
+
+func TestCollectP0InsightsRejectsMalformedJSON(t *testing.T) {
+	rows := &fakeSupplyRows{
+		rows: [][]any{
+			{"fanout_tax", `{not-json`},
+		},
+	}
+	if _, err := collectP0Insights(rows); err == nil {
+		t.Fatalf("expected error on malformed jsonb payload")
 	}
 }

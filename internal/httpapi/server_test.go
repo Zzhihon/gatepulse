@@ -3,15 +3,22 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Zzhihon/gatepulse/internal/adapters/demo"
+	"github.com/Zzhihon/gatepulse/internal/collector"
 	"github.com/Zzhihon/gatepulse/internal/config"
 	"github.com/Zzhihon/gatepulse/internal/domain"
 	"github.com/Zzhihon/gatepulse/internal/explain"
+	"github.com/Zzhihon/gatepulse/internal/ports"
 	"github.com/Zzhihon/gatepulse/internal/store/sqlite"
 )
 
@@ -720,7 +727,8 @@ func TestHandleKlineOHLCAndMetrics(t *testing.T) {
 		t.Fatalf("unexpected 24h cache candles: %+v", cacheResp)
 	}
 	cc := cacheResp.Candles[0]
-	if cc.Open != 0.85 || cc.High != 0.85 || cc.Low != 0.4 || cc.Close != 0.55 {
+	// For interval >= 1h, Close reflects true slot-aggregated cache ratio (0.6), while Low/High keep sub-bucket volatility range [0.4, 0.85].
+	if cc.Open != 0.85 || cc.High != 0.85 || cc.Low != 0.4 || cc.Close != 0.6 {
 		t.Fatalf("unexpected cache OHLC: open=%v high=%v low=%v close=%v", cc.Open, cc.High, cc.Low, cc.Close)
 	}
 	if cc.Requests != 300 || cc.Failed != 6 || cc.Rescued != 10 || cc.SupplierCredits != "9.50" || cc.CacheHitRatio != 0.6 {
@@ -997,18 +1005,19 @@ func TestKlineCacheV1GapAndBaseline(t *testing.T) {
 			t.Fatalf("candle %d (v1) must have has_cache_data=false, got %+v", i, resp.Candles[i])
 		}
 	}
-	// Transition candle (idx 3): V1 sub-point must NOT drag open/low down to 0, while total requests include V1+V2 (265)
+	// Transition candle (idx 3): V1 sub-point must NOT drag open/low down to 0, while total requests include V1+V2 (265).
+	// For interval >= 1h, Close reflects true slot-aggregated V2 cache ratio ((951k+957k)/2000k = 0.954), keeping Low/High volatility [0.951, 0.957].
 	c3 := resp.Candles[3]
-	if !c3.HasCacheData || c3.Open != 0.951 || c3.Low != 0.951 || c3.High != 0.957 || c3.Close != 0.957 || c3.Requests != 265 {
+	if !c3.HasCacheData || c3.Open != 0.951 || c3.Low != 0.951 || c3.High != 0.957 || c3.Close != 0.954 || c3.Requests != 265 {
 		t.Fatalf("unexpected transition candle: %+v", c3)
 	}
 	c4 := resp.Candles[4]
 	if !c4.HasCacheData || c4.Close != 0.955 {
 		t.Fatalf("unexpected v2 candle: %+v", c4)
 	}
-	// Baseline MUST be median of ONLY has_cache_data==true candles ([0.955, 0.957] -> 0.956), NOT dragged down by 3 V1 zeros!
-	if resp.Baseline != 0.956 {
-		t.Fatalf("expected v2-only cache baseline=0.956, got %v", resp.Baseline)
+	// Baseline MUST be median of ONLY has_cache_data==true candles ([0.954, 0.955] -> 0.9545), NOT dragged down by 3 V1 zeros!
+	if resp.Baseline != 0.9545 {
+		t.Fatalf("expected v2-only cache baseline=0.9545, got %v", resp.Baseline)
 	}
 }
 
@@ -1292,5 +1301,446 @@ func TestKline14dAnd30dRanges(t *testing.T) {
 		if tc.metric == "cache" && (!out.HasCacheData || out.Baseline < 0.90) {
 			t.Fatalf("range=%s expected cache baseline >=0.90, got has=%v base=%v", tc.rng, out.HasCacheData, out.Baseline)
 		}
+	}
+}
+
+func TestKlineMultiHourSlotAggregationResistsEdgeNoise(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	const sourceID = "cchp-prod"
+	// Anchor 3 distinct 12h slots well inside the 14d window
+	slot12h := time.Now().UTC().Add(-48 * time.Hour).Truncate(12 * time.Hour)
+	var b5 []domain.TrafficBucket
+	for i := 0; i < 3; i++ {
+		s := slot12h.Add(time.Duration(i*12) * time.Hour)
+		// Heavy traffic sub-bucket at 95% cache hit
+		b5 = append(b5, domain.TrafficBucket{
+			SourceID: sourceID, BucketAt: s.Add(15 * time.Minute), Grain: domain.GrainRequestModel,
+			OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all",
+			Eligible: 1000, Succeeded: 990, Failed: 10,
+			CacheReadTokens: 9500000, CacheTheoreticalTokens: 10000000,
+			LatencyHistogram: []int64{0, 0, 100, 800, 100, 0, 0, 0, 0, 0},
+		})
+		// Tiny noisy trailing 5m sub-bucket at 100% cache hit & 100% failure
+		b5 = append(b5, domain.TrafficBucket{
+			SourceID: sourceID, BucketAt: s.Add(11*time.Hour + 50*time.Minute), Grain: domain.GrainRequestModel,
+			OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all",
+			Eligible: 2, Succeeded: 0, Failed: 2,
+			CacheReadTokens: 1000, CacheTheoreticalTokens: 1000,
+			LatencyHistogram: []int64{0, 0, 0, 0, 0, 0, 2, 0, 0, 0},
+		})
+	}
+	if err := st.UpsertTrafficBuckets5m(ctx, b5); err != nil {
+		t.Fatalf("seed 5m: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.Auth.Mode = "none"
+	srv := New(cfg, st, nil, nil, nil, sourceID)
+	h := srv.Handler(nil)
+
+	// 1. 14d cache: Close and baseline MUST reflect true ~0.95 aggregated cache hit, NOT noisy 1.0 edge bucket!
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/kline?range=14d&metric=cache", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("14d cache status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var cacheOut struct {
+		Baseline float64       `json:"baseline"`
+		Candles  []klineCandle `json:"candles"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cacheOut); err != nil {
+		t.Fatalf("decode 14d cache: %v", err)
+	}
+	if len(cacheOut.Candles) != 3 {
+		t.Fatalf("expected 3 12h candles, got %d", len(cacheOut.Candles))
+	}
+	for _, c := range cacheOut.Candles {
+		if c.High != 1.0 || c.Low != 0.95 {
+			t.Fatalf("expected sub-bucket volatility range [0.95, 1.0], got low=%v high=%v", c.Low, c.High)
+		}
+		if c.Close != 0.95 {
+			t.Fatalf("expected slot-aggregated Close=0.95 (not 1.0 edge noise), got %v", c.Close)
+		}
+		if c.Close < c.Low || c.Close > c.High {
+			t.Fatalf("violated Low <= Close <= High: low=%v close=%v high=%v", c.Low, c.Close, c.High)
+		}
+	}
+	if cacheOut.Baseline != 0.95 {
+		t.Fatalf("expected 14d cache baseline=0.95 (not 1.0), got %v", cacheOut.Baseline)
+	}
+
+	// 2. 14d failure: Close MUST reflect 12/1002 = 0.012 (not 1.0 edge spike), while High keeps 1.0!
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/kline?range=14d&metric=failure", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("14d failure status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var failOut struct {
+		Baseline float64       `json:"baseline"`
+		Candles  []klineCandle `json:"candles"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &failOut); err != nil {
+		t.Fatalf("decode 14d failure: %v", err)
+	}
+	if failOut.Candles[0].Close != 0.012 || failOut.Candles[0].High != 1.0 || failOut.Candles[0].Low != 0.01 {
+		t.Fatalf("unexpected 14d failure candle: %+v", failOut.Candles[0])
+	}
+	if failOut.Baseline != 0.012 {
+		t.Fatalf("expected 14d failure baseline=0.012, got %v", failOut.Baseline)
+	}
+
+	// 3. 14d latency: Close MUST equal merged slot P95Ms with Low <= Close <= High!
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/kline?range=14d&metric=latency", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("14d latency status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var latOut struct {
+		Candles []klineCandle `json:"candles"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &latOut); err != nil {
+		t.Fatalf("decode 14d latency: %v", err)
+	}
+	lc := latOut.Candles[0]
+	if lc.Close != float64(lc.P95Ms) || lc.Close < lc.Low || lc.Close > lc.High {
+		t.Fatalf("expected 14d latency Close==P95Ms within [Low,High], got close=%v p95=%d low=%v high=%v", lc.Close, lc.P95Ms, lc.Low, lc.High)
+	}
+}
+
+type minimalGatewayStub struct{ id string }
+
+func (m *minimalGatewayStub) ID() string { return m.id }
+func (m *minimalGatewayStub) Capabilities(context.Context) (ports.Capabilities, error) {
+	return ports.Capabilities{}, nil
+}
+func (m *minimalGatewayStub) Traffic(context.Context, domain.Window) ([]domain.TrafficBucket, error) {
+	return nil, nil
+}
+func (m *minimalGatewayStub) TopUsers(context.Context, domain.Window) ([]domain.UserErrorEntry, error) {
+	return nil, nil
+}
+func (m *minimalGatewayStub) Supply(context.Context) (domain.SupplySnapshot, error) {
+	return domain.SupplySnapshot{SourceID: m.id}, nil
+}
+func (m *minimalGatewayStub) ErrorSummary(context.Context, domain.Window) ([]domain.ErrorSignature, error) {
+	return nil, nil
+}
+
+type countingInsightsAdapter struct {
+	minimalGatewayStub
+	mu               sync.Mutex
+	sessionCalls     atomic.Int32
+	insightCalls     atomic.Int32
+	lastSessionLimit int
+	lastSessionWin   domain.Window
+	returnNilInsight bool
+	errToReturn      error
+}
+
+func (c *countingInsightsAdapter) SampleSessions(_ context.Context, w domain.Window, model, provider string, limit int) ([]domain.SessionSample, error) {
+	c.sessionCalls.Add(1)
+	c.mu.Lock()
+	c.lastSessionLimit = limit
+	c.lastSessionWin = w
+	err := c.errToReturn
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return []domain.SessionSample{
+		{
+			StartedAt:       w.To.Add(-time.Minute),
+			RequestID:       "req_stub_1",
+			ClientSessionID: "sess_stub_1",
+			ClientID:        "cl_codex",
+			ModelRef:        model,
+			ProviderRef:     provider,
+			ProviderName:    provider,
+			Status:          "failed",
+			HTTPStatus:      429,
+			CostCredits:     "0.42",
+		},
+	}, nil
+}
+
+func (c *countingInsightsAdapter) P0Insights(_ context.Context, w domain.Window) (*domain.P0Insights, error) {
+	c.insightCalls.Add(1)
+	c.mu.Lock()
+	retNil := c.returnNilInsight
+	err := c.errToReturn
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if retNil {
+		return nil, nil
+	}
+	is24h := w.To.Sub(w.From) >= 12*time.Hour
+	reqs := int64(1000)
+	if is24h {
+		reqs = 24000
+	}
+	return &domain.P0Insights{
+		FanoutTax: domain.FanoutTaxInsight{
+			LLMRequests:                  reqs,
+			TotalAttempts:                reqs * 166 / 100,
+			AmplificationRatio:           1.66,
+			TotalSupplierCostUnits:       "500000000000",
+			UndeliveredSupplierCostUnits: "120000000000",
+			HedgeLostSupplierCostUnits:   "45000000000",
+			TotalClientCostUnits:         "640000000000",
+		},
+		VIPImpact: domain.VIPImpactInsight{
+			TotalClientCostUnits: "640000000000",
+			VIPs: []domain.VIPImpactEntry{
+				{Rank: 1, VIPRef: "VIP-01", CostUnits: "250000000000", LatestFailedSessionID: "sess_vip_1"},
+			},
+		},
+	}, nil
+}
+
+func TestHandleSessionsAPI(t *testing.T) {
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 1. Demo adapter end-to-end: default window, model/provider filter, limit clamping, non-nil slice
+	cfg := config.Default()
+	cfg.Auth.Mode = "none"
+	demoRunner := collector.NewRunner(cfg, demo.New("demo-cchp"), nil, nil, st, nil, nil, nil)
+	srv := New(cfg, st, demoRunner, nil, nil, "demo-cchp")
+	h := srv.Handler(nil)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/sessions?model=glm-5&provider=prov-zhipu-coding&limit=5", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/sessions status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp sessionsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode sessions: %v", err)
+	}
+	if !resp.Supported || resp.Model != "glm-5" || resp.Provider != "prov-zhipu-coding" || len(resp.Items) == 0 || len(resp.Items) > 5 {
+		t.Fatalf("unexpected demo sessions response: supported=%v len=%d", resp.Supported, len(resp.Items))
+	}
+	for _, item := range resp.Items {
+		if item.ModelRef != "glm-5" || item.ProviderRef != "prov-zhipu-coding" || item.RequestID == "" {
+			t.Fatalf("unexpected filtered sample: %+v", item)
+		}
+	}
+
+	// Non-matching filter must return non-nil empty JSON array []
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/sessions?model=no-such-model", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"items":[]`) {
+		t.Fatalf("expected non-nil empty items array, status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Clamping (>7d window clamped to 7d, future `to` clamped to now, limit > 30 clamped to 30, limit <= 0 clamped to 1)
+	stub := &countingInsightsAdapter{minimalGatewayStub: minimalGatewayStub{id: "cchp-prod"}}
+	stubRunner := collector.NewRunner(cfg, stub, nil, nil, st, nil, nil, nil)
+	stubSrv := New(cfg, st, stubRunner, nil, nil, "cchp-prod")
+	sh := stubSrv.Handler(nil)
+
+	from20d := time.Now().UTC().Add(-20 * 24 * time.Hour).Format(time.RFC3339)
+	toFuture := time.Now().UTC().Add(3 * time.Hour).Format(time.RFC3339)
+	rec = httptest.NewRecorder()
+	sh.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/sessions?from="+url.QueryEscape(from20d)+"&to="+url.QueryEscape(toFuture)+"&limit=99", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clamped sessions status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stub.lastSessionLimit != 30 {
+		t.Fatalf("expected limit clamped to 30, got %d", stub.lastSessionLimit)
+	}
+	if span := stub.lastSessionWin.To.Sub(stub.lastSessionWin.From); span > sessionsMaxWindow+time.Second {
+		t.Fatalf("expected window clamped to <=7d, got %v", span)
+	}
+	if stub.lastSessionWin.To.After(time.Now().UTC().Add(2 * time.Second)) {
+		t.Fatalf("expected future `to` clamped to now, got %v", stub.lastSessionWin.To)
+	}
+
+	rec = httptest.NewRecorder()
+	sh.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/sessions?limit=0", nil))
+	if rec.Code != http.StatusOK || stub.lastSessionLimit != 1 {
+		t.Fatalf("expected limit=0 clamped to 1, status=%d limit=%d", rec.Code, stub.lastSessionLimit)
+	}
+
+	// 3. Invalid params return 400
+	for _, bad := range []string{
+		"/api/sessions?from=not-a-date",
+		"/api/sessions?to=not-a-date",
+		"/api/sessions?limit=abc",
+		"/api/sessions?from=" + url.QueryEscape(time.Now().UTC().Format(time.RFC3339)) + "&to=" + url.QueryEscape(time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)),
+	} {
+		rec = httptest.NewRecorder()
+		sh.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", bad, rec.Code)
+		}
+	}
+
+	// 4. Unsupported gateway adapter returns supported=false & items=[]
+	unsupRunner := collector.NewRunner(cfg, &minimalGatewayStub{id: "plain"}, nil, nil, st, nil, nil, nil)
+	unsupSrv := New(cfg, st, unsupRunner, nil, nil, "plain")
+	rec = httptest.NewRecorder()
+	unsupSrv.Handler(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/sessions", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"supported":false`) || !strings.Contains(rec.Body.String(), `"items":[]`) {
+		t.Fatalf("expected unsupported empty response, status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Auth enforced when auth mode requires credentials
+	authCfg := config.Default()
+	authCfg.Auth.Mode = "local"
+	authCfg.Auth.AdminUsername = "admin"
+	authCfg.Auth.AdminPassword = "secret"
+	authSrv := New(authCfg, st, demoRunner, nil, nil, "demo-cchp")
+	rec = httptest.NewRecorder()
+	authSrv.Handler(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/sessions", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /api/sessions when unauthenticated, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	authSrv.Handler(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/insights", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /api/insights when unauthenticated, got %d", rec.Code)
+	}
+}
+
+func TestHandleInsightsAPIAndTTLCache(t *testing.T) {
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := config.Default()
+	cfg.Auth.Mode = "none"
+
+	// 1. Verify per-window 60s TTL cache, credit formatting, and race safety
+	stub := &countingInsightsAdapter{minimalGatewayStub: minimalGatewayStub{id: "cchp-prod"}}
+	runner := collector.NewRunner(cfg, stub, nil, nil, st, nil, nil, nil)
+	srv := New(cfg, st, runner, nil, nil, "cchp-prod")
+	h := srv.Handler(nil)
+
+	// First call (default window -> 1h)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/insights", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/insights status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp1 insightsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode insights: %v", err)
+	}
+	if !resp1.Supported || resp1.Window != "1h" || resp1.FanoutTax.LLMRequests != 1000 ||
+		resp1.FanoutTax.TotalSupplierCredits != "50.00" || resp1.FanoutTax.UndeliveredSupplierCredits != "12.00" ||
+		resp1.FanoutTax.HedgeLostSupplierCredits != "4.50" || resp1.FanoutTax.TotalClientCredits != "64.00" ||
+		resp1.VIPImpact.TotalClientCredits != "64.00" || len(resp1.VIPImpact.VIPs) != 1 ||
+		resp1.VIPImpact.VIPs[0].CostCredits != "25.00" {
+		t.Fatalf("unexpected 1h insights payload: %+v", resp1)
+	}
+
+	// Second call to 1h must hit in-memory cache (still 1 adapter call)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/insights?window=1h", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cached 1h status=%d", rec.Code)
+	}
+	if got := stub.insightCalls.Load(); got != 1 {
+		t.Fatalf("expected 1h cache hit (1 adapter call), got %d", got)
+	}
+
+	// Call to 24h uses separate cache slot (2nd adapter call)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/insights?window=24h", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("24h status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp24 insightsResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp24)
+	if !resp24.Supported || resp24.Window != "24h" || resp24.FanoutTax.LLMRequests != 24000 {
+		t.Fatalf("unexpected 24h insights payload: %+v", resp24)
+	}
+	if got := stub.insightCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 total adapter calls (1h + 24h), got %d", got)
+	}
+
+	// Concurrent reads across both cached windows under -race
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		win := "1h"
+		if i%2 == 1 {
+			win = "24h"
+		}
+		go func(w string) {
+			defer wg.Done()
+			r := httptest.NewRecorder()
+			h.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/api/insights?window="+w, nil))
+			if r.Code != http.StatusOK {
+				t.Errorf("concurrent insights window=%s status=%d", w, r.Code)
+			}
+		}(win)
+	}
+	wg.Wait()
+	if got := stub.insightCalls.Load(); got != 2 {
+		t.Fatalf("expected cached concurrent calls to keep count at 2, got %d", got)
+	}
+
+	// 2. Unsupported window returns 400
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/insights?window=7d", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for window=7d, got %d", rec.Code)
+	}
+
+	// 3. Adapter error returns 502 and is NOT cached
+	errStub := &countingInsightsAdapter{minimalGatewayStub: minimalGatewayStub{id: "err"}, errToReturn: errors.New("replica timeout")}
+	errSrv := New(cfg, st, collector.NewRunner(cfg, errStub, nil, nil, st, nil, nil, nil), nil, nil, "err")
+	rec = httptest.NewRecorder()
+	errSrv.Handler(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/insights?window=1h", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on adapter error, got %d", rec.Code)
+	}
+	errStub.mu.Lock()
+	errStub.errToReturn = nil
+	errStub.mu.Unlock()
+	rec = httptest.NewRecorder()
+	errSrv.Handler(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/insights?window=1h", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected retry after error not to be cached, got %d", rec.Code)
+	}
+
+	// 4. Graceful (nil, nil) from older DB returns supported=false with non-nil arrays
+	nilStub := &countingInsightsAdapter{minimalGatewayStub: minimalGatewayStub{id: "old"}, returnNilInsight: true}
+	nilSrv := New(cfg, st, collector.NewRunner(cfg, nilStub, nil, nil, st, nil, nil, nil), nil, nil, "old")
+	rec = httptest.NewRecorder()
+	nilSrv.Handler(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/insights?window=1h", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"supported":false`) ||
+		!strings.Contains(rec.Body.String(), `"top_cost_leaks":[]`) || !strings.Contains(rec.Body.String(), `"vips":[]`) {
+		t.Fatalf("expected graceful unsupported response with non-nil arrays, status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Demo adapter end-to-end returns distinct 1h & 24h data with copyable VIP session IDs
+	demoSrv := New(cfg, st, collector.NewRunner(cfg, demo.New("demo-cchp"), nil, nil, st, nil, nil, nil), nil, nil, "demo-cchp")
+	dh := demoSrv.Handler(nil)
+	var d1, d24 insightsResponse
+	rec = httptest.NewRecorder()
+	dh.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/insights?window=1h", nil))
+	_ = json.Unmarshal(rec.Body.Bytes(), &d1)
+	rec = httptest.NewRecorder()
+	dh.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/insights?window=24h", nil))
+	_ = json.Unmarshal(rec.Body.Bytes(), &d24)
+	if !d1.Supported || !d24.Supported || d1.FanoutTax.LLMRequests == d24.FanoutTax.LLMRequests ||
+		len(d1.VIPImpact.VIPs) < 6 || d1.VIPImpact.VIPs[0].LatestFailedSessionID == "" {
+		t.Fatalf("unexpected demo insights 1h/24h: d1=%+v d24=%+v", d1.FanoutTax.LLMRequests, d24.FanoutTax.LLMRequests)
 	}
 }

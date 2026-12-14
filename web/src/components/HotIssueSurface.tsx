@@ -4,6 +4,7 @@ import type { Phenomenon } from '../types/api';
 import {
   displayIssueSubtitle,
   displayIssueTitle,
+  formatBalanceDisplay,
   formatDurationSec,
   formatLatencyMs,
   formatPct,
@@ -181,7 +182,7 @@ export function HotIssueSurface({
                 const failCls =
                   issue.failure_ratio >= 0.4 ? 'text-crit' : issue.failure_ratio >= 0.12 ? 'text-warn' : 'text-muted';
                 const latMs = issue.p95_latency_ms || issue.p95_ttft_ms;
-                const subtitle = displayIssueSubtitle(issue);
+                const subtitle = formatBalanceDisplay(displayIssueSubtitle(issue));
 
                 return (
                   <button
@@ -206,7 +207,9 @@ export function HotIssueSurface({
 
                     <div className="lb-main-col">
                       <div className="lb-title-line">
-                        <span className="lb-title">{displayIssueTitle(issue)}</span>
+                        <span className="lb-title" title={displayIssueTitle(issue)}>
+                          {displayIssueTitle(issue)}
+                        </span>
                         <span className="badge badge-neutral lb-domain-tag">
                           {impactDomainLabel(issue.impact_domain)}
                         </span>
@@ -236,7 +239,9 @@ export function HotIssueSurface({
                     </div>
 
                     <div className="lb-right-col">
-                      <span className="lb-dur">{formatDurationSec(issue.duration_seconds)}</span>
+                      <span className="lb-dur" title={formatDurationSec(issue.duration_seconds)}>
+                        {formatDurationSec(issue.duration_seconds)}
+                      </span>
                       <span className="lb-cta">
                         趋势 <ChevronRight size={12} />
                       </span>
@@ -316,7 +321,7 @@ function HeatmapView({
               <span className="tm-kpi-base">（基线 {formatPct(issue.baseline_failure_ratio, 1)}）</span>
             ) : null}
           </div>
-          <div className="tm-cause">{displayIssueSubtitle(issue)}</div>
+          <div className="tm-cause">{formatBalanceDisplay(displayIssueSubtitle(issue))}</div>
         </div>
 
         <div className="tm-foot">

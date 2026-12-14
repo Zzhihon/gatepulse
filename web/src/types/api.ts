@@ -257,3 +257,164 @@ export interface ExplanationResponse {
   model: string;
   generated_at: string;
 }
+
+export interface SessionSample {
+  started_at: string;
+  request_id: string;
+  client_session_id: string;
+  client_id: string;
+  model_ref: string;
+  final_model: string;
+  provider_ref: string;
+  provider_name: string;
+  status: string;
+  http_status: number;
+  error_category: string;
+  ttft_ms: number;
+  duration_ms: number;
+  attempt_count: number;
+  reasoning_tokens: number;
+  cache_hit_ratio_ppm: number;
+  cost_credits: string;
+  user_ref: string;
+}
+
+export interface SessionsResponse {
+  supported: boolean;
+  model: string;
+  provider: string;
+  from: string;
+  to: string;
+  items: SessionSample[];
+}
+
+export type InsightsWindow = '1h' | '24h';
+
+export interface FanoutCostLeak {
+  provider_ref: string;
+  provider_name: string;
+  total_attempts: number;
+  undelivered_attempts: number;
+  hedge_lost_attempts: number;
+  undelivered_supplier_cost_units?: string;
+  undelivered_supplier_credits?: string;
+}
+
+export interface FanoutTaxInsight {
+  llm_requests: number;
+  total_attempts: number;
+  amplification_ratio: number;
+  primary_attempts: number;
+  failover_attempts: number;
+  hedge_attempts: number;
+  hedge_lost_attempts: number;
+  retry_attempts: number;
+  delivered_ratio: number;
+  undelivered_attempts: number;
+  total_supplier_cost_units?: string;
+  undelivered_supplier_cost_units?: string;
+  hedge_lost_supplier_cost_units?: string;
+  total_client_cost_units?: string;
+  total_supplier_credits?: string;
+  undelivered_supplier_credits?: string;
+  hedge_lost_supplier_credits?: string;
+  total_client_credits?: string;
+  fallback_billing_ratio: number;
+  top_cost_leaks: FanoutCostLeak[];
+}
+
+export interface CacheTearingProvider {
+  provider_ref: string;
+  provider_name: string;
+  attempts: number;
+  cache_gap_tokens: number;
+  theoretical_cache_tokens: number;
+  gap_ratio: number;
+  affinity_matched_ratio: number;
+}
+
+export interface CacheTearingInsight {
+  theoretical_cache_tokens: number;
+  actual_cache_tokens: number;
+  cache_gap_tokens: number;
+  gap_ratio: number;
+  affinity_matched_ratio: number;
+  converted_ratio: number;
+  affinity_miss_gap_tokens: number;
+  converted_gap_tokens: number;
+  cache_write_5m_tokens: number;
+  top_tearing_providers: CacheTearingProvider[];
+}
+
+export interface ModelRemapItem {
+  requested_model: string;
+  final_model: string;
+  count: number;
+}
+
+export interface ClientExperienceItem {
+  client_id: string;
+  requests: number;
+  success_ratio: number;
+  interrupted_ratio: number;
+  avg_ttft_ms: number;
+}
+
+export interface ProtocolConversionItem {
+  in_protocol: string;
+  out_protocol: string;
+  requests: number;
+  failure_ratio: number;
+}
+
+export interface SilentDegradationInsight {
+  total_llm_requests: number;
+  model_remap_count: number;
+  model_remap_ratio: number;
+  effort_downgrade_count: number;
+  effort_downgrade_ratio: number;
+  reasoning_heavy_count: number;
+  reasoning_heavy_ratio: number;
+  avg_reasoning_to_output_ratio: number;
+  avg_ttfb_ms: number;
+  avg_prefill_queue_ms: number;
+  top_remaps: ModelRemapItem[];
+  top_clients: ClientExperienceItem[];
+  protocol_conversions: ProtocolConversionItem[];
+}
+
+export interface VIPCustomerImpact {
+  rank: number;
+  vip_ref: string;
+  org_ref: string;
+  top_client_id: string;
+  top_model: string;
+  requests: number;
+  failed: number;
+  failure_ratio: number;
+  interrupted: number;
+  cost_units?: string;
+  cost_credits?: string;
+  p95_ttft_ms: number;
+  latest_failed_session_id: string;
+  latest_failed_request_id: string;
+}
+
+export interface VIPImpactInsight {
+  total_client_cost_units?: string;
+  total_client_credits?: string;
+  top_vip_cost_share: number;
+  revenue_at_risk_ratio: number;
+  degraded_vip_count: number;
+  vips: VIPCustomerImpact[];
+}
+
+export interface P0InsightsResponse {
+  supported: boolean;
+  window: InsightsWindow;
+  generated_at: string;
+  fanout_tax?: FanoutTaxInsight | null;
+  cache_tearing?: CacheTearingInsight | null;
+  silent_degradation?: SilentDegradationInsight | null;
+  vip_impact?: VIPImpactInsight | null;
+}

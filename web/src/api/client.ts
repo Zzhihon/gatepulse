@@ -1,9 +1,12 @@
 import type {
   ExplanationResponse,
+  InsightsWindow,
   KlineMetric,
   KlineRange,
   KlineResponse,
   OverviewResponse,
+  P0InsightsResponse,
+  SessionsResponse,
 } from '../types/api';
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -52,4 +55,25 @@ export const api = {
     apiFetch<ExplanationResponse>(`/api/phenomena/${encodeURIComponent(phenomenonId)}/explain`, {
       method: 'POST',
     }),
+
+  sessions: (params: {
+    model?: string;
+    provider?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.model) qs.set('model', params.model);
+    if (params.provider) qs.set('provider', params.provider);
+    if (params.from) qs.set('from', params.from);
+    if (params.to) qs.set('to', params.to);
+    if (params.limit) qs.set('limit', String(params.limit));
+    return apiFetch<SessionsResponse>(`/api/sessions?${qs.toString()}`);
+  },
+
+  insights: (window: InsightsWindow = '1h') => {
+    const qs = new URLSearchParams({ window });
+    return apiFetch<P0InsightsResponse>(`/api/insights?${qs.toString()}`);
+  },
 };

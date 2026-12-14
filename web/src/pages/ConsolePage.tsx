@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, AlertTriangle, LogOut, Moon, RefreshCw, Sun } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, AlertTriangle, LogOut, Moon, Pause, RefreshCw, Sun } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   KlineMetric,
@@ -17,6 +17,7 @@ import { ProviderHealthCard } from '../components/ProviderHealthCard';
 import { ModelHealthTable } from '../components/ModelHealthTable';
 import { EventTrendView, type TrendTarget } from '../components/EventTrendView';
 import { SliceDiagnosticDrawer } from '../components/SliceDiagnosticDrawer';
+import { P0InsightsBand } from '../components/P0InsightsBand';
 import {
   displayIssueSubtitle,
   displayIssueTitle,
@@ -39,10 +40,13 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
   const [loadError, setLoadError] = useState('');
   const [sseLive, setSseLive] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [pendingUpdate, setPendingUpdate] = useState(false);
   const [toast, setToast] = useState('');
 
   // Level 2 & Level 3 progressive disclosure state
   const [trendTarget, setTrendTarget] = useState<TrendTarget | null>(null);
+  const trendOpenRef = useRef(false);
+  trendOpenRef.current = Boolean(trendTarget);
   const [trendMetric, setTrendMetric] = useState<KlineMetric>('failure');
   const [sliceState, setSliceState] = useState<{
     idx: number | null;
@@ -68,8 +72,11 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
       const ov = await api.overview();
       setData(ov);
       setLoadError('');
+      setPendingUpdate(false);
       setRefreshTick((t) => t + 1);
-      if (manual) flash('已刷新最新业务遥测');
+      if (manual) {
+        flash(trendOpenRef.current ? '已刷新当前趋势与样本' : '已刷新最新业务遥测');
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setLoadError(msg);
@@ -82,16 +89,21 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
   useEffect(() => {
     void loadOverview(false);
 
-    // Live SSE push + reliable 15s fallback poll
+    // Live SSE push + reliable 15s fallback poll (both paused while inspecting Level-2/3 trend views)
     const es = new EventSource('/api/events');
     es.addEventListener('ready', () => setSseLive(true));
     es.addEventListener('tick', () => {
       setSseLive(true);
+      if (trendOpenRef.current) {
+        setPendingUpdate(true);
+        return;
+      }
       void loadOverview(false);
     });
     es.onerror = () => setSseLive(false);
 
     const timer = window.setInterval(() => {
+      if (trendOpenRef.current) return;
       void loadOverview(false);
     }, 15000);
 
@@ -137,12 +149,14 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
   }, [trendTarget, rankedIssues, data]);
 
   const openIssueTrend = (issue: Phenomenon) => {
+    trendOpenRef.current = true;
     const defaultMetric: KlineMetric =
       issue.impact_domain === 'latency'
         ? 'latency'
         : issue.impact_domain === 'cache'
           ? 'cache'
           : 'failure';
+    setPendingUpdate(false);
     setTrendMetric(defaultMetric);
     setSliceState({ idx: null, kline: null, metric: defaultMetric, range: '24h' });
     setTrendTarget({
@@ -157,13 +171,16 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const openModelTrend = (row: ModelHealthRow) => {
+  const openModelTrend = (row: ModelHealthRow, preferredMetric?: KlineMetric) => {
+    trendOpenRef.current = true;
     const defaultMetric: KlineMetric =
-      row.success_ratio < 0.96
+      preferredMetric ??
+      (row.success_ratio < 0.96
         ? 'failure'
         : (row.has_cache_data ?? row.cache_hit_ratio > 0) && row.cache_hit_ratio < 0.55
           ? 'cache'
-          : 'latency';
+          : 'latency');
+    setPendingUpdate(false);
     setTrendMetric(defaultMetric);
     setSliceState({ idx: null, kline: null, metric: defaultMetric, range: '24h' });
     setTrendTarget({
@@ -176,9 +193,31 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const openModelByRef = (modelRef: string, preferredMetric: KlineMetric = 'failure') => {
+    trendOpenRef.current = true;
+    const matched = data?.business_health?.model_health_grid?.find((m) => m.model_ref === modelRef);
+    if (matched) {
+      openModelTrend(matched, preferredMetric);
+      return;
+    }
+    setPendingUpdate(false);
+    setTrendMetric(preferredMetric);
+    setSliceState({ idx: null, kline: null, metric: preferredMetric, range: '24h' });
+    setTrendTarget({
+      kind: 'model',
+      model: modelRef,
+      provider: '',
+      title: `${modelRef} · 全渠道趋势`,
+      subtitle: '聚合该模型全部上游通道的历史趋势与异常请求样本，可切换失败率 / 时延 / 缓存命中率',
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const openProviderTrend = (row: ProviderHealthRow) => {
+    trendOpenRef.current = true;
     const defaultMetric: KlineMetric =
       row.success_ratio < 0.97 || row.active_issue_count > 0 ? 'failure' : 'latency';
+    setPendingUpdate(false);
     setTrendMetric(defaultMetric);
     setSliceState({ idx: null, kline: null, metric: defaultMetric, range: '24h' });
     const keySt = keyStateInfo(row.active_key_state);
@@ -193,7 +232,30 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const openProviderByRef = (providerRef: string, providerName: string, defaultMetric: KlineMetric = 'cache') => {
+    trendOpenRef.current = true;
+    const matched = data?.business_health?.provider_health_grid?.find((p) => p.provider_ref === providerRef);
+    setPendingUpdate(false);
+    setTrendMetric(defaultMetric);
+    setSliceState({ idx: null, kline: null, metric: defaultMetric, range: '24h' });
+    const resolvedName = matched?.provider_name || providerName || providerRef;
+    const keySt = matched ? keyStateInfo(matched.active_key_state) : null;
+    setTrendTarget({
+      kind: 'provider',
+      model: '',
+      provider: providerRef,
+      providerName: resolvedName,
+      title: `${resolvedName} · 上游渠道趋势`,
+      subtitle: matched
+        ? `近 5 分钟 ${matched.eligible.toLocaleString()} 次请求 · 成功率 ${formatPct(matched.success_ratio, 1)}${matched.rescued > 0 ? ` · 容灾兜底 ${matched.rescued} 次` : ''}${keySt ? ` · 密钥${keySt.label}` : ''}`
+        : '聚合该上游渠道全部模型的历史趋势与异常请求样本，可切换失败率 / 时延 / 缓存命中率',
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const openPlatformTrend = (metric: KlineMetric = 'failure') => {
+    trendOpenRef.current = true;
+    setPendingUpdate(false);
     setTrendMetric(metric);
     setSliceState({ idx: null, kline: null, metric, range: '24h' });
     const titleMap: Record<KlineMetric, string> = {
@@ -212,8 +274,14 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
   };
 
   const closeTrend = () => {
+    const wasOpen = trendOpenRef.current;
+    trendOpenRef.current = false;
     setTrendTarget(null);
+    setPendingUpdate(false);
     setSliceState({ idx: null, kline: null, metric: 'failure', range: '24h' });
+    if (wasOpen) {
+      void loadOverview(false);
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -234,7 +302,25 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
 
           <span className="topbar-divider" />
 
-          {isStale ? (
+          {liveTrendTarget ? (
+            <span
+              className="freshness-pill paused"
+              title="查看趋势图期间已暂停自动刷新，避免重置悬停与图表抖动；点击右侧刷新按钮可手动更新"
+            >
+              <Pause size={11} />
+              <span>已暂停自动刷新 · 查看趋势中</span>
+              {pendingUpdate && (
+                <button
+                  type="button"
+                  className="freshness-update-btn"
+                  onClick={() => void loadOverview(true)}
+                  title="检测到新数据，点击手动刷新"
+                >
+                  有更新
+                </button>
+              )}
+            </span>
+          ) : isStale ? (
             <span className="freshness-pill stale" title={data?.last_error || '数据采集存在延迟'}>
               <AlertTriangle size={12} /> 数据延迟 · {updatedClock}
             </span>
@@ -328,6 +414,13 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
                 />
               </div>
             </div>
+
+            {/* Compact P0 Business Depth Band Below Above-the-Fold Workspace */}
+            <P0InsightsBand
+              refreshTick={refreshTick}
+              onSelectProvider={openProviderByRef}
+              onNotify={flash}
+            />
           </div>
         ) : data && liveTrendTarget ? (
           /* ===================== LEVEL 2: EVENT TREND TIMELINE ===================== */
@@ -342,9 +435,13 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
             selectedSliceIdx={sliceState.idx}
             onBack={closeTrend}
             onSwitchIssue={openIssueTrend}
+            onPivotProvider={openProviderByRef}
+            onPivotModel={openModelTrend}
+            onPivotModelByRef={openModelByRef}
             onSelectSlice={(idx, klineData, metric, range) =>
               setSliceState({ idx, kline: klineData, metric, range })
             }
+            onNotify={flash}
           />
         ) : null}
       </main>

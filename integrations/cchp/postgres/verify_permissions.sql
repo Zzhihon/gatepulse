@@ -2,7 +2,10 @@
 -- Run as superuser after applying 001_pulse_read_v1.sql.
 -- Expected invariants:
 --   1. table_select_count = 0 (gatepulse_reader has ZERO SELECT on any business table/view)
---   2. all 4 pulse_read.*_v1 functions have EXECUTE=true for gatepulse_reader and false for PUBLIC
+--   2. all 8 pulse_read.* functions (error_summary_v1, p0_insights_v1, sample_sessions_v1,
+--      supply_v1, top_users_v1, traffic_5m_backfill_v1, traffic_v1, traffic_v2) have
+--      EXECUTE=true for gatepulse_reader and false for PUBLIC (function_count = 8,
+--      reader_exec_count = 8, public_exec_count = 0)
 --   3. role attributes: rolsuper=false, rolbypassrls=false, rolconnlimit=2
 
 SELECT
@@ -29,3 +32,11 @@ FROM pg_proc p
 JOIN pg_namespace n ON n.oid = p.pronamespace
 WHERE n.nspname = 'pulse_read'
 ORDER BY p.proname;
+
+SELECT
+    count(*) AS function_count,
+    count(*) FILTER (WHERE has_function_privilege('gatepulse_reader', p.oid, 'EXECUTE')) AS reader_exec_count,
+    count(*) FILTER (WHERE has_function_privilege('public', p.oid, 'EXECUTE')) AS public_exec_count
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'pulse_read';

@@ -1049,6 +1049,38 @@ func buildKlineCandles(
 		if metric == "cache" && !ca.hasVal && candleHasCache {
 			v := finiteFloat(roundRatio4(cacheHit))
 			ca.open, ca.high, ca.low, ca.close = v, v, v, v
+			ca.hasVal = true
+		}
+		if interval >= time.Hour {
+			var aggClose float64
+			hasAgg := false
+			switch metric {
+			case "failure":
+				aggClose = finiteFloat(roundRatio4(ca.agg.FailureRatio()))
+				hasAgg = true
+			case "cache":
+				if candleHasCache {
+					aggClose = finiteFloat(roundRatio4(cacheHit))
+					hasAgg = true
+				}
+			case "latency":
+				aggClose = finiteFloat(float64(p95Ms))
+				hasAgg = true
+			}
+			if hasAgg {
+				if !ca.hasVal {
+					ca.open, ca.high, ca.low, ca.close = aggClose, aggClose, aggClose, aggClose
+					ca.hasVal = true
+				} else {
+					ca.close = aggClose
+					if ca.close < ca.low {
+						ca.low = ca.close
+					}
+					if ca.close > ca.high {
+						ca.high = ca.close
+					}
+				}
+			}
 		}
 
 		out = append(out, klineCandle{
