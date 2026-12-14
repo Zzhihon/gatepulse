@@ -313,8 +313,8 @@ func TestHandleOverviewEnrichmentAndFeedSeparation(t *testing.T) {
 		if hot.BaselineFailureRatio != 0.02 {
 			t.Fatalf("expected baseline_failure_ratio=0.02, got %v", hot.BaselineFailureRatio)
 		}
-		if hot.P95LatencyMs != 5000 {
-			t.Fatalf("expected merged p95_latency_ms=5000, got %d", hot.P95LatencyMs)
+		if hot.P95LatencyMs != 3687 {
+			t.Fatalf("expected merged interpolated p95_latency_ms=3687, got %d", hot.P95LatencyMs)
 		}
 		if hot.SupplierCredits != "12.50" {
 			t.Fatalf("expected supplier_credits=12.50, got %q", hot.SupplierCredits)
@@ -525,7 +525,7 @@ func TestOverviewBusinessHealthAndRankedIssues(t *testing.T) {
 	if bh.ClientCredits5m != "20.00" || bh.SupplierCredits5m != "15.00" || bh.WastedFailCredits5m != "3.50" {
 		t.Fatalf("unexpected credits: client=%s supplier=%s wasted=%s", bh.ClientCredits5m, bh.SupplierCredits5m, bh.WastedFailCredits5m)
 	}
-	if bh.P50TTFTMs != 1000 || bh.P95TTFTMs != 2500 || bh.P95LatencyMs != 5000 {
+	if bh.P50TTFTMs != 786 || bh.P95TTFTMs != 2500 || bh.P95LatencyMs != 5000 {
 		t.Fatalf("unexpected latency percentiles: p50_ttft=%d p95_ttft=%d p95_lat=%d", bh.P50TTFTMs, bh.P95TTFTMs, bh.P95LatencyMs)
 	}
 	if bh.AffectedUsers5m != 16 {
@@ -687,11 +687,11 @@ func TestHandleKlineOHLCAndMetrics(t *testing.T) {
 	if c.Requests != 400 || c.Failed != 145 || c.AffectedUsers != 14 || c.Rescued != 12 {
 		t.Fatalf("unexpected candle totals: %+v", c)
 	}
-	if c.SupplierCredits != "5.50" || c.WastedFailCredits != "1.80" || c.CacheHitRatio != 0.7 || c.P95Ms != 5000 {
+	if c.SupplierCredits != "5.50" || c.WastedFailCredits != "1.80" || c.CacheHitRatio != 0.7 || !c.HasCacheData || c.P95Ms != 4375 {
 		t.Fatalf("unexpected candle economics/latency/cache: %+v", c)
 	}
 
-	// 2. Latency metric (1h -> 5m candles) for glm-5 @ mdkj: P95 series [1000, 10000, 500, 5000]
+	// 2. Latency metric (1h -> 5m candles) for glm-5 @ mdkj: interpolated P95 series [950, 7500, 475, 3750]
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/kline?model=glm-5&provider="+provUUID+"&range=1h&metric=latency", nil))
 	if rec.Code != http.StatusOK {
@@ -701,7 +701,7 @@ func TestHandleKlineOHLCAndMetrics(t *testing.T) {
 		Candles []klineCandle `json:"candles"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &latResp)
-	if len(latResp.Candles) != 1 || latResp.Candles[0].Open != 1000 || latResp.Candles[0].High != 10000 || latResp.Candles[0].Low != 500 || latResp.Candles[0].Close != 5000 {
+	if len(latResp.Candles) != 1 || latResp.Candles[0].Open != 950 || latResp.Candles[0].High != 7500 || latResp.Candles[0].Low != 475 || latResp.Candles[0].Close != 3750 {
 		t.Fatalf("unexpected latency OHLC: %+v", latResp.Candles)
 	}
 
@@ -938,5 +938,288 @@ func TestExplainRewritesUUIDAndPublicStatusDisabledReturns404(t *testing.T) {
 		if strings.Contains(chk, "反馈按钮") || strings.Contains(chk, "校准") {
 			t.Fatalf("obsolete manual calibration check must be removed, got %q", chk)
 		}
+	}
+}
+
+func TestKlineCacheV1GapAndBaseline(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sourceID := "cchp-prod"
+	hBase := time.Now().UTC().Add(-6 * time.Hour).Truncate(time.Hour)
+
+	// 3 historical traffic_v1 hours (no cache columns) + 1 mixed transition hour (V1 at :10, V2 at :35 & :50) + 1 pure V2 hour
+	fiveMin := []domain.TrafficBucket{
+		{SourceID: sourceID, BucketAt: hBase, Grain: domain.GrainRequestModel, OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all", Eligible: 100, Succeeded: 99, Failed: 1, InputTokens: 500000},
+		{SourceID: sourceID, BucketAt: hBase.Add(1 * time.Hour), Grain: domain.GrainRequestModel, OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all", Eligible: 120, Succeeded: 118, Failed: 2, InputTokens: 600000},
+		{SourceID: sourceID, BucketAt: hBase.Add(2 * time.Hour), Grain: domain.GrainRequestModel, OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all", Eligible: 110, Succeeded: 109, Failed: 1, InputTokens: 550000},
+		// Transition hour: V1 at +3h10m must NOT pull open/low to 0.0; V2 at +3h35m (0.951) and +3h50m (0.957)
+		{SourceID: sourceID, BucketAt: hBase.Add(3*time.Hour + 10*time.Minute), Grain: domain.GrainRequestModel, OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all", Eligible: 80, Succeeded: 80, Failed: 0, InputTokens: 400000},
+		{SourceID: sourceID, BucketAt: hBase.Add(3*time.Hour + 35*time.Minute), Grain: domain.GrainRequestModel, OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all", Eligible: 90, Succeeded: 90, Failed: 0, CacheReadTokens: 951000, CacheTheoreticalTokens: 1000000},
+		{SourceID: sourceID, BucketAt: hBase.Add(3*time.Hour + 50*time.Minute), Grain: domain.GrainRequestModel, OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all", Eligible: 95, Succeeded: 94, Failed: 1, CacheReadTokens: 957000, CacheTheoreticalTokens: 1000000},
+		// Pure V2 hour: 0.955
+		{SourceID: sourceID, BucketAt: hBase.Add(4*time.Hour + 15*time.Minute), Grain: domain.GrainRequestModel, OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all", Eligible: 150, Succeeded: 149, Failed: 1, CacheReadTokens: 955000, CacheTheoreticalTokens: 1000000},
+	}
+	if err := st.UpsertTrafficBuckets5m(ctx, fiveMin); err != nil {
+		t.Fatalf("UpsertTrafficBuckets5m: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.Auth.Mode = "none"
+	srv := New(cfg, st, nil, nil, nil, sourceID)
+	rec := httptest.NewRecorder()
+	srv.Handler(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/kline?range=24h&metric=cache", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Baseline     float64       `json:"baseline"`
+		HasCacheData bool          `json:"has_cache_data"`
+		Candles      []klineCandle `json:"candles"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode kline cache: %v", err)
+	}
+	if !resp.HasCacheData {
+		t.Fatalf("expected top-level has_cache_data=true")
+	}
+	if len(resp.Candles) != 5 {
+		t.Fatalf("expected 5 hourly candles, got %d", len(resp.Candles))
+	}
+	// First 3 V1 candles must have has_cache_data=false
+	for i := 0; i < 3; i++ {
+		if resp.Candles[i].HasCacheData {
+			t.Fatalf("candle %d (v1) must have has_cache_data=false, got %+v", i, resp.Candles[i])
+		}
+	}
+	// Transition candle (idx 3): V1 sub-point must NOT drag open/low down to 0, while total requests include V1+V2 (265)
+	c3 := resp.Candles[3]
+	if !c3.HasCacheData || c3.Open != 0.951 || c3.Low != 0.951 || c3.High != 0.957 || c3.Close != 0.957 || c3.Requests != 265 {
+		t.Fatalf("unexpected transition candle: %+v", c3)
+	}
+	c4 := resp.Candles[4]
+	if !c4.HasCacheData || c4.Close != 0.955 {
+		t.Fatalf("unexpected v2 candle: %+v", c4)
+	}
+	// Baseline MUST be median of ONLY has_cache_data==true candles ([0.955, 0.957] -> 0.956), NOT dragged down by 3 V1 zeros!
+	if resp.Baseline != 0.956 {
+		t.Fatalf("expected v2-only cache baseline=0.956, got %v", resp.Baseline)
+	}
+}
+
+func TestOverviewSparklinesProviderGridAndLegacyNormalization(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Minute)
+	sourceID := "cchp-prod"
+	provKeyless := "01a1cdd4-1234-5678-9abc-def012345678"
+	provHealthy := "7a3f1b2c-1234-5678-9abc-def012345678"
+	provCrit := "8b4e2c3d-1234-5678-9abc-def012345678"
+
+	balChecked := now.Add(-2 * time.Minute)
+	supExp := now.Add(20 * time.Minute)
+	if err := st.SaveSupplySnapshot(ctx, domain.SupplySnapshot{
+		SourceID:    sourceID,
+		CollectedAt: now,
+		Providers: []domain.SupplyProvider{
+			{ProviderRef: provKeyless, ProviderName: "智元 API", ProviderEnabled: false},
+			{ProviderRef: provHealthy, ProviderName: "mdkj", ProviderEnabled: true},
+			{ProviderRef: provCrit, ProviderName: "Minimax", ProviderEnabled: true},
+		},
+		Keys: []domain.SupplyKeyState{
+			{
+				ProviderRef: provHealthy, ProviderName: "mdkj", ProviderEnabled: true,
+				KeyRef: "k-mdkj-1", KeyName: "mdkj-01", Status: "active",
+				BalanceStatus: "ok", BalanceAmount: "200.00", BalanceUnit: "USD", BalanceCheckedAt: &balChecked,
+			},
+			{
+				ProviderRef: provCrit, ProviderName: "Minimax", ProviderEnabled: true,
+				KeyRef: "k-mm-1", KeyName: "mm-01", Status: "active",
+				ActiveSuppressionReason: "quota_exhausted", ActiveSuppressionExpires: &supExp,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveSupplySnapshot: %v", err)
+	}
+
+	// Seed 5m history older than 35m: 2 V1 buckets (no cache, no TTFT on bucket 0) + 2 V2 buckets
+	base5m := now.Add(-2 * time.Hour).Truncate(5 * time.Minute)
+	if err := st.UpsertTrafficBuckets5m(ctx, []domain.TrafficBucket{
+		{
+			SourceID: sourceID, BucketAt: base5m, Grain: domain.GrainRequestModel,
+			OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all",
+			Eligible: 100, Succeeded: 99, Failed: 1,
+		},
+		{
+			SourceID: sourceID, BucketAt: base5m.Add(15 * time.Minute), Grain: domain.GrainRequestModel,
+			OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all",
+			Eligible: 120, Succeeded: 118, Failed: 2,
+			TTFTHistogram: []int64{0, 0, 20, 60, 40, 0, 0, 0, 0, 0},
+		},
+		{
+			SourceID: sourceID, BucketAt: base5m.Add(30 * time.Minute), Grain: domain.GrainRequestModel,
+			OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all",
+			Eligible: 200, Succeeded: 198, Failed: 2,
+			CacheReadTokens: 951000, CacheTheoreticalTokens: 1000000,
+			TTFTHistogram: []int64{0, 0, 40, 100, 50, 10, 0, 0, 0, 0},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertTrafficBuckets5m: %v", err)
+	}
+
+	// Live 1m tail + 5m attempt_model_provider buckets across 3 providers (including multi-model rollup for mdkj & keyless provKeyless)
+	if err := st.UpsertTrafficBuckets1m(ctx, []domain.TrafficBucket{
+		{
+			SourceID: sourceID, BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainRequestModel,
+			OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all",
+			Eligible: 260, Succeeded: 259, Failed: 1,
+			CacheReadTokens: 957000, CacheTheoreticalTokens: 1000000,
+			TTFTHistogram: []int64{0, 0, 60, 140, 50, 10, 0, 0, 0, 0},
+		},
+		// mdkj serving 2 models -> aggregated into 1 healthy provider_health_grid row
+		{
+			SourceID: sourceID, BucketAt: now.Add(-2 * time.Minute), Grain: domain.GrainAttemptModelProvider,
+			OrgRef: "all", ModelRef: "deepseek-v4", ProviderRef: provHealthy,
+			Eligible: 200, Succeeded: 199, Failed: 1, Rescued: 1, AffectedUsers: 1,
+			SupplierCostUnits: domain.Units("40000000000"),
+			LatencyHistogram:  []int64{0, 0, 50, 100, 50, 0, 0, 0, 0, 0},
+		},
+		{
+			SourceID: sourceID, BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider,
+			OrgRef: "all", ModelRef: "glm-5", ProviderRef: provHealthy,
+			Eligible: 100, Succeeded: 100, Failed: 0, Rescued: 0, AffectedUsers: 0,
+			SupplierCostUnits: domain.Units("25000000000"),
+			LatencyHistogram:  []int64{0, 0, 20, 60, 20, 0, 0, 0, 0, 0},
+		},
+		// Keyless disabled provider (智元 API) with degraded failure rate
+		{
+			SourceID: sourceID, BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider,
+			OrgRef: "all", ModelRef: "gemini-4-argon-high", ProviderRef: provKeyless,
+			Eligible: 20, Succeeded: 18, Failed: 2, Rescued: 2, AffectedUsers: 1,
+			SupplierCostUnits: domain.Units("10000000000"),
+		},
+		// Critical suppressed provider (Minimax)
+		{
+			SourceID: sourceID, BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider,
+			OrgRef: "all", ModelRef: "minimax-m2", ProviderRef: provCrit,
+			Eligible: 40, Succeeded: 10, Failed: 30, Rescued: 15, AffectedUsers: 6,
+			SupplierCostUnits: domain.Units("5000000000"),
+			LatencyHistogram:  []int64{0, 0, 0, 0, 10, 20, 10, 0, 0, 0},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertTrafficBuckets1m: %v", err)
+	}
+
+	// Seed persisted legacy phenomena containing `（仅 1 人，占比 0%）`, `[穿透 0 人]`, and `#01a1cdd4`
+	for _, p := range []domain.Phenomenon{
+		{
+			ID: "ph_legacy_single", Fingerprint: "fp_leg_1", EpisodeID: "ep_leg_1", SourceID: sourceID,
+			EntityKind: "provider", EntityRef: provKeyless, EntityDisplay: "gemini-4-argon-high @ #01a1cdd4",
+			ModelRef: "gemini-4-argon-high", ProviderRef: provKeyless,
+			Lifecycle: domain.LifecycleEmerging, Cause: domain.CauseProviderOutage, Confidence: domain.ConfidenceSuspected,
+			SingleUserLoop: true, EligibleRequests: 20, FailedRequests: 2, FailureRatio: 0.1,
+			AffectedUsers: 1, DominantUserShare: 0,
+			Headline: "[单用户高频] gemini-4-argon-high @ #01a1cdd4 · 疑似：单供应商上游故障（仅 1 人，占比 0%）",
+			OpenedAt: now.Add(-5 * time.Minute), UpdatedAt: now,
+		},
+		{
+			ID: "ph_legacy_zero", Fingerprint: "fp_leg_2", EpisodeID: "ep_leg_2", SourceID: sourceID,
+			EntityKind: "provider", EntityRef: provCrit, EntityDisplay: "minimax-m2 @ Minimax",
+			ModelRef: "minimax-m2", ProviderRef: provCrit,
+			Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseQuotaConfirmed, Confidence: domain.ConfidenceConfirmed,
+			EligibleRequests: 40, FailedRequests: 30, FailureRatio: 0.75,
+			AffectedUsers: 0, AffectedOrgs: 0,
+			Headline: "[穿透 0 人] minimax-m2 @ Minimax · 确认：配额耗尽停用（失败率 75.0%）",
+			Summary:  "近 5 分钟有效请求 40 次，失败 30 次（75.0%），波及 0 个独立用户 / 0 个组织；判定：确认：配额耗尽停用。",
+			OpenedAt: now.Add(-6 * time.Minute), UpdatedAt: now,
+		},
+	} {
+		if err := st.UpsertPhenomenon(ctx, p); err != nil {
+			t.Fatalf("UpsertPhenomenon: %v", err)
+		}
+	}
+
+	cfg := config.Default()
+	cfg.Auth.Mode = "none"
+	srv := New(cfg, st, nil, nil, nil, sourceID)
+	rec := httptest.NewRecorder()
+	srv.Handler(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		BusinessHealth businessHealthSummary `json:"business_health"`
+		RankedIssues   []domain.Phenomenon   `json:"ranked_issues"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal overview: %v", err)
+	}
+
+	// 1. Verify sparklines: 4 chronological points (2 V1 with cache_hit=null, 2 V2 with ~0.951/0.957)
+	sp := resp.BusinessHealth.Sparklines
+	if len(sp.Timestamps) != 4 || len(sp.CacheHit) != 4 || len(sp.P95TTFTMs) != 4 || len(sp.SuccessRatio) != 4 || len(sp.Requests) != 4 {
+		t.Fatalf("expected 4 aligned sparkline points, got ts=%d cache=%d ttft=%d succ=%d req=%d",
+			len(sp.Timestamps), len(sp.CacheHit), len(sp.P95TTFTMs), len(sp.SuccessRatio), len(sp.Requests))
+	}
+	if sp.CacheHit[0] != nil || sp.CacheHit[1] != nil {
+		t.Fatalf("expected null cache_hit on V1 sparkline buckets, got %v, %v", sp.CacheHit[0], sp.CacheHit[1])
+	}
+	if sp.CacheHit[2] == nil || *sp.CacheHit[2] != 0.951 || sp.CacheHit[3] == nil || *sp.CacheHit[3] != 0.957 {
+		t.Fatalf("unexpected V2 sparkline cache_hit values: %+v", sp.CacheHit)
+	}
+	if sp.P95TTFTMs[0] != nil {
+		t.Fatalf("expected null p95_ttft_ms when bucket has no TTFT samples, got %v", *sp.P95TTFTMs[0])
+	}
+	if sp.P95TTFTMs[1] == nil || *sp.P95TTFTMs[1] <= 1000 || *sp.P95TTFTMs[1] >= 2500 {
+		t.Fatalf("expected interpolated p95_ttft_ms in (1000,2500), got %v", sp.P95TTFTMs[1])
+	}
+	if sp.Requests[3] != 260 || sp.SuccessRatio[3] != 0.9962 {
+		t.Fatalf("unexpected live tail sparkline point: req=%d succ=%v", sp.Requests[3], sp.SuccessRatio[3])
+	}
+
+	// 2. Verify provider_health_grid: sorted critical (Minimax) -> degraded (智元 API) -> healthy (mdkj)
+	pg := resp.BusinessHealth.ProviderHealthGrid
+	if len(pg) != 3 {
+		t.Fatalf("expected 3 rows in provider_health_grid, got %d: %+v", len(pg), pg)
+	}
+	if pg[0].ProviderRef != provCrit || pg[0].ProviderName != "Minimax" || pg[0].Status != "critical" || pg[0].ActiveIssueCount != 1 || pg[0].ActiveKeyState != "suppressed:quota_exhausted" || pg[0].Rescued != 15 {
+		t.Fatalf("unexpected rank-0 provider_health_grid row: %+v", pg[0])
+	}
+	if pg[1].ProviderRef != provKeyless || pg[1].ProviderName != "智元 API" || pg[1].Status != "degraded" || pg[1].ActiveKeyState != "disabled" {
+		t.Fatalf("unexpected rank-1 keyless provider_health_grid row: %+v", pg[1])
+	}
+	if pg[2].ProviderRef != provHealthy || pg[2].ProviderName != "mdkj" || pg[2].Status != "healthy" || pg[2].Eligible != 300 || pg[2].SupplierCredits != "6.50" || pg[2].BalanceDisplay != "200.00 USD" {
+		t.Fatalf("unexpected rank-2 healthy provider_health_grid row: %+v", pg[2])
+	}
+
+	// 3. Verify legacy persisted phenomena normalized on read (name rewrite + 占比 100% + no 穿透 0 人)
+	byID := map[string]domain.Phenomenon{}
+	for _, p := range resp.RankedIssues {
+		byID[p.ID] = p
+	}
+	pLeg1 := byID["ph_legacy_single"]
+	if pLeg1.ProviderName != "智元 API" || strings.Contains(pLeg1.EntityDisplay, "#01a1cdd4") || strings.Contains(pLeg1.Headline, "#01a1cdd4") {
+		t.Fatalf("expected keyless provider UUID/#tag rewritten to '智元 API', got display=%q headline=%q", pLeg1.EntityDisplay, pLeg1.Headline)
+	}
+	if pLeg1.DominantUserShare != 1.0 || strings.Contains(pLeg1.Headline, "占比 0%") || !strings.Contains(pLeg1.Headline, "仅 1 人，占比 100%") {
+		t.Fatalf("expected legacy 0%% share normalized to 100%%, got share=%v headline=%q", pLeg1.DominantUserShare, pLeg1.Headline)
+	}
+	pLeg2 := byID["ph_legacy_zero"]
+	if strings.Contains(pLeg2.Headline, "穿透 0 人") || !strings.HasPrefix(pLeg2.Headline, "[供给异常]") {
+		t.Fatalf("expected legacy '[穿透 0 人]' normalized to '[供给异常]', got %q", pLeg2.Headline)
+	}
+	if strings.Contains(pLeg2.Summary, "波及 0 个独立用户") {
+		t.Fatalf("expected legacy 0-user summary normalized, got %q", pLeg2.Summary)
 	}
 }

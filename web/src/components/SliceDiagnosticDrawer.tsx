@@ -188,10 +188,14 @@ export function SliceDiagnosticDrawer({
                 {metric === 'latency' ? 'P95 时延（区间波动）' : metric === 'cache' ? '缓存命中率（区间波动）' : '失败率（区间波动）'}
               </div>
               <div className="drawer-kpi-val mono">
-                {formatMetricValue(candle.close, metric)}
+                {metric === 'cache' && candle.has_cache_data === false
+                  ? '无 V2 采集'
+                  : formatMetricValue(candle.close, metric)}
               </div>
               <div className="drawer-kpi-sub mono">
-                区间 {formatMetricValue(candle.low, metric)} ~ {formatMetricValue(candle.high, metric)}
+                {metric === 'cache' && candle.has_cache_data === false
+                  ? 'V1 历史桶未采集缓存字段'
+                  : `区间 ${formatMetricValue(candle.low, metric)} ~ ${formatMetricValue(candle.high, metric)}`}
               </div>
             </div>
 

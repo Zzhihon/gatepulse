@@ -141,6 +141,30 @@ export interface ModelHealthRow {
   status: ModelHealthStatus | string;
 }
 
+export interface BusinessSparklines {
+  timestamps: string[];
+  cache_hit: (number | null)[];
+  p95_ttft_ms: (number | null)[];
+  success_ratio: (number | null)[];
+  requests?: (number | null)[];
+}
+
+export interface ProviderHealthRow {
+  provider_ref: string;
+  provider_name: string;
+  eligible: number;
+  failed: number;
+  success_ratio: number;
+  rescued: number;
+  p95_latency_ms: number;
+  supplier_credits: string;
+  active_issue_count: number;
+  affected_users: number;
+  active_key_state: string;
+  balance_display: string;
+  status: ModelHealthStatus | string;
+}
+
 export interface BusinessHealth {
   cache_hit_ratio: number;
   cache_hit_baseline_ratio: number;
@@ -160,6 +184,8 @@ export interface BusinessHealth {
   wasted_fail_credits_5m: string;
   affected_users_5m: number;
   model_health_grid: ModelHealthRow[];
+  sparklines?: BusinessSparklines;
+  provider_health_grid?: ProviderHealthRow[];
 }
 
 export interface OverviewResponse {
@@ -199,6 +225,7 @@ export interface KlineCandle {
   supplier_credits: string;
   p95_ms: number;
   cache_hit_ratio: number;
+  has_cache_data?: boolean;
   auth_failed: number;
   upstream_limited: number;
   upstream_5xx: number;

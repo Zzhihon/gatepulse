@@ -349,7 +349,35 @@ func collectSupplySnapshot(sourceID string, collectedAt time.Time, rows supplyRo
 	}
 	keyMap := make(map[string]*domain.SupplyKeyState)
 	keyOrder := make([]string, 0)
+	provMap := make(map[string]domain.SupplyProvider)
+	provOrder := make([]string, 0)
 	groupBindings := make(map[string][]string)
+
+	recordProvider := func(orgRef, provRef, provName string, enabled bool) {
+		pRef := strings.TrimSpace(provRef)
+		pName := strings.TrimSpace(provName)
+		if pRef == "" {
+			return
+		}
+		if existing, exists := provMap[pRef]; exists {
+			if existing.ProviderName == "" && pName != "" {
+				existing.ProviderName = pName
+			}
+			if existing.OrgRef == "" && orgRef != "" {
+				existing.OrgRef = orgRef
+			}
+			existing.ProviderEnabled = existing.ProviderEnabled || enabled
+			provMap[pRef] = existing
+			return
+		}
+		provOrder = append(provOrder, pRef)
+		provMap[pRef] = domain.SupplyProvider{
+			OrgRef:          strings.TrimSpace(orgRef),
+			ProviderRef:     pRef,
+			ProviderName:    pName,
+			ProviderEnabled: enabled,
+		}
+	}
 
 	for rows.Next() {
 		var rowKind, orgRef, provRef, provName, keyRef, keyName, keyStatus, upType sql.NullString
@@ -370,12 +398,21 @@ func collectSupplySnapshot(sourceID string, collectedAt time.Time, rows supplyRo
 		}
 		switch nullStringVal(rowKind) {
 		case "key":
+			oRef := nullStringVal(orgRef)
+			pRef := nullStringVal(provRef)
+			pName := nullStringVal(provName)
+			pEnabled := provEnabled.Valid && provEnabled.Bool
+			recordProvider(oRef, pRef, pName, pEnabled)
+
 			kRef := nullStringVal(keyRef)
+			if kRef == "" {
+				continue
+			}
 			ks := &domain.SupplyKeyState{
-				OrgRef:            nullStringVal(orgRef),
-				ProviderRef:       nullStringVal(provRef),
-				ProviderName:      nullStringVal(provName),
-				ProviderEnabled:   provEnabled.Valid && provEnabled.Bool,
+				OrgRef:            oRef,
+				ProviderRef:       pRef,
+				ProviderName:      pName,
+				ProviderEnabled:   pEnabled,
 				KeyRef:            kRef,
 				KeyName:           nullStringVal(keyName),
 				Status:            nullStringVal(keyStatus),
@@ -408,6 +445,13 @@ func collectSupplySnapshot(sourceID string, collectedAt time.Time, rows supplyRo
 				keyOrder = append(keyOrder, kRef)
 			}
 			keyMap[kRef] = ks
+		case "provider":
+			recordProvider(
+				nullStringVal(orgRef),
+				nullStringVal(provRef),
+				nullStringVal(provName),
+				provEnabled.Valid && provEnabled.Bool,
+			)
 		case "policy":
 			snap.QuotaPolicies = append(snap.QuotaPolicies, domain.SupplyQuotaPolicy{
 				OrgRef:     nullStringVal(orgRef),
@@ -426,6 +470,9 @@ func collectSupplySnapshot(sourceID string, collectedAt time.Time, rows supplyRo
 	}
 	if err := rows.Err(); err != nil {
 		return snap, err
+	}
+	for _, pRef := range provOrder {
+		snap.Providers = append(snap.Providers, provMap[pRef])
 	}
 	for _, kRef := range keyOrder {
 		ks := keyMap[kRef]

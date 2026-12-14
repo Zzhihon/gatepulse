@@ -6,7 +6,69 @@ import type {
 } from '../types/api';
 
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-const LEGACY_PREFIX_RE = /^\[(?:穿透\s*\d+\s*人|容灾救回[^\]]*|已救回[^\]]*|单用户[^\]]*|供给[^\]]*)\]\s*/;
+const LEGACY_PREFIX_RE = /^(?:\[(?:穿透\s*\d+\s*人|容灾救回[^\]]*|已救回[^\]]*|单用户[^\]]*|供给[^\]]*)\]\s*)+/;
+const ZERO_SHARE_ONE_USER_RE = /[（(]\s*仅\s*1\s*人\s*[，,]\s*占比\s*0+(?:\.0+)?%\s*[）)]/g;
+const ZERO_USER_CLAUSE_RE = /[（(]\s*仅\s*0\s*人(?:[^）)]*)[）)]/g;
+const ZERO_SHARE_TRAIL_RE = /[，,]\s*(?:单用户)?占比\s*0+(?:\.0+)?%/g;
+const LEADING_SEP_RE = /^[\s·•\-—:|：，,、]+/;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripEntityPrefix(raw: string | undefined, p: Phenomenon, prov: string, title: string): string {
+  let text = sanitizeText(raw, prov);
+  if (!text) return '';
+
+  const entityCandidates = Array.from(
+    new Set(
+      [
+        title,
+        sanitizeText(p.entity_display, prov),
+        p.entity_display ?? '',
+        p.model_ref && p.provider_ref ? `${p.model_ref} @ ${p.provider_ref}` : '',
+        p.model_ref && p.provider_name ? `${p.model_ref} @ ${p.provider_name}` : '',
+        p.model_ref ?? '',
+        prov,
+      ]
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  ).sort((a, b) => b.length - a.length);
+
+  for (let pass = 0; pass < 3; pass++) {
+    let changed = false;
+    for (const cand of entityCandidates) {
+      // Match explicit punctuation separator (including Chinese colon '：'), whitespace after full entity/model, or end of string
+      const allowSpaceDelim = cand.includes('@') || cand === p.model_ref || cand === title;
+      const delimPattern = allowSpaceDelim
+        ? '(?:\\s*[·•\\-—:|：，,、]+\\s*|\\s+|$)'
+        : '(?:\\s*[·•\\-—:|：，,、]+\\s*|$)';
+      const re = new RegExp(`^${escapeRegExp(cand)}${delimPattern}`, 'i');
+      if (re.test(text)) {
+        text = text.replace(re, '').replace(LEADING_SEP_RE, '').trim();
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Strip residual leading "model @ oldName/hash：" only when an explicit delimiter follows
+  if (p.model_ref) {
+    const atPrefixRe = new RegExp(
+      `^${escapeRegExp(p.model_ref)}\\s*@\\s*[^·•\\-—:|：]+?\\s*[·•\\-—:|：]\\s*`,
+      'i',
+    );
+    text = text.replace(atPrefixRe, '').replace(LEADING_SEP_RE, '').trim();
+  } else if (title.includes('@')) {
+    text = text
+      .replace(/^[^\s·•：:]+\s*@\s*[^·•\-—:|：]+?\s*[·•\-—:|：]\s*/, '')
+      .replace(LEADING_SEP_RE, '')
+      .trim();
+  }
+
+  return text.replace(LEGACY_PREFIX_RE, '').replace(LEADING_SEP_RE, '').trim();
+}
 
 export function isRawUUID(val?: string): boolean {
   if (!val) return false;
@@ -21,6 +83,13 @@ export function sanitizeText(raw?: string, providerName?: string): string {
   } else {
     out = out.replace(UUID_RE, (m) => `渠道(${m.slice(0, 6)})`);
   }
+  out = out
+    .replace(ZERO_SHARE_ONE_USER_RE, ' · 单用户偶发')
+    .replace(ZERO_USER_CLAUSE_RE, '')
+    .replace(ZERO_SHARE_TRAIL_RE, '')
+    .replace(/\s*·\s*·\s*/g, ' · ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
   return out;
 }
 
@@ -133,12 +202,25 @@ export function displayIssueTitle(p: Phenomenon): string {
 
 export function displayIssueSubtitle(p: Phenomenon): string {
   const prov = resolveIssueProviderName(p);
-  const head = sanitizeText(p.headline, prov);
   const title = displayIssueTitle(p);
-  if (head && head !== title) return head;
-  const sum = sanitizeText(p.summary, prov);
-  if (sum) return sum;
-  return causeLabel(p.cause);
+  const cause = causeLabel(p.cause);
+
+  let text = stripEntityPrefix(p.headline, p, prov, title);
+
+  if (!text) {
+    text = stripEntityPrefix(p.summary, p, prov, title);
+  }
+
+  if (!text) {
+    if (p.single_user_loop && p.affected_users <= 1) return `${cause} · 单用户偶发`;
+    return cause;
+  }
+
+  // Ensure cause context is present without duplicating it
+  if (text === cause || text.startsWith(cause) || text.includes(cause)) {
+    return text;
+  }
+  return `${cause} · ${text}`;
 }
 
 export function prevalenceInfo(level?: string): { label: string; cls: 'crit' | 'warn' | 'cobalt' | 'neutral' } {
@@ -213,8 +295,17 @@ export function causeLabel(cause?: string): string {
 export function keyStateInfo(raw?: string): { label: string; cls: 'ok' | 'warn' | 'crit' | 'neutral' } {
   if (!raw) return { label: '未知', cls: 'neutral' };
   const s = raw.trim().toLowerCase();
+  if (s === 'unknown' || s === 'none' || s === '-') {
+    return { label: '未知', cls: 'neutral' };
+  }
   if (s === 'active' || s === 'healthy' || s === 'normal' || s === 'ok') {
     return { label: '正常服役', cls: 'ok' };
+  }
+  if (s === 'disabled') {
+    return { label: '已停用', cls: 'neutral' };
+  }
+  if (s === 'no_active_key' || s.includes('no_active')) {
+    return { label: '无可用密钥', cls: 'warn' };
   }
   if (s.includes('balance_paused') || s.includes('zero_balance') || s.includes('balance')) {
     return { label: '余额暂停', cls: 'crit' };

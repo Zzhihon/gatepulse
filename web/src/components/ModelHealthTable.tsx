@@ -5,6 +5,7 @@ import {
   formatLatencyMs,
   formatPct,
   modelStatusInfo,
+  parseCredits,
 } from '../utils/format';
 
 interface ModelHealthTableProps {
@@ -15,12 +16,12 @@ interface ModelHealthTableProps {
 export function ModelHealthTable({ rows, onSelectModel }: ModelHealthTableProps) {
   return (
     <section className="panel model-panel">
-      <div className="panel-head">
+      <div className="panel-head model-head">
         <div className="panel-head-left">
           <h2 className="panel-title">活跃模型健康总览</h2>
-          <span className="panel-sub">近 5 分钟各模型体验与成本分布 · 点击任意模型行进入该模型趋势时间轴</span>
+          <span className="panel-sub">近 5 分钟各模型体验与成本 · 点击查看趋势</span>
         </div>
-        <span className="mono text-muted" style={{ fontSize: 12 }}>
+        <span className="mono text-muted" style={{ fontSize: 11.5 }}>
           共 {rows.length} 个活跃模型
         </span>
       </div>
@@ -29,18 +30,16 @@ export function ModelHealthTable({ rows, onSelectModel }: ModelHealthTableProps)
         <div className="empty-table-note">近 5 分钟暂无模型请求记录</div>
       ) : (
         <div className="table-wrap">
-          <table className="editorial-table">
+          <table className="editorial-table model-compact-table">
             <thead>
               <tr>
                 <th>模型</th>
                 <th className="num-col">5m 请求</th>
                 <th className="num-col">成功率</th>
                 <th className="num-col">缓存命中</th>
-                <th className="num-col">P95 首字 / 耗时</th>
-                <th className="num-col">均速</th>
-                <th className="num-col">上游成本</th>
-                <th>状态</th>
-                <th style={{ width: 28 }} />
+                <th className="num-col">首字 / 耗时</th>
+                <th className="num-col">成本 / 计费</th>
+                <th className="status-col">状态</th>
               </tr>
             </thead>
             <tbody>
@@ -48,15 +47,18 @@ export function ModelHealthTable({ rows, onSelectModel }: ModelHealthTableProps)
                 const st = modelStatusInfo(row.status);
                 const hasCache = row.has_cache_data ?? row.cache_hit_ratio > 0;
                 const hasTTFT = row.has_ttft_data ?? row.p95_ttft_ms > 0;
-                const succCls =
-                  row.success_ratio < 0.90 ? 'text-crit' : row.success_ratio < 0.97 ? 'text-warn' : 'text-ok';
-                const cacheCls = !hasCache
-                  ? 'text-muted'
+                const succLevel =
+                  row.success_ratio < 0.90 ? 'crit' : row.success_ratio < 0.97 ? 'warn' : 'ok';
+                const cacheLevel = !hasCache
+                  ? 'neutral'
                   : row.cache_hit_ratio < 0.50
-                    ? 'text-crit'
+                    ? 'crit'
                     : row.cache_hit_ratio < 0.70
-                      ? 'text-warn'
-                      : 'text-ok';
+                      ? 'warn'
+                      : 'ok';
+                const supNum = parseCredits(row.supplier_credits);
+                const cliNum = parseCredits(row.client_credits);
+                const wasteNum = parseCredits(row.wasted_fail_credits);
 
                 return (
                   <tr
@@ -64,11 +66,15 @@ export function ModelHealthTable({ rows, onSelectModel }: ModelHealthTableProps)
                     className="clickable-row"
                     onClick={() => onSelectModel(row)}
                   >
-                    <td>
+                    <td className="model-name-td">
                       <div className="model-cell">
-                        <span className="mono model-name">{row.model_ref}</span>
+                        <span className="mono model-name" title={row.model_ref}>
+                          {row.model_ref}
+                        </span>
                         {row.active_issue_count > 0 && (
-                          <span className="badge badge-warn">{row.active_issue_count} 项异常</span>
+                          <span className="badge badge-warn model-issue-pill">
+                            {row.active_issue_count} 异常
+                          </span>
                         )}
                       </div>
                     </td>
@@ -78,34 +84,67 @@ export function ModelHealthTable({ rows, onSelectModel }: ModelHealthTableProps)
                         <div className="cell-sub text-cobalt">兜底 {row.rescued}</div>
                       )}
                     </td>
-                    <td className={`num-col mono ${succCls}`}>
-                      {formatPct(row.success_ratio, 1)}
-                      {row.failed > 0 && (
-                        <div className="cell-sub text-muted">失败 {row.failed}</div>
+                    <td className="num-col">
+                      <div className="bar-cell">
+                        <span className={`mono text-${succLevel}`}>{formatPct(row.success_ratio, 1)}</span>
+                        <div className="inline-bar-track" aria-hidden="true">
+                          <div
+                            className={`inline-bar-fill fill-${succLevel}`}
+                            style={{ width: `${Math.max(4, Math.min(100, row.success_ratio * 100)).toFixed(1)}%` }}
+                          />
+                        </div>
+                        {row.failed > 0 && (
+                          <div className="cell-sub mono text-muted">失败 {row.failed}</div>
+                        )}
+                      </div>
+                    </td>
+                    <td className="num-col">
+                      {hasCache ? (
+                        <div className="bar-cell">
+                          <span className={`mono text-${cacheLevel}`}>{formatPct(row.cache_hit_ratio, 1)}</span>
+                          <div className="inline-bar-track" aria-hidden="true">
+                            <div
+                              className={`inline-bar-fill fill-${cacheLevel}`}
+                              style={{ width: `${Math.max(4, Math.min(100, row.cache_hit_ratio * 100)).toFixed(1)}%` }}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="mono text-muted">待 V2</span>
                       )}
                     </td>
-                    <td className={`num-col mono ${cacheCls}`}>
-                      {hasCache ? formatPct(row.cache_hit_ratio, 1) : '待 V2 采集'}
-                    </td>
                     <td className="num-col mono">
-                      {hasTTFT ? formatLatencyMs(row.p95_ttft_ms) : '—'}
-                      <span className="text-muted"> / </span>
-                      {formatLatencyMs(row.p95_latency_ms)}
-                    </td>
-                    <td className="num-col mono text-muted">
-                      {row.avg_tps > 0 ? `${row.avg_tps.toFixed(1)} tok/s` : '—'}
-                    </td>
-                    <td className="num-col mono">
-                      {formatCredits(row.supplier_credits)} Cr
-                      {Number(row.wasted_fail_credits) > 0 && (
-                        <div className="cell-sub text-warn">损耗 {formatCredits(row.wasted_fail_credits)}</div>
+                      <div>
+                        {hasTTFT ? formatLatencyMs(row.p95_ttft_ms) : '—'}
+                        <span className="text-muted"> / </span>
+                        {formatLatencyMs(row.p95_latency_ms)}
+                      </div>
+                      {row.avg_tps > 0 && (
+                        <div className="cell-sub text-muted">{row.avg_tps.toFixed(1)} tok/s</div>
                       )}
                     </td>
-                    <td>
-                      <span className={`badge badge-${st.cls}`}>{st.label}</span>
+                    <td className="num-col mono">
+                      {supNum <= 0 && cliNum > 0 ? (
+                        <>
+                          <span className="nowrap">计费 {formatCredits(row.client_credits)} Cr</span>
+                          <div className="cell-sub text-muted">上游 0.00 Cr</div>
+                        </>
+                      ) : (
+                        <>
+                          <span className="nowrap">{formatCredits(row.supplier_credits)} Cr</span>
+                          {wasteNum > 0 ? (
+                            <div className="cell-sub text-warn">损耗 {formatCredits(row.wasted_fail_credits)}</div>
+                          ) : cliNum > 0 ? (
+                            <div className="cell-sub text-muted">计费 {formatCredits(row.client_credits)} Cr</div>
+                          ) : null}
+                        </>
+                      )}
                     </td>
-                    <td className="row-arrow">
-                      <ChevronRight size={14} />
+                    <td className="status-col">
+                      <div className="model-status-cell">
+                        <span className={`badge badge-${st.cls}`}>{st.label}</span>
+                        <ChevronRight size={13} className="row-arrow-icon" />
+                      </div>
                     </td>
                   </tr>
                 );

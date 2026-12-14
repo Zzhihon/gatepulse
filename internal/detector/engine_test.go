@@ -144,3 +144,71 @@ func TestDominantUserShareSingleUserWithoutLargestUserFailures(t *testing.T) {
 		t.Fatalf("expected UUID fallback '#7a3f1b2c' when supply lacks provider name, got %q", p.EntityDisplay)
 	}
 }
+
+func TestZeroAffectedUsersAndKeylessProviderDirectory(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Minute)
+	provUUID := "01a1cdd4-1234-5678-9abc-def012345678"
+
+	// Provider has 0 active keys in Supply.Keys, but IS listed in Supply.Providers,
+	// and attempt_model_provider has affected_users=0 (unattributed failures).
+	res := Evaluate(EvalInput{
+		Now:      now,
+		SourceID: "cchp-prod",
+		Supply: &domain.SupplySnapshot{
+			SourceID:    "cchp-prod",
+			CollectedAt: now,
+			Providers: []domain.SupplyProvider{
+				{ProviderRef: provUUID, ProviderName: "智元 API", ProviderEnabled: true},
+			},
+		},
+		AttemptProv1m: []domain.TrafficBucket{
+			{
+				SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gemini-4-argon-high", ProviderRef: provUUID,
+				Eligible: 20, Succeeded: 5, Failed: 15,
+				AffectedUsers: 0, AffectedOrgs: 0, LargestUserFailures: 0,
+				Upstream5xx: 15,
+			},
+		},
+	})
+	if len(res.Phenomena) != 1 {
+		t.Fatalf("expected 1 phenomenon, got %d", len(res.Phenomena))
+	}
+	p := res.Phenomena[0]
+	if p.EntityDisplay != "gemini-4-argon-high @ 智元 API" {
+		t.Fatalf("expected keyless provider directory name '智元 API', got %q", p.EntityDisplay)
+	}
+	if strings.Contains(p.Headline, "穿透 0 人") || strings.Contains(p.Headline, "仅 0 人") || strings.Contains(p.Headline, "占比 0%") {
+		t.Fatalf("headline must never print 0-user or 0%% share artifacts: %q", p.Headline)
+	}
+	if !strings.HasPrefix(p.Headline, "[供给异常]") {
+		t.Fatalf("expected [供给异常] prefix when affected_users==0, got %q", p.Headline)
+	}
+	if strings.Contains(p.Summary, "波及 0 个独立用户") {
+		t.Fatalf("summary must not print '波及 0 个独立用户': %q", p.Summary)
+	}
+
+	// Directly verify buildHeadline guards for SingleUserLoop with 0 users or 1 user
+	hZero := buildHeadline(domain.Phenomenon{
+		EntityDisplay:  "glm-5",
+		Cause:          domain.CauseSingleUserLoop,
+		SingleUserLoop: true,
+		AffectedUsers:  0,
+		FailedRequests: 20,
+		FailureRatio:   0.5,
+	})
+	if strings.Contains(hZero, "仅 0 人") || strings.Contains(hZero, "占比 0%") {
+		t.Fatalf("single-user headline with 0 users must not print '仅 0 人' or '占比 0%%': %q", hZero)
+	}
+	hOne := buildHeadline(domain.Phenomenon{
+		EntityDisplay:     "glm-5 @ mdkj",
+		Cause:             domain.CauseAuthFailure,
+		SingleUserLoop:    true,
+		AffectedUsers:     1,
+		FailedRequests:    9,
+		DominantUserShare: 0,
+	})
+	if !strings.Contains(hOne, "仅 1 人，占比 100%") {
+		t.Fatalf("single-user headline with affected_users=1 & failed>0 must print 100%%, got %q", hOne)
+	}
+}

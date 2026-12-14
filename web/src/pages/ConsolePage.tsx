@@ -8,17 +8,21 @@ import type {
   ModelHealthRow,
   OverviewResponse,
   Phenomenon,
+  ProviderHealthRow,
 } from '../types/api';
 import { HealthStrip } from '../components/HealthStrip';
 import { HotIssueSurface } from '../components/HotIssueSurface';
+import { PlatformPulseCard } from '../components/PlatformPulseCard';
+import { ProviderHealthCard } from '../components/ProviderHealthCard';
 import { ModelHealthTable } from '../components/ModelHealthTable';
 import { EventTrendView, type TrendTarget } from '../components/EventTrendView';
 import { SliceDiagnosticDrawer } from '../components/SliceDiagnosticDrawer';
 import {
-  causeLabel,
   displayIssueSubtitle,
   displayIssueTitle,
   formatClock,
+  formatPct,
+  keyStateInfo,
   resolveIssueProviderName,
 } from '../utils/format';
 
@@ -126,7 +130,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
         ...trendTarget,
         issue: fresh,
         title: displayIssueTitle(fresh),
-        subtitle: `${causeLabel(fresh.cause)} · ${displayIssueSubtitle(fresh)}`,
+        subtitle: displayIssueSubtitle(fresh),
       };
     }
     return trendTarget;
@@ -148,7 +152,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
       provider: issue.provider_ref ?? '',
       providerName: resolveIssueProviderName(issue),
       title: displayIssueTitle(issue),
-      subtitle: `${causeLabel(issue.cause)} · ${displayIssueSubtitle(issue)}`,
+      subtitle: displayIssueSubtitle(issue),
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -167,7 +171,24 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
       model: row.model_ref,
       provider: '',
       title: `${row.model_ref} · 全渠道趋势`,
-      subtitle: `近 5 分钟 ${row.eligible.toLocaleString()} 次请求 · 成功率 ${(row.success_ratio * 100).toFixed(1)}% · 可切换失败率 / 时延 / 缓存命中率`,
+      subtitle: `近 5 分钟 ${row.eligible.toLocaleString()} 次请求 · 成功率 ${formatPct(row.success_ratio, 1)} · 可切换失败率 / 时延 / 缓存命中率`,
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const openProviderTrend = (row: ProviderHealthRow) => {
+    const defaultMetric: KlineMetric =
+      row.success_ratio < 0.97 || row.active_issue_count > 0 ? 'failure' : 'latency';
+    setTrendMetric(defaultMetric);
+    setSliceState({ idx: null, kline: null, metric: defaultMetric, range: '24h' });
+    const keySt = keyStateInfo(row.active_key_state);
+    setTrendTarget({
+      kind: 'provider',
+      model: '',
+      provider: row.provider_ref,
+      providerName: row.provider_name,
+      title: `${row.provider_name} · 上游渠道趋势`,
+      subtitle: `近 5 分钟 ${row.eligible.toLocaleString()} 次请求 · 成功率 ${formatPct(row.success_ratio, 1)}${row.rescued > 0 ? ` · 容灾兜底 ${row.rescued} 次` : ''} · 密钥${keySt.label}`,
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -268,7 +289,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
             </button>
           </div>
         ) : data && !liveTrendTarget ? (
-          /* ===================== LEVEL 1: OWNER OVERVIEW ===================== */
+          /* ===================== LEVEL 1: MULTI-VIEW EXECUTIVE OVERVIEW ===================== */
           <div className="overview-stack">
             <HealthStrip
               health={data.business_health}
@@ -276,17 +297,37 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
               onOpenPlatformTrend={openPlatformTrend}
             />
 
-            <HotIssueSurface
-              activeIssues={rankedIssues}
-              resolvedIssues={data.resolved_feed ?? []}
-              onSelectIssue={openIssueTrend}
-              onOpenPlatformTrend={() => openPlatformTrend('failure')}
-            />
+            {/* Balanced 2-Column Executive Workspace Above the Fold */}
+            <div className="exec-workspace">
+              <div className="exec-left-col">
+                <HotIssueSurface
+                  activeIssues={rankedIssues}
+                  resolvedIssues={data.resolved_feed ?? []}
+                  onSelectIssue={openIssueTrend}
+                  onOpenPlatformTrend={() => openPlatformTrend('failure')}
+                />
 
-            <ModelHealthTable
-              rows={data.business_health?.model_health_grid ?? []}
-              onSelectModel={openModelTrend}
-            />
+                <ModelHealthTable
+                  rows={data.business_health?.model_health_grid ?? []}
+                  onSelectModel={openModelTrend}
+                />
+              </div>
+
+              <div className="exec-right-col">
+                <PlatformPulseCard
+                  health={data.business_health}
+                  kpis={data.kpis}
+                  onOpenPlatformTrend={openPlatformTrend}
+                />
+
+                <ProviderHealthCard
+                  providers={data.business_health?.provider_health_grid}
+                  matrix={data.matrix ?? []}
+                  activeIssues={rankedIssues}
+                  onSelectProvider={openProviderTrend}
+                />
+              </div>
+            </div>
           </div>
         ) : data && liveTrendTarget ? (
           /* ===================== LEVEL 2: EVENT TREND TIMELINE ===================== */
@@ -294,6 +335,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
             target={liveTrendTarget}
             activeIssues={rankedIssues}
             modelGrid={data.business_health?.model_health_grid ?? []}
+            providerGrid={data.business_health?.provider_health_grid ?? []}
             matrix={data.matrix ?? []}
             initialMetric={trendMetric}
             refreshTick={refreshTick}

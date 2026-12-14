@@ -208,19 +208,25 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	attProvBuckets, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, domain.GrainAttemptModelProvider, baseStartCut, now.Add(time.Minute))
 	attKeyBuckets, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, domain.GrainAttemptModelKey, now5mCut, now.Add(time.Minute))
 	reqBuckets35m, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, domain.GrainRequestModel, baseStartCut, now.Add(time.Minute))
+	reqBuckets5m6h, _ := s.store.ListTrafficBuckets5m(ctx, s.sourceID, domain.GrainRequestModel, now.Add(-6*time.Hour), now.Add(time.Minute))
 	supplySnap, _ := s.store.LatestSupplySnapshot(ctx, s.sourceID)
 
 	provMeta := make(map[string]domain.SupplyKeyState)
-	provNames := make(map[string]string)
+	provNames := supplySnap.ProviderNameMap()
+	provDir := make(map[string]domain.SupplyProvider)
 	provKeys := make(map[string][]domain.SupplyKeyState)
 	keyMeta := make(map[string]domain.SupplyKeyState)
 	if supplySnap != nil {
-		for _, k := range supplySnap.Keys {
-			keyMeta[k.KeyRef] = k
-			provKeys[k.ProviderRef] = append(provKeys[k.ProviderRef], k)
-			if name := strings.TrimSpace(k.ProviderName); name != "" {
-				provNames[k.ProviderRef] = name
+		for _, p := range supplySnap.Providers {
+			if p.ProviderRef != "" {
+				provDir[p.ProviderRef] = p
 			}
+		}
+		for _, k := range supplySnap.Keys {
+			if k.KeyRef != "" {
+				keyMeta[k.KeyRef] = k
+			}
+			provKeys[k.ProviderRef] = append(provKeys[k.ProviderRef], k)
 			if _, exists := provMeta[k.ProviderRef]; !exists || k.ActiveSuppressionReason != "" || k.UpstreamBalancePausedAt != nil {
 				provMeta[k.ProviderRef] = k
 			}
@@ -289,7 +295,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 			RescuedRatio:    b.RescuedRatio(),
 			P95LatencyMs:    domain.EstimatePercentileMs(b.LatencyHistogram, 0.95),
 			SupplierCredits: b.SupplierCostUnits.FormatCredits(2),
-			ActiveKeyState:  formatKeyState(meta),
+			ActiveKeyState:  formatProviderKeyState(k.p, provMeta, provDir),
 			BalanceDisplay:  formatBalanceDisplay(meta),
 		})
 	}
@@ -538,6 +544,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	sort.Slice(supplyFeed, func(i, j int) bool { return supplyFeed[i].SupplyRisk > supplyFeed[j].SupplyRisk })
 	rankedIssues := buildRankedIssues(activeEnriched)
 	businessHealth := buildBusinessHealth(reqBuckets35m, attProvBuckets, activeEnriched, now5mCut)
+	businessHealth.ProviderHealthGrid = buildProviderHealthGrid(attProvBuckets, activeEnriched, provNames, provMeta, provDir, now5mCut)
+	businessHealth.Sparklines = buildBusinessSparklines(reqBuckets5m6h, reqBuckets35m, attProvBuckets, now)
 
 	// Request-level KPI totals (5m window)
 	var totalReq, totalFail, totalRescued int64
@@ -1033,23 +1041,49 @@ func nonNilSlice[T any](s []T) []T {
 }
 
 func (s *Server) providerNameMap(ctx context.Context) map[string]string {
-	provNames := make(map[string]string)
 	supplySnap, err := s.store.LatestSupplySnapshot(ctx, s.sourceID)
 	if err != nil || supplySnap == nil {
-		return provNames
+		return make(map[string]string)
 	}
-	for _, k := range supplySnap.Keys {
-		if name := strings.TrimSpace(k.ProviderName); name != "" {
-			provNames[k.ProviderRef] = name
+	return supplySnap.ProviderNameMap()
+}
+
+func normalizePhenomenonPresentation(p *domain.Phenomenon) {
+	if p == nil {
+		return
+	}
+	if p.AffectedUsers == 1 && p.FailedRequests > 0 {
+		p.DominantUserShare = 1.0
+	}
+	if p.Headline != "" {
+		if strings.Contains(p.Headline, "（仅 1 人，占比 0%）") {
+			if p.FailedRequests > 0 {
+				p.Headline = strings.ReplaceAll(p.Headline, "（仅 1 人，占比 0%）", "（仅 1 人，占比 100%）")
+			} else {
+				p.Headline = strings.ReplaceAll(p.Headline, "（仅 1 人，占比 0%）", "（仅 1 人）")
+			}
+		}
+		if strings.Contains(p.Headline, "（仅 0 人，占比 0%）") {
+			repl := ""
+			if p.FailedRequests > 0 {
+				repl = fmt.Sprintf("（失败率 %.1f%%）", p.FailureRatio*100)
+			}
+			p.Headline = strings.ReplaceAll(p.Headline, "（仅 0 人，占比 0%）", repl)
+		}
+		if strings.HasPrefix(p.Headline, "[穿透 0 人] ") {
+			p.Headline = "[供给异常] " + strings.TrimPrefix(p.Headline, "[穿透 0 人] ")
 		}
 	}
-	return provNames
+	if p.Summary != "" && p.AffectedUsers <= 0 && strings.Contains(p.Summary, "波及 0 个独立用户 / 0 个组织") {
+		p.Summary = strings.ReplaceAll(p.Summary, "波及 0 个独立用户 / 0 个组织", "暂未归属到具体用户")
+	}
 }
 
 func rewriteProviderDisplay(p *domain.Phenomenon, provNames map[string]string) {
 	if p == nil {
 		return
 	}
+	normalizePhenomenonPresentation(p)
 	ref := p.ProviderRef
 	if ref == "" && p.EntityKind == "provider" {
 		ref = p.EntityRef
@@ -1114,6 +1148,19 @@ func resolveKeyName(keyRef string, keyMeta map[string]domain.SupplyKeyState) str
 		return short
 	}
 	return keyRef
+}
+
+func formatProviderKeyState(provRef string, provMeta map[string]domain.SupplyKeyState, provDir map[string]domain.SupplyProvider) string {
+	if meta, ok := provMeta[provRef]; ok {
+		return formatKeyState(meta)
+	}
+	if dir, ok := provDir[provRef]; ok {
+		if !dir.ProviderEnabled {
+			return "disabled"
+		}
+		return "no_active_key"
+	}
+	return "unknown"
 }
 
 func formatKeyState(meta domain.SupplyKeyState) string {

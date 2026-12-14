@@ -41,15 +41,12 @@ func Evaluate(in EvalInput) EvalOutput {
 	var out EvalOutput
 	seenFP := make(map[string]bool)
 
-	// Index supply keys by provider and key
+	// Index supply keys and provider names (including providers with 0 active keys)
 	keysByProvider := make(map[string][]domain.SupplyKeyState)
-	provNameByRef := make(map[string]string)
+	provNameByRef := in.Supply.ProviderNameMap()
 	if in.Supply != nil {
 		for _, k := range in.Supply.Keys {
 			keysByProvider[k.ProviderRef] = append(keysByProvider[k.ProviderRef], k)
-			if k.ProviderName != "" {
-				provNameByRef[k.ProviderRef] = k.ProviderName
-			}
 		}
 	}
 
@@ -265,8 +262,12 @@ func Evaluate(in EvalInput) EvalOutput {
 		}
 		domShare := rm.dominantUserShare()
 		if rm.affectedUsers == 1 || domShare >= 0.80 {
+			evDetail := fmt.Sprintf("受影响用户 %d 人，最大单用户占失败 %.0f%%（%d/%d 次）", rm.affectedUsers, domShare*100, rm.largestUserFail, rm.failed)
+			if rm.affectedUsers == 1 && rm.largestUserFail <= 0 {
+				evDetail = fmt.Sprintf("受影响用户 1 人，占全部失败 100%%（%d/%d 次）", rm.failed, rm.failed)
+			}
 			evItems := []domain.EvidenceItem{
-				{Code: "single_user_concentration", Title: "失败高度集中于单个用户", Detail: fmt.Sprintf("受影响用户 %d 人，最大单用户占失败 %.0f%%（%d/%d 次）", rm.affectedUsers, domShare*100, rm.largestUserFail, rm.failed), Passed: true, Points: 90},
+				{Code: "single_user_concentration", Title: "失败高度集中于单个用户", Detail: evDetail, Passed: true, Points: 90},
 			}
 			cause := domain.CauseSingleUserLoop
 			if rm.localCallerLim > 0 && float64(rm.localCallerLim)/float64(rm.failed) >= 0.60 {
@@ -276,7 +277,7 @@ func Evaluate(in EvalInput) EvalOutput {
 				})
 			}
 			p, evs := transitionPhenomenon(
-				in, seenFP, "model", model, fmt.Sprintf("%s（单用户/调用方异常）", model), model, "", "", "",
+				in, seenFP, "model", model, model, model, "", "", "",
 				cause, domain.ConfidenceObserved, 70, rm, rm, evItems, nil, now,
 			)
 			if p != nil {
@@ -565,7 +566,7 @@ func transitionPhenomenon(
 			O = reqUX.affectedOrgs
 		}
 	}
-	if D <= 0 && U == 1 && F > 0 {
+	if U == 1 && F > 0 {
 		D = 1.0
 	}
 
@@ -695,15 +696,36 @@ func buildHeadline(p domain.Phenomenon) string {
 	causeLabel := p.Cause.LabelZH()
 	switch {
 	case p.SingleUserLoop:
-		return fmt.Sprintf("[单用户高频] %s · %s（仅 %d 人，占比 %.0f%%）", p.EntityDisplay, causeLabel, p.AffectedUsers, p.DominantUserShare*100)
+		if p.AffectedUsers <= 0 {
+			return fmt.Sprintf("[单用户高频] %s · %s（失败率 %.1f%%）", p.EntityDisplay, causeLabel, p.FailureRatio*100)
+		}
+		share := p.DominantUserShare
+		if p.AffectedUsers == 1 && p.FailedRequests > 0 {
+			share = 1.0
+		}
+		if share <= 0 {
+			return fmt.Sprintf("[单用户高频] %s · %s（仅 %d 人）", p.EntityDisplay, causeLabel, p.AffectedUsers)
+		}
+		return fmt.Sprintf("[单用户高频] %s · %s（仅 %d 人，占比 %.0f%%）", p.EntityDisplay, causeLabel, p.AffectedUsers, share*100)
 	case p.FailoverRescue:
 		return fmt.Sprintf("[已救回 %.0f%%] %s · %s（用户基本无感，供给侧持续受损）", p.RescuedRatio*100, p.EntityDisplay, causeLabel)
 	default:
+		if p.AffectedUsers <= 0 {
+			return fmt.Sprintf("[供给异常] %s · %s（失败率 %.1f%%）", p.EntityDisplay, causeLabel, p.FailureRatio*100)
+		}
 		return fmt.Sprintf("[穿透 %d 人] %s · %s（失败率 %.1f%%）", p.AffectedUsers, p.EntityDisplay, causeLabel, p.FailureRatio*100)
 	}
 }
 
 func buildSummary(p domain.Phenomenon) string {
+	if p.AffectedUsers <= 0 && p.AffectedOrgs <= 0 {
+		return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），暂未归属到具体用户；判定：%s（置信度：%s，证据分 %d/100）。",
+			p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore)
+	}
+	if p.AffectedUsers <= 0 {
+		return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），波及 %d 个组织（暂未归属到具体用户）；判定：%s（置信度：%s，证据分 %d/100）。",
+			p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AffectedOrgs, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore)
+	}
 	return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），波及 %d 个独立用户 / %d 个组织；判定：%s（置信度：%s，证据分 %d/100）。",
 		p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AffectedUsers, p.AffectedOrgs, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore)
 }
@@ -764,10 +786,17 @@ func (a *aggBucket) dominantUserShare() float64 {
 	if a == nil || a.failed <= 0 {
 		return 0
 	}
-	if a.largestUserFail <= 0 && a.affectedUsers == 1 {
+	if a.affectedUsers == 1 {
 		return 1.0
 	}
-	return float64(a.largestUserFail) / float64(a.failed)
+	share := float64(a.largestUserFail) / float64(a.failed)
+	if share > 1.0 {
+		return 1.0
+	}
+	if share < 0 {
+		return 0
+	}
+	return share
 }
 
 func (a *aggBucket) unknownCostRatio() float64 {

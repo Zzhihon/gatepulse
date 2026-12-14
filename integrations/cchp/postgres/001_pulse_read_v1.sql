@@ -551,7 +551,8 @@ $$;
 -- =============================================================================
 -- 3. pulse_read.supply_v1()
 --    Non-secret snapshot of provider keys, published balances, active suppressions,
---    provider-side quota policies, and key->group bindings (row_kind = key|policy|binding).
+--    provider-side quota policies, key->group bindings, and provider directory
+--    (row_kind = key|policy|binding|provider; backward-compatible 23-column signature).
 -- =============================================================================
 CREATE OR REPLACE FUNCTION pulse_read.supply_v1()
 RETURNS TABLE (
@@ -687,6 +688,30 @@ BEGIN
           OR EXISTS (
               SELECT 1 FROM pulse_read.authorized_orgs ao
               WHERE ao.reader_role = session_user AND ao.organization_id = b.organization_id
+          )
+    )
+
+    UNION ALL
+
+    -- Row kind 4: provider directory (ensures providers with 0 active keys or only revoked keys still resolve names)
+    SELECT
+        'provider'::text,
+        ('org_' || substr(md5(p.organization_id), 1, 8))::text,
+        p.id::text,
+        p.name::text,
+        p.enabled,
+        ''::text, ''::text, ''::text,
+        0, 0, 0::bigint,
+        ''::text, NULL::timestamptz, ''::text, NULL::timestamptz, NULL::timestamptz,
+        ''::text, NULL::timestamptz,
+        ''::text, ''::text, ''::text, ''::text,
+        ''::text
+    FROM public.providers AS p
+    WHERE (
+          NOT has_allowlist
+          OR EXISTS (
+              SELECT 1 FROM pulse_read.authorized_orgs ao
+              WHERE ao.reader_role = session_user AND ao.organization_id = p.organization_id
           )
     );
 END;

@@ -142,6 +142,71 @@ func TestCollectSupplySnapshotHandlesNullColumns(t *testing.T) {
 	}
 }
 
+func TestCollectSupplySnapshotResolvesKeylessProviders(t *testing.T) {
+	now := time.Date(2026, 12, 14, 17, 30, 0, 0, time.UTC)
+	keylessUUID := "01a1cdd4-1234-5678-9abc-def012345678"
+	activeUUID := "7a3f1b2c-1234-5678-9abc-def012345678"
+
+	rows := &fakeSupplyRows{
+		rows: [][]any{
+			{
+				"key", "org_a1b2c3d4", activeUUID, "mdkj", true,
+				"key-mdkj-01", "mdkj-ds-01", "active", int64(0), int64(100), int64(1_000_000),
+				"cchp", nil, nil, nil, nil, nil, nil,
+				nil, nil, nil, nil, nil,
+			},
+			// Provider directory row for active provider (deduplicated)
+			{
+				"provider", "org_a1b2c3d4", activeUUID, "mdkj", true,
+				"", "", "", int64(0), int64(0), int64(0),
+				"", nil, "", nil, nil, "", nil,
+				"", "", "", "", "",
+			},
+			// Provider directory row for keyless/disabled provider (0 active keys)
+			{
+				"provider", "org_a1b2c3d4", keylessUUID, "智元 API", false,
+				"", "", "", int64(0), int64(0), int64(0),
+				"", nil, "", nil, nil, "", nil,
+				"", "", "", "", "",
+			},
+			// Defensive: key row with empty key_ref should only record provider, never pollute snap.Keys
+			{
+				"key", "org_a1b2c3d4", "22b2cdd4-1234-5678-9abc-def012345678", "Minimax", true,
+				"", "", "", int64(0), int64(0), int64(0),
+				"", nil, "", nil, nil, "", nil,
+				"", "", "", "", "",
+			},
+		},
+	}
+
+	snap, err := collectSupplySnapshot("cchp-prod", now, rows)
+	if err != nil {
+		t.Fatalf("collectSupplySnapshot: %v", err)
+	}
+	if len(snap.Keys) != 1 || snap.Keys[0].KeyRef != "key-mdkj-01" {
+		t.Fatalf("expected only 1 real key without empty-key pollution, got %+v", snap.Keys)
+	}
+	if len(snap.Providers) != 3 {
+		t.Fatalf("expected 3 deduplicated providers, got %+v", snap.Providers)
+	}
+	names := snap.ProviderNameMap()
+	if names[keylessUUID] != "智元 API" || names[activeUUID] != "mdkj" || names["22b2cdd4-1234-5678-9abc-def012345678"] != "Minimax" {
+		t.Fatalf("unexpected provider name map: %+v", names)
+	}
+	var foundKeyless bool
+	for _, p := range snap.Providers {
+		if p.ProviderRef == keylessUUID {
+			foundKeyless = true
+			if p.ProviderEnabled {
+				t.Fatalf("expected keyless disabled provider to preserve ProviderEnabled=false")
+			}
+		}
+	}
+	if !foundKeyless {
+		t.Fatalf("missing keyless provider in snap.Providers")
+	}
+}
+
 func TestCollectSupplySnapshotPropagatesRowErr(t *testing.T) {
 	wantErr := errors.New("connection reset")
 	rows := &fakeSupplyRows{err: wantErr}

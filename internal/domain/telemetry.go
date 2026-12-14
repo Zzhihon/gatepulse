@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"math"
+	"strings"
+	"time"
+)
 
 // Window represents a half-open UTC interval [From, To).
 type Window struct {
@@ -97,12 +101,27 @@ func (b TrafficBucket) FailureRatio() float64 {
 	return float64(b.Failed) / float64(b.Eligible)
 }
 
-// DominantUserShare returns LargestUserFailures / Failed.
+// DominantUserShare returns LargestUserFailures / Failed (or 1.0 when exactly 1 user is affected).
 func (b TrafficBucket) DominantUserShare() float64 {
 	if b.Failed <= 0 {
 		return 0
 	}
-	return float64(b.LargestUserFailures) / float64(b.Failed)
+	if b.AffectedUsers == 1 {
+		return 1.0
+	}
+	share := float64(b.LargestUserFailures) / float64(b.Failed)
+	if share > 1.0 {
+		return 1.0
+	}
+	if share < 0 {
+		return 0
+	}
+	return share
+}
+
+// HasCacheData reports whether the bucket contains prompt-cache telemetry (traffic_v2).
+func (b TrafficBucket) HasCacheData() bool {
+	return b.CacheTheoreticalTokens > 0 || b.CacheReadTokens > 0 || b.CacheWriteTokens > 0
 }
 
 // RescuedRatio returns Rescued / AttemptFaultRequests.
@@ -145,30 +164,59 @@ func (b TrafficBucket) AvgTPS() float64 {
 	return float64(b.TPSMilliSum) / float64(b.TPSCount) / 1000.0
 }
 
-// EstimatePercentileMs estimates the p-th percentile (0..1) from a fixed latency histogram.
+// EstimatePercentileMs estimates the p-th percentile (0..1) from a fixed latency histogram
+// using smooth linear interpolation within the target bucket (matching histogram_quantile).
+// Results are guaranteed monotonic in p (p50 <= p95) and safely guarded at the open-ended
+// top bucket (>60000ms).
 func EstimatePercentileMs(hist []int64, p float64) int {
 	var total int64
 	for _, c := range hist {
-		total += c
+		if c > 0 {
+			total += c
+		}
 	}
 	if total == 0 {
 		return 0
 	}
-	target := int64(float64(total)*p + 0.5)
-	if target < 1 {
-		target = 1
+	if p < 0 {
+		p = 0
+	} else if p > 1 {
+		p = 1
 	}
-	var acc int64
+	rank := float64(total) * p
+	maxBound := LatencyBucketBoundsMs[len(LatencyBucketBoundsMs)-1]
+
+	var prev int64
 	for i, c := range hist {
-		acc += c
-		if acc >= target {
-			if i < len(LatencyBucketBoundsMs) {
-				return LatencyBucketBoundsMs[i]
-			}
-			return LatencyBucketBoundsMs[len(LatencyBucketBoundsMs)-1] * 2
+		if c <= 0 {
+			continue
 		}
+		acc := prev + c
+		if float64(acc) >= rank {
+			// Guard open-ended top bucket (>60000ms): no finite upper bound exists, so cap at maxBound.
+			if i >= len(LatencyBucketBoundsMs) {
+				return maxBound
+			}
+			lower := 0.0
+			if i > 0 {
+				lower = float64(LatencyBucketBoundsMs[i-1])
+			}
+			upper := float64(LatencyBucketBoundsMs[i])
+			frac := (rank - float64(prev)) / float64(c)
+			if frac < 0 {
+				frac = 0
+			} else if frac > 1 {
+				frac = 1
+			}
+			est := int(math.Round(lower + frac*(upper-lower)))
+			if p > 0 && est < 1 {
+				est = 1
+			}
+			return est
+		}
+		prev = acc
 	}
-	return LatencyBucketBoundsMs[len(LatencyBucketBoundsMs)-1]
+	return maxBound
 }
 
 // UserErrorEntry represents one anonymized top-N user error/quota bucket row (zero PII).
@@ -228,12 +276,42 @@ type SupplyQuotaPolicy struct {
 	EffectiveFrom string `json:"effective_since,omitempty"`
 }
 
+// SupplyProvider captures non-secret provider-level directory metadata from CCHP supply_v1,
+// ensuring providers with zero active keys or only revoked keys still resolve human-readable names.
+type SupplyProvider struct {
+	OrgRef          string `json:"org_ref,omitempty"`
+	ProviderRef     string `json:"provider_ref"`
+	ProviderName    string `json:"provider_name"`
+	ProviderEnabled bool   `json:"provider_enabled"`
+}
+
 // SupplySnapshot is the point-in-time non-secret supply snapshot from a gateway.
 type SupplySnapshot struct {
 	SourceID      string              `json:"source_id"`
 	CollectedAt   time.Time           `json:"collected_at"`
+	Providers     []SupplyProvider    `json:"providers,omitempty"`
 	Keys          []SupplyKeyState    `json:"keys"`
 	QuotaPolicies []SupplyQuotaPolicy `json:"quota_policies"`
+}
+
+// ProviderNameMap returns provider_ref -> trimmed provider_name across both provider directory
+// rows and key rows so keyless or disabled providers never degrade to raw UUIDs.
+func (s *SupplySnapshot) ProviderNameMap() map[string]string {
+	out := make(map[string]string)
+	if s == nil {
+		return out
+	}
+	for _, p := range s.Providers {
+		if name := strings.TrimSpace(p.ProviderName); p.ProviderRef != "" && name != "" {
+			out[p.ProviderRef] = name
+		}
+	}
+	for _, k := range s.Keys {
+		if name := strings.TrimSpace(k.ProviderName); k.ProviderRef != "" && name != "" {
+			out[k.ProviderRef] = name
+		}
+	}
+	return out
 }
 
 // ErrorSignature is a strictly sanitized error template count (never raw upstream body).

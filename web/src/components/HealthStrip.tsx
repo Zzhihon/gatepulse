@@ -7,6 +7,7 @@ import {
   formatSignedPP,
   parseCredits,
 } from '../utils/format';
+import { buildSplineAreaPath, buildSplinePath, type Point2D } from '../utils/spline';
 
 interface HealthStripProps {
   health?: BusinessHealth;
@@ -14,7 +15,103 @@ interface HealthStripProps {
   onOpenPlatformTrend: (metric: KlineMetric) => void;
 }
 
+interface MicroSparklineProps {
+  values?: (number | null)[];
+  color: string;
+  gradId: string;
+  ignoreNonPositive?: boolean;
+}
+
+function MicroSparkline({ values, color, gradId, ignoreNonPositive = false }: MicroSparklineProps) {
+  if (!values || values.length < 2) return null;
+
+  const indexed: Array<{ idx: number; val: number }> = [];
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (typeof v === 'number' && Number.isFinite(v) && (!ignoreNonPositive || v > 0)) {
+      indexed.push({ idx: i, val: v });
+    }
+  }
+  if (indexed.length < 2) return null;
+
+  const W = 82;
+  const H = 28;
+  const padX = 3;
+  const padY = 4;
+  const minVal = Math.min(...indexed.map((p) => p.val));
+  const maxVal = Math.max(...indexed.map((p) => p.val));
+  const span = maxVal - minVal;
+  const totalSlots = Math.max(1, values.length - 1);
+
+  const toPoint = (idx: number, val: number): Point2D => {
+    const x = padX + (idx / totalSlots) * (W - padX * 2);
+    const norm = span < 1e-6 ? 0.5 : (val - minVal) / span;
+    const y = H - padY - norm * (H - padY * 2);
+    return { x, y };
+  };
+
+  // Split into contiguous valid runs so null V1 gaps never draw false cliffs
+  const segments: Point2D[][] = [];
+  let current: Point2D[] = [];
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    const ok = typeof v === 'number' && Number.isFinite(v) && (!ignoreNonPositive || v > 0);
+    if (ok) {
+      current.push(toPoint(i, v));
+    } else if (current.length > 0) {
+      segments.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 0) segments.push(current);
+
+  const lastSeg = segments[segments.length - 1];
+  const lastPt = lastSeg?.[lastSeg.length - 1];
+
+  return (
+    <svg
+      className="vital-spark"
+      viewBox={`0 0 ${W} ${H}`}
+      width={W}
+      height={H}
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={color} stopOpacity="0.24" />
+          <stop offset="100%" stopColor={color} stopOpacity="0.01" />
+        </linearGradient>
+      </defs>
+      {segments.map((seg, sIdx) => (
+        <g key={sIdx}>
+          {seg.length >= 2 && (
+            <>
+              <path d={buildSplineAreaPath(seg, H - 1)} fill={`url(#${gradId})`} />
+              <path
+                d={buildSplinePath(seg)}
+                fill="none"
+                stroke={color}
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </>
+          )}
+        </g>
+      ))}
+      {lastPt && (
+        <>
+          <circle cx={lastPt.x} cy={lastPt.y} r="4" fill={color} opacity="0.22" />
+          <circle cx={lastPt.x} cy={lastPt.y} r="2.2" fill={color} stroke="var(--bg-card)" strokeWidth="1" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripProps) {
+  const sparklines = health?.sparklines;
+
   const hasCacheData =
     health?.has_cache_data ??
     Boolean(health && (health.cache_hit_ratio > 0 || health.cache_hit_baseline_ratio > 0));
@@ -36,6 +133,11 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
       : cacheStatus === 'warn'
         ? '较基线走低'
         : '命中健康';
+  const cacheSparkColor =
+    cacheStatus === 'crit' ? 'var(--vermilion)' : cacheStatus === 'warn' ? 'var(--amber)' : 'var(--jade)';
+  const hasCacheSpark = Boolean(
+    sparklines?.cache_hit && sparklines.cache_hit.filter((v) => typeof v === 'number' && Number.isFinite(v)).length >= 2,
+  );
 
   const hasTTFT = health?.has_ttft_data ?? Boolean(health && health.p95_ttft_ms > 0);
   const primaryLatMs = hasTTFT && (health?.p95_ttft_ms ?? 0) > 0
@@ -56,6 +158,10 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
       : latStatus === 'warn'
         ? '局部偏慢'
         : '响应流畅';
+  const latSparkColor = latStatus === 'crit' ? 'var(--vermilion)' : 'var(--amber)';
+  const hasLatSpark = Boolean(
+    sparklines?.p95_ttft_ms && sparklines.p95_ttft_ms.filter((v) => typeof v === 'number' && Number.isFinite(v) && v > 0).length >= 2,
+  );
 
   const succRatio = health?.success_ratio ?? (kpis.requests_5m > 0 ? (kpis.requests_5m - kpis.failed_5m) / kpis.requests_5m : 1);
   const succBase = health?.success_baseline_ratio ?? succRatio;
@@ -70,6 +176,11 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
           ? 'warn'
           : 'ok';
   const succBadge = succStatus === 'crit' ? '成功率告警' : succStatus === 'warn' ? '略有波动' : '大盘可控';
+  const succSparkColor =
+    succStatus === 'crit' ? 'var(--vermilion)' : succStatus === 'warn' ? 'var(--amber)' : 'var(--cobalt)';
+  const hasSuccSpark = Boolean(
+    sparklines?.success_ratio && sparklines.success_ratio.filter((v) => typeof v === 'number' && Number.isFinite(v)).length >= 2,
+  );
 
   const intrRatio = health?.interrupted_ratio ?? 0;
   const emptyRatio = health?.empty_output_ratio ?? 0;
@@ -79,8 +190,11 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
   const streamBadge = streamStatus === 'crit' ? '断流偏高' : streamStatus === 'warn' ? '略有抬头' : '输出稳定';
 
   const supCredits = parseCredits(health?.supplier_credits_5m);
+  const cliCredits = parseCredits(health?.client_credits_5m);
   const wastedCredits = parseCredits(health?.wasted_fail_credits_5m);
-  const wasteShare = supCredits > 0 ? wastedCredits / supCredits : 0;
+  const isSubscriptionBillingPrimary = supCredits <= 0 && cliCredits > 0;
+  const spendDenom = supCredits > 0 ? supCredits : cliCredits;
+  const wasteShare = spendDenom > 0 ? wastedCredits / spendDenom : 0;
   const affectedUsers = health?.affected_users_5m ?? 0;
   const costStatus: 'ok' | 'warn' | 'crit' =
     wasteShare >= 0.15 ? 'crit' : wasteShare >= 0.05 || wastedCredits >= 5 ? 'warn' : 'ok';
@@ -104,9 +218,19 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
           <span className={`vital-value ${hasCacheData ? cacheStatus : 'muted'}`}>
             {hasCacheData ? formatPct(cacheRatio, 1) : '—'}
           </span>
-          <span className="vital-drill">
-            趋势 <ChevronRight size={13} />
-          </span>
+          <div className="vital-mid-right">
+            {hasCacheSpark ? (
+              <MicroSparkline
+                values={sparklines?.cache_hit}
+                color={cacheSparkColor}
+                gradId="microSparkCache"
+              />
+            ) : (
+              <span className="vital-drill">
+                趋势 <ChevronRight size={13} />
+              </span>
+            )}
+          </div>
         </div>
         <div className="vital-foot">
           <span className={`vital-delta ${hasCacheData && cacheDelta < -0.05 ? 'text-crit' : 'text-muted'}`}>
@@ -133,9 +257,20 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
           <span className={`vital-value ${latStatus === 'neutral' ? 'muted' : latStatus}`}>
             {formatLatencyMs(primaryLatMs)}
           </span>
-          <span className="vital-drill">
-            趋势 <ChevronRight size={13} />
-          </span>
+          <div className="vital-mid-right">
+            {hasLatSpark ? (
+              <MicroSparkline
+                values={sparklines?.p95_ttft_ms}
+                color={latSparkColor}
+                gradId="microSparkLat"
+                ignoreNonPositive
+              />
+            ) : (
+              <span className="vital-drill">
+                趋势 <ChevronRight size={13} />
+              </span>
+            )}
+          </div>
         </div>
         <div className="vital-foot">
           <span className="vital-delta mono">
@@ -164,9 +299,19 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
           <span className={`vital-value ${succStatus}`}>
             {kpis.requests_5m > 0 ? formatPct(succRatio, 1) : '100.0%'}
           </span>
-          <span className="vital-drill">
-            趋势 <ChevronRight size={13} />
-          </span>
+          <div className="vital-mid-right">
+            {hasSuccSpark ? (
+              <MicroSparkline
+                values={sparklines?.success_ratio}
+                color={succSparkColor}
+                gradId="microSparkSucc"
+              />
+            ) : (
+              <span className="vital-drill">
+                趋势 <ChevronRight size={13} />
+              </span>
+            )}
+          </div>
         </div>
         <div className="vital-foot">
           <span className={`vital-delta ${rescued5m > 0 ? 'text-cobalt' : succDelta < -0.02 ? 'text-crit' : 'text-muted'}`}>
@@ -202,14 +347,30 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
           <span className={`badge badge-${costStatus}`}>{costBadge}</span>
         </div>
         <div className="vital-mid">
-          <span className={`vital-value ${costStatus === 'ok' ? '' : costStatus}`}>
-            {formatCredits(health?.supplier_credits_5m)} <span className="vital-unit">Cr</span>
-          </span>
+          {isSubscriptionBillingPrimary ? (
+            <span className={`vital-value ${costStatus === 'ok' ? '' : costStatus}`}>
+              <span className="vital-prefix">计费</span> {formatCredits(health?.client_credits_5m)}{' '}
+              <span className="vital-unit">Cr</span>
+            </span>
+          ) : (
+            <span className={`vital-value ${costStatus === 'ok' ? '' : costStatus}`}>
+              {formatCredits(health?.supplier_credits_5m)} <span className="vital-unit">Cr</span>
+            </span>
+          )}
         </div>
-        <div className="vital-foot">
-          <span className="vital-delta mono">计费 {formatCredits(health?.client_credits_5m)} Cr</span>
-          <span className="vital-note">波及 {affectedUsers} 人 · 近 5m</span>
-        </div>
+        {isSubscriptionBillingPrimary ? (
+          <div className="vital-foot vital-foot-cost" title={`上游 0.00 Cr（订阅/未报单价）· 无效损耗 ${formatCredits(health?.wasted_fail_credits_5m)} Cr`}>
+            <span className="vital-cost-sub">
+              上游 <span className="mono nowrap">0.00 Cr</span>（订阅/未报单价）· 无效损耗{' '}
+              <span className="mono nowrap">{formatCredits(health?.wasted_fail_credits_5m)} Cr</span>
+            </span>
+          </div>
+        ) : (
+          <div className="vital-foot">
+            <span className="vital-delta mono">计费 {formatCredits(health?.client_credits_5m)} Cr</span>
+            <span className="vital-note">波及 {affectedUsers} 人 · 近 5m</span>
+          </div>
+        )}
       </div>
     </section>
   );

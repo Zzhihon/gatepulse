@@ -1,0 +1,17 @@
+.git
+.github
+bin/*
+!bin/gatepulse-linux-*
+data/
+docs/
+scripts/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+config.local.yaml
+web/node_modules
+*.tsbuildinfo
+.DS_Store

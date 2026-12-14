@@ -34,25 +34,51 @@ type modelHealthRow struct {
 	Status            string  `json:"status"` // healthy | degraded | critical
 }
 
+type providerHealthRow struct {
+	ProviderRef      string  `json:"provider_ref"`
+	ProviderName     string  `json:"provider_name"`
+	Eligible         int64   `json:"eligible"`
+	Failed           int64   `json:"failed"`
+	SuccessRatio     float64 `json:"success_ratio"`
+	Rescued          int64   `json:"rescued"`
+	P95LatencyMs     int     `json:"p95_latency_ms"`
+	SupplierCredits  string  `json:"supplier_credits"`
+	ActiveIssueCount int     `json:"active_issue_count"`
+	AffectedUsers    int64   `json:"affected_users"`
+	ActiveKeyState   string  `json:"active_key_state"`
+	BalanceDisplay   string  `json:"balance_display"`
+	Status           string  `json:"status"` // healthy | degraded | critical
+}
+
+type businessSparklines struct {
+	Timestamps   []time.Time `json:"timestamps"`
+	CacheHit     []*float64  `json:"cache_hit"`
+	P95TTFTMs    []*int      `json:"p95_ttft_ms"`
+	SuccessRatio []float64   `json:"success_ratio"`
+	Requests     []int64     `json:"requests"`
+}
+
 type businessHealthSummary struct {
-	CacheHitRatio         float64          `json:"cache_hit_ratio"`
-	CacheHitBaselineRatio float64          `json:"cache_hit_baseline_ratio"`
-	HasCacheData          bool             `json:"has_cache_data"`
-	HasTTFTData           bool             `json:"has_ttft_data"`
-	P50TTFTMs             int              `json:"p50_ttft_ms"`
-	P95TTFTMs             int              `json:"p95_ttft_ms"`
-	P95LatencyMs          int              `json:"p95_latency_ms"`
-	AvgTPS                float64          `json:"avg_tps"`
-	SuccessRatio          float64          `json:"success_ratio"`
-	SuccessBaselineRatio  float64          `json:"success_baseline_ratio"`
-	RescuedCount5m        int64            `json:"rescued_count_5m"`
-	InterruptedRatio      float64          `json:"interrupted_ratio"`
-	EmptyOutputRatio      float64          `json:"empty_output_ratio"`
-	ClientCredits5m       string           `json:"client_credits_5m"`
-	SupplierCredits5m     string           `json:"supplier_credits_5m"`
-	WastedFailCredits5m   string           `json:"wasted_fail_credits_5m"`
-	AffectedUsers5m       int64            `json:"affected_users_5m"`
-	ModelHealthGrid       []modelHealthRow `json:"model_health_grid"`
+	CacheHitRatio         float64             `json:"cache_hit_ratio"`
+	CacheHitBaselineRatio float64             `json:"cache_hit_baseline_ratio"`
+	HasCacheData          bool                `json:"has_cache_data"`
+	HasTTFTData           bool                `json:"has_ttft_data"`
+	P50TTFTMs             int                 `json:"p50_ttft_ms"`
+	P95TTFTMs             int                 `json:"p95_ttft_ms"`
+	P95LatencyMs          int                 `json:"p95_latency_ms"`
+	AvgTPS                float64             `json:"avg_tps"`
+	SuccessRatio          float64             `json:"success_ratio"`
+	SuccessBaselineRatio  float64             `json:"success_baseline_ratio"`
+	RescuedCount5m        int64               `json:"rescued_count_5m"`
+	InterruptedRatio      float64             `json:"interrupted_ratio"`
+	EmptyOutputRatio      float64             `json:"empty_output_ratio"`
+	ClientCredits5m       string              `json:"client_credits_5m"`
+	SupplierCredits5m     string              `json:"supplier_credits_5m"`
+	WastedFailCredits5m   string              `json:"wasted_fail_credits_5m"`
+	AffectedUsers5m       int64               `json:"affected_users_5m"`
+	ModelHealthGrid       []modelHealthRow    `json:"model_health_grid"`
+	ProviderHealthGrid    []providerHealthRow `json:"provider_health_grid"`
+	Sparklines            businessSparklines  `json:"sparklines"`
 }
 
 type klineCandle struct {
@@ -68,6 +94,7 @@ type klineCandle struct {
 	SupplierCredits   string    `json:"supplier_credits"`
 	P95Ms             int       `json:"p95_ms"`
 	CacheHitRatio     float64   `json:"cache_hit_ratio"`
+	HasCacheData      bool      `json:"has_cache_data"`
 	AuthFailed        int64     `json:"auth_failed"`
 	UpstreamLimited   int64     `json:"upstream_limited"`
 	Upstream5xx       int64     `json:"upstream_5xx"`
@@ -116,10 +143,12 @@ func buildBusinessHealth(
 		if b.BucketAt.Before(now5mCut) {
 			reqBaseElig += b.Eligible
 			reqBaseSucc += b.Succeeded
-			reqBaseCacheRead += b.CacheReadTokens
-			reqBaseCacheWrite += b.CacheWriteTokens
-			reqBaseCacheTheo += b.CacheTheoreticalTokens
-			reqBaseInput += b.InputTokens
+			if b.HasCacheData() {
+				reqBaseCacheRead += b.CacheReadTokens
+				reqBaseCacheWrite += b.CacheWriteTokens
+				reqBaseCacheTheo += b.CacheTheoreticalTokens
+				reqBaseInput += b.InputTokens
+			}
 			continue
 		}
 		a := getAcc(perModel, b.ModelRef)
@@ -260,7 +289,7 @@ func buildBusinessHealth(
 			P95TTFTMs:         domain.EstimatePercentileMs(a.ttftHist, 0.95),
 			P95LatencyMs:      p95Lat,
 			CacheHitRatio:     cacheRatio,
-			HasCacheData:      a.cacheTheo > 0 || a.cacheRead > 0,
+			HasCacheData:      a.cacheTheo > 0 || a.cacheRead > 0 || a.cacheWrite > 0,
 			HasTTFTData:       histHasSamples(a.ttftHist),
 			AvgTPS:            avgTPS,
 			InterruptedRatio:  intrRatio,
@@ -324,7 +353,7 @@ func buildBusinessHealth(
 	return businessHealthSummary{
 		CacheHitRatio:         roundRatio4(calcCacheHitRatio(totCacheRead, totCacheWrite, totCacheTheo, totInput)),
 		CacheHitBaselineRatio: roundRatio4(calcCacheHitRatio(reqBaseCacheRead, reqBaseCacheWrite, reqBaseCacheTheo, reqBaseInput)),
-		HasCacheData:          totCacheTheo > 0 || totCacheRead > 0,
+		HasCacheData:          totCacheTheo > 0 || totCacheRead > 0 || totCacheWrite > 0,
 		HasTTFTData:           histHasSamples(totTTFT),
 		P50TTFTMs:             domain.EstimatePercentileMs(totTTFT, 0.50),
 		P95TTFTMs:             domain.EstimatePercentileMs(totTTFT, 0.95),
@@ -340,7 +369,267 @@ func buildBusinessHealth(
 		WastedFailCredits5m:   totFailSupUnits.FormatCredits(2),
 		AffectedUsers5m:       totAffectedUsers,
 		ModelHealthGrid:       nonNilSlice(grid),
+		ProviderHealthGrid:    []providerHealthRow{},
+		Sparklines:            emptyBusinessSparklines(),
 	}
+}
+
+func emptyBusinessSparklines() businessSparklines {
+	return businessSparklines{
+		Timestamps:   []time.Time{},
+		CacheHit:     []*float64{},
+		P95TTFTMs:    []*int{},
+		SuccessRatio: []float64{},
+		Requests:     []int64{},
+	}
+}
+
+func buildBusinessSparklines(
+	reqBuckets5m6h []domain.TrafficBucket,
+	reqBuckets35m []domain.TrafficBucket,
+	attProvBuckets35m []domain.TrafficBucket,
+	now time.Time,
+) businessSparklines {
+	res := emptyBusinessSparklines()
+
+	// Prefer 5m buckets when history extends beyond the 35m 1m window (or when 1m is empty),
+	// appending strictly newer 1m tail buckets so the rightmost point stays live without double-counting.
+	cutoff35m := now.Add(-36 * time.Minute)
+	use5m := false
+	if len(reqBuckets5m6h) > 0 {
+		if len(reqBuckets35m) == 0 {
+			use5m = true
+		} else {
+			for _, b := range reqBuckets5m6h {
+				if b.BucketAt.Before(cutoff35m) {
+					use5m = true
+					break
+				}
+			}
+		}
+	}
+
+	var source []domain.TrafficBucket
+	var slotInterval time.Duration
+	if use5m {
+		source = make([]domain.TrafficBucket, 0, len(reqBuckets5m6h)+len(reqBuckets35m))
+		var latest5m time.Time
+		slots5m := make(map[int64]struct{})
+		for _, b := range reqBuckets5m6h {
+			ts := b.BucketAt.UTC()
+			if ts.After(latest5m) {
+				latest5m = ts
+			}
+			slots5m[ts.Truncate(5*time.Minute).Unix()] = struct{}{}
+			source = append(source, b)
+		}
+		tailFrom := latest5m.Add(5 * time.Minute)
+		for _, b := range reqBuckets35m {
+			if !b.BucketAt.UTC().Before(tailFrom) {
+				slots5m[b.BucketAt.UTC().Truncate(5*time.Minute).Unix()] = struct{}{}
+				source = append(source, b)
+			}
+		}
+		if len(slots5m) > 24 {
+			slotInterval = 15 * time.Minute
+		} else {
+			slotInterval = 5 * time.Minute
+		}
+	} else if len(reqBuckets35m) > 0 {
+		source = reqBuckets35m
+		slotInterval = time.Minute
+	} else if len(attProvBuckets35m) > 0 {
+		source = attProvBuckets35m
+		slotInterval = time.Minute
+	} else {
+		return res
+	}
+
+	bySlot := make(map[int64]*domain.TrafficBucket)
+	for _, b := range source {
+		slotTS := b.BucketAt.UTC().Truncate(slotInterval)
+		slotKey := slotTS.Unix()
+		dst := bySlot[slotKey]
+		if dst == nil {
+			cp := b
+			cp.BucketAt = slotTS
+			if len(b.TTFTHistogram) > 0 {
+				cp.TTFTHistogram = append([]int64(nil), b.TTFTHistogram...)
+			}
+			if len(b.LatencyHistogram) > 0 {
+				cp.LatencyHistogram = append([]int64(nil), b.LatencyHistogram...)
+			}
+			bySlot[slotKey] = &cp
+		} else {
+			mergeTrafficBucketInto(dst, b)
+		}
+	}
+
+	slotList := make([]*domain.TrafficBucket, 0, len(bySlot))
+	for _, agg := range bySlot {
+		if agg.Eligible <= 0 {
+			continue
+		}
+		slotList = append(slotList, agg)
+	}
+	sort.Slice(slotList, func(i, j int) bool {
+		return slotList[i].BucketAt.Before(slotList[j].BucketAt)
+	})
+	if len(slotList) > 24 {
+		slotList = slotList[len(slotList)-24:]
+	}
+
+	res.Timestamps = make([]time.Time, 0, len(slotList))
+	res.CacheHit = make([]*float64, 0, len(slotList))
+	res.P95TTFTMs = make([]*int, 0, len(slotList))
+	res.SuccessRatio = make([]float64, 0, len(slotList))
+	res.Requests = make([]int64, 0, len(slotList))
+
+	for _, agg := range slotList {
+		res.Timestamps = append(res.Timestamps, agg.BucketAt.UTC())
+		if agg.HasCacheData() {
+			v := finiteFloat(roundRatio4(agg.CacheHitRatio()))
+			res.CacheHit = append(res.CacheHit, &v)
+		} else {
+			res.CacheHit = append(res.CacheHit, nil)
+		}
+		if histHasSamples(agg.TTFTHistogram) {
+			v := domain.EstimatePercentileMs(agg.TTFTHistogram, 0.95)
+			res.P95TTFTMs = append(res.P95TTFTMs, &v)
+		} else {
+			res.P95TTFTMs = append(res.P95TTFTMs, nil)
+		}
+		succRatio := finiteFloat(roundRatio4(float64(agg.Succeeded) / float64(agg.Eligible)))
+		res.SuccessRatio = append(res.SuccessRatio, succRatio)
+		res.Requests = append(res.Requests, agg.Eligible)
+	}
+	return res
+}
+
+func buildProviderHealthGrid(
+	attProvBuckets35m []domain.TrafficBucket,
+	activePhenomena []domain.Phenomenon,
+	provNames map[string]string,
+	provMeta map[string]domain.SupplyKeyState,
+	provDir map[string]domain.SupplyProvider,
+	now5mCut time.Time,
+) []providerHealthRow {
+	type provAcc struct {
+		eligible, succeeded, failed, rescued int64
+		affectedUsers                        int64
+		supUnits                             domain.Units
+		latHist                              []int64
+	}
+	perProv := make(map[string]*provAcc)
+	getAcc := func(ref string) *provAcc {
+		a := perProv[ref]
+		if a == nil {
+			a = &provAcc{supUnits: domain.ZeroUnits}
+			perProv[ref] = a
+		}
+		return a
+	}
+
+	for _, b := range attProvBuckets35m {
+		if b.BucketAt.Before(now5mCut) || b.ProviderRef == "" {
+			continue
+		}
+		a := getAcc(b.ProviderRef)
+		a.eligible += b.Eligible
+		a.succeeded += b.Succeeded
+		a.failed += b.Failed
+		a.rescued += b.Rescued
+		if b.AffectedUsers > a.affectedUsers {
+			a.affectedUsers = b.AffectedUsers
+		}
+		a.supUnits = domain.AddUnits(a.supUnits, b.SupplierCostUnits)
+		a.latHist = mergeLatencyHist(a.latHist, b.LatencyHistogram)
+	}
+
+	issueCountByProv := make(map[string]int)
+	for _, p := range activePhenomena {
+		if p.Lifecycle == domain.LifecycleResolved {
+			continue
+		}
+		ref := p.ProviderRef
+		if ref == "" && p.EntityKind == "provider" {
+			ref = p.EntityRef
+		}
+		if ref == "" {
+			continue
+		}
+		issueCountByProv[ref]++
+		if _, exists := perProv[ref]; !exists {
+			getAcc(ref)
+		}
+	}
+
+	grid := make([]providerHealthRow, 0, len(perProv))
+	for ref, a := range perProv {
+		succRatio := 0.0
+		if a.eligible > 0 {
+			succRatio = roundRatio4(float64(a.succeeded) / float64(a.eligible))
+		}
+		p95Lat := domain.EstimatePercentileMs(a.latHist, 0.95)
+		issues := issueCountByProv[ref]
+		meta := provMeta[ref]
+		keyState := formatProviderKeyState(ref, provMeta, provDir)
+
+		isSuppressedOrPaused := strings.HasPrefix(keyState, "suppressed:") || keyState == "balance_paused"
+		status := "healthy"
+		if (a.eligible >= 10 && succRatio < 0.85) || isSuppressedOrPaused {
+			status = "critical"
+		} else if issues > 0 || (a.eligible >= 10 && succRatio < 0.97) || p95Lat >= 15000 || keyState == "disabled" {
+			status = "degraded"
+		}
+
+		grid = append(grid, providerHealthRow{
+			ProviderRef:      ref,
+			ProviderName:     resolveProviderName(ref, provNames),
+			Eligible:         a.eligible,
+			Failed:           a.failed,
+			SuccessRatio:     succRatio,
+			Rescued:          a.rescued,
+			P95LatencyMs:     p95Lat,
+			SupplierCredits:  a.supUnits.FormatCredits(2),
+			ActiveIssueCount: issues,
+			AffectedUsers:    a.affectedUsers,
+			ActiveKeyState:   keyState,
+			BalanceDisplay:   formatBalanceDisplay(meta),
+			Status:           status,
+		})
+	}
+
+	statusRank := func(st string) int {
+		switch st {
+		case "critical":
+			return 2
+		case "degraded":
+			return 1
+		default:
+			return 0
+		}
+	}
+	sort.Slice(grid, func(i, j int) bool {
+		if ri, rj := statusRank(grid[i].Status), statusRank(grid[j].Status); ri != rj {
+			return ri > rj
+		}
+		if grid[i].ActiveIssueCount != grid[j].ActiveIssueCount {
+			return grid[i].ActiveIssueCount > grid[j].ActiveIssueCount
+		}
+		hi, hj := grid[i].Eligible > 0, grid[j].Eligible > 0
+		if hi != hj {
+			return hi
+		}
+		if hi && grid[i].SuccessRatio != grid[j].SuccessRatio {
+			return grid[i].SuccessRatio < grid[j].SuccessRatio
+		}
+		if grid[i].Eligible != grid[j].Eligible {
+			return grid[i].Eligible > grid[j].Eligible
+		}
+		return grid[i].ProviderRef < grid[j].ProviderRef
+	})
+	return nonNilSlice(grid)
 }
 
 func classifyPrevalence(p domain.Phenomenon) (level string, score float64, impactDomain string) {
@@ -669,6 +958,7 @@ func buildKlineCandles(
 		}
 
 		var val float64
+		recordVal := true
 		switch metric {
 		case "failure":
 			val = roundRatio4(sp.b.FailureRatio())
@@ -684,23 +974,29 @@ func buildKlineCandles(
 			}
 			val = float64(p95)
 		case "cache":
-			val = roundRatio4(sp.b.CacheHitRatio())
+			if !sp.b.HasCacheData() {
+				recordVal = false
+			} else {
+				val = roundRatio4(sp.b.CacheHitRatio())
+			}
 		}
 
-		if !ca.hasVal {
-			ca.hasVal = true
-			ca.open = val
-			ca.high = val
-			ca.low = val
-			ca.close = val
-		} else {
-			if val > ca.high {
+		if recordVal {
+			if !ca.hasVal {
+				ca.hasVal = true
+				ca.open = val
 				ca.high = val
-			}
-			if val < ca.low {
 				ca.low = val
+				ca.close = val
+			} else {
+				if val > ca.high {
+					ca.high = val
+				}
+				if val < ca.low {
+					ca.low = val
+				}
+				ca.close = val
 			}
-			ca.close = val
 		}
 		mergeTrafficBucketInto(&ca.agg, sp.b)
 	}
@@ -715,6 +1011,7 @@ func buildKlineCandles(
 		emptyOut := ca.agg.EmptyOutput
 		p95Ms := domain.EstimatePercentileMs(ca.agg.LatencyHistogram, 0.95)
 		cacheHit := ca.agg.CacheHitRatio()
+		candleHasCache := ca.agg.HasCacheData()
 
 		if sb != nil {
 			if rescued == 0 && sb.Rescued > 0 {
@@ -733,12 +1030,17 @@ func buildKlineCandles(
 			if p95Ms == 0 {
 				p95Ms = domain.EstimatePercentileMs(sb.LatencyHistogram, 0.95)
 			}
-			if cacheHit == 0 && (sb.CacheTheoreticalTokens > 0 || sb.CacheReadTokens > 0) {
+			if !candleHasCache && sb.HasCacheData() {
 				cacheHit = sb.CacheHitRatio()
+				candleHasCache = true
 			}
 		}
 		if p95Ms == 0 {
 			p95Ms = domain.EstimatePercentileMs(ca.agg.TTFTHistogram, 0.95)
+		}
+		if metric == "cache" && !ca.hasVal && candleHasCache {
+			v := finiteFloat(roundRatio4(cacheHit))
+			ca.open, ca.high, ca.low, ca.close = v, v, v, v
 		}
 
 		out = append(out, klineCandle{
@@ -754,6 +1056,7 @@ func buildKlineCandles(
 			SupplierCredits:   supUnits.FormatCredits(2),
 			P95Ms:             p95Ms,
 			CacheHitRatio:     finiteFloat(roundRatio4(cacheHit)),
+			HasCacheData:      candleHasCache,
 			AuthFailed:        ca.agg.AuthFailed,
 			UpstreamLimited:   ca.agg.UpstreamLimited,
 			Upstream5xx:       ca.agg.Upstream5xx,
@@ -860,7 +1163,7 @@ func histHasSamples(hist []int64) bool {
 
 func bucketsHaveCacheData(buckets []domain.TrafficBucket) bool {
 	for _, b := range buckets {
-		if b.CacheTheoreticalTokens > 0 || b.CacheReadTokens > 0 {
+		if b.HasCacheData() {
 			return true
 		}
 	}
@@ -873,7 +1176,13 @@ func computeKlineBaseline(candles []klineCandle, metric string) float64 {
 	}
 	vals := make([]float64, 0, len(candles))
 	for _, c := range candles {
+		if metric == "cache" && !c.HasCacheData {
+			continue
+		}
 		vals = append(vals, finiteFloat(c.Close))
+	}
+	if len(vals) == 0 {
+		return 0
 	}
 	sort.Float64s(vals)
 	mid := len(vals) / 2
