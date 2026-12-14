@@ -1,0 +1,32 @@
+# Binaries & build outputs
+/bin/
+/dist/
+gatepulse
+*.exe
+*.out
+*.test
+coverage.out
+
+# Local data & secrets
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-*
+.env
+.env.local
+config.local.yaml
+
+# Frontend
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+internal/server/webdist/assets/
+internal/server/webdist/index.html
+!internal/server/webdist/.gitkeep
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,30 @@
+services:
+  gatepulse:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: gatepulse:latest
+    container_name: gatepulse
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - GATEPULSE_GATEWAY_TYPE=${GATEPULSE_GATEWAY_TYPE:-demo}
+      - GATEPULSE_GATEWAY_DSN=${GATEPULSE_GATEWAY_DSN:-}
+      - GATEPULSE_ADMIN_USERNAME=${GATEPULSE_ADMIN_USERNAME:-admin}
+      - GATEPULSE_ADMIN_PASSWORD=${GATEPULSE_ADMIN_PASSWORD:-change-me-now}
+      - GATEPULSE_SESSION_SECRET=${GATEPULSE_SESSION_SECRET:-replace-with-32-byte-random-secret}
+      - GATEPULSE_STORAGE_DRIVER=sqlite
+      - GATEPULSE_STORAGE_DSN=/data/gatepulse.db
+    volumes:
+      - gatepulse_data:/data
+      # Optionally mount a custom YAML config:
+      # - ../../config.local.yaml:/etc/gatepulse/config.yaml:ro
+    healthcheck:
+      test: ["CMD", "/app/gatepulse", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  gatepulse_data:

@@ -1,0 +1,105 @@
+# GatePulse configuration example
+# Copy to config.local.yaml and fill secrets via environment variables.
+
+server:
+  listen_addr: ":8080"
+  public_base_url: "http://localhost:8080"
+  read_timeout: 15s
+  write_timeout: 30s
+
+storage:
+  # Default zero-dependency SQLite for Docker Compose; switch to "postgres" in K8s/HA.
+  driver: sqlite
+  dsn: "./data/gatepulse.db"
+  retention_days: 30
+
+auth:
+  # local: built-in admin login cookie | header: behind Cloudflare Access/OIDC proxy | none: dev only
+  mode: local
+  admin_username: "admin"
+  admin_password: "${GATEPULSE_ADMIN_PASSWORD}"
+  session_secret: "${GATEPULSE_SESSION_SECRET}"
+  header_user: "Cf-Access-Authenticated-User-Email"
+  cookie_secure: false
+
+engine:
+  poll_interval: 60s
+  window_minutes: 5
+
+gateway:
+  # Set to "cchp" in production, or "demo" to preview with realistic synthetic telemetry.
+  type: demo
+  dsn: "${GATEPULSE_GATEWAY_DSN}"
+  schema: "pulse_read"
+  statement_timeout: 3s
+  max_conns: 2
+
+# Optional enhancement for deployments with VictoriaMetrics / Prometheus
+metrics:
+  enabled: false
+  type: victoriametrics
+  url: "http://vmsingle-vmsingle.observability.svc:8428"
+  timeout: 5s
+
+# Optional enhancement for deployments with Loki (queried only on anomaly trigger)
+logs:
+  enabled: false
+  type: loki
+  url: "https://loki.observability.svc.cluster.local:3100"
+  ca_file: ""
+  namespace: "cchp-prod"
+  service_name: "gateway"
+  timeout: 8s
+
+public_status:
+  enabled: true
+  site_title: "Model Status"
+  site_subtitle: "基于真实网关流量计算的实时模型可用性（零探针成本）"
+  cache_ttl: 15s
+  rate_limit_rps: 5
+  rate_limit_burst: 20
+  publish_mode: "auto_guarded" # auto_guarded | manual_only
+  degrade_min_users: 3
+  degrade_min_error_ratio: 0.15
+  outage_min_error_ratio: 0.50
+  degrade_hold_consecutive: 2
+  recover_hold_consecutive: 3
+
+# Optional on-demand LLM explanation (never called in background polling).
+# Supports cross-provider fallback_models and automatic same-family avoidance
+# (e.g., when explaining a glm-* incident, GatePulse automatically prefers kimi-k2.5 first).
+llm:
+  enabled: false
+  base_url: "https://ccx.autobits.cc/v1"
+  api_key: "${GATEPULSE_LLM_API_KEY}"
+  model: "glm-5-turbo"
+  fallback_models:
+    - "kimi-k2.5"
+    - "kimi-k2-turbo-preview"
+    - "MiniMax-M2.5-highspeed"
+  daily_token_budget: 200000
+  max_tokens: 1600
+  timeout: 25s
+
+notify:
+  cooldown_minutes: 30
+  min_affected_users: 3
+  telegram:
+    enabled: false
+    bot_token: "${GATEPULSE_TELEGRAM_BOT_TOKEN}"
+    chat_id: ""
+  webhook:
+    enabled: false
+    url: ""
+    bearer_token: ""
+  # Native SreNautix generic-webhook bridge (zero changes required to SreNautix)
+  srenautix:
+    enabled: false
+    webhook_url: ""
+    bearer_token: "${GATEPULSE_SRENAUTIX_TOKEN}"
+    cluster_id: "cchp"
+    console_url: "https://srenautix-cchp-k8s.autobits.cc"
+
+links:
+  srenautix_url: ""
+  grafana_url: ""

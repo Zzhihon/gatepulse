@@ -1,0 +1,44 @@
+# Production-isolated deployment: two containers from the exact same single binary.
+# - gatepulse-internal: holds gateway/private DB/LLM/webhook secrets, serves admin console (:8080)
+#   and atomically writes sanitized PublicSnapshot JSON into /shared-public/status.json.
+# - gatepulse-public: ZERO secrets, ZERO DB access, mounts /shared-public READ-ONLY, serves /status (:8081).
+
+services:
+  gatepulse-internal:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: gatepulse:latest
+    container_name: gatepulse-internal
+    restart: unless-stopped
+    command:
+      - "--role=internal"
+      - "--config=/etc/gatepulse/config.yaml"
+      - "--public-snapshot=/shared-public/status.json"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ../../config.local.yaml:/etc/gatepulse/config.yaml:ro
+      - gatepulse_private_data:/data
+      - gatepulse_public_snapshot:/shared-public
+
+  gatepulse-public:
+    image: gatepulse:latest
+    container_name: gatepulse-public
+    restart: unless-stopped
+    command:
+      - "--role=public"
+      - "--public-snapshot=/shared-public/status.json"
+    environment:
+      - GATEPULSE_LISTEN_ADDR=:8081
+    ports:
+      - "8081:8081"
+    volumes:
+      - gatepulse_public_snapshot:/shared-public:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  gatepulse_private_data:
+  gatepulse_public_snapshot:
