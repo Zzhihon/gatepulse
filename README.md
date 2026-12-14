@@ -40,6 +40,13 @@ make build
 2. 复制 `config.example.yaml` 为 `config.local.yaml`，设置 `gateway.type: cchp` 与指向只读副本（如 `cchp-postgres-ro`）的 `gatepulse_reader` DSN。
 3. 可选开启 `metrics`（VictoriaMetrics/Prometheus）与 `logs`（Loki）补齐代理出口失败归因；可选开启 `notify.srenautix` 无缝推给 SreNautix `generic-webhook`。
 
+## 开发调试与版本发布策略
+
+- **本地热更新连线上真实数据（50ms）**：运行 `make dev-live`（[scripts/dev-live.sh](scripts/dev-live.sh)）即可通过只读隧道代理线上 API，在本地 Vite 实时调优界面，无需反复构建镜像。
+- **双轨版本号管理**：
+  - **日常持续发布**：直接推送 `main` 分支，CI 走单架构 `linux/amd64` 极速通道产出 `ghcr.io/zzhihon/gatepulse:sha-<short7>@sha256:<digest>` 滚动上线，**不创建新 Git Tag、不递增 SemVer 版本号**。
+  - **正式里程碑发版**：仅在阶段功能稳定并准备发布多架构镜像（`linux/amd64,linux/arm64`）与 Release Notes 时手动打 SemVer Tag（如 `v0.3.1`、`v0.4.0`）。
+
 ## Docker Compose 部署
 
 - 单容器快速启动：`docker compose -f deploy/docker/docker-compose.yml up -d`
