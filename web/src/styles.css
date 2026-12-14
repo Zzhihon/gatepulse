@@ -1813,7 +1813,7 @@ button {
 /* Compact 2-Column Investigation Workspace (Level 2) */
 .trend-workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1.52fr) minmax(350px, 1fr);
+  grid-template-columns: minmax(0, 1.68fr) minmax(340px, 0.94fr);
   gap: 14px;
   align-items: start;
 }
@@ -1824,6 +1824,13 @@ button {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+@media (min-width: 1161px) {
+  .trend-right-col {
+    position: sticky;
+    top: 68px;
+  }
 }
 
 /* Level-2 Right-Column Companion Diagnostic Cards */
@@ -2761,13 +2768,13 @@ button {
 }
 
 .sessions-table-scroll {
-  max-height: 390px;
+  max-height: clamp(560px, 72vh, 880px);
   overflow-y: auto;
   overflow-x: auto;
 }
 
 .sessions-table-scroll.is-compact {
-  max-height: 460px;
+  max-height: clamp(640px, 76vh, 960px);
 }
 
 .sessions-panel.is-compact .sessions-head {
