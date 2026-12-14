@@ -82,7 +82,13 @@ CREATE TABLE IF NOT EXISTS telemetry_1m (
 	output_tokens BIGINT NOT NULL DEFAULT 0,
 	client_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
 	supplier_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
+	failed_supplier_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
 	unknown_cost_count BIGINT NOT NULL DEFAULT 0,
+	cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+	cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+	cache_theoretical_tokens BIGINT NOT NULL DEFAULT 0,
+	tps_milli_sum BIGINT NOT NULL DEFAULT 0,
+	tps_count BIGINT NOT NULL DEFAULT 0,
 	ttft_hist_json TEXT NOT NULL DEFAULT '[]',
 	latency_hist_json TEXT NOT NULL DEFAULT '[]',
 	PRIMARY KEY (source_id, grain, org_ref, model_ref, provider_ref, key_ref, ts)
@@ -124,7 +130,13 @@ CREATE TABLE IF NOT EXISTS telemetry_5m (
 	output_tokens BIGINT NOT NULL DEFAULT 0,
 	client_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
 	supplier_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
+	failed_supplier_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
 	unknown_cost_count BIGINT NOT NULL DEFAULT 0,
+	cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+	cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+	cache_theoretical_tokens BIGINT NOT NULL DEFAULT 0,
+	tps_milli_sum BIGINT NOT NULL DEFAULT 0,
+	tps_count BIGINT NOT NULL DEFAULT 0,
 	ttft_hist_json TEXT NOT NULL DEFAULT '[]',
 	latency_hist_json TEXT NOT NULL DEFAULT '[]',
 	PRIMARY KEY (source_id, grain, org_ref, model_ref, provider_ref, key_ref, ts)
@@ -279,8 +291,31 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, pgSchemaSQL); err != nil {
 		return fmt.Errorf("apply postgres schema: %w", err)
 	}
-	_, err := s.db.ExecContext(ctx,
+	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO schema_migrations(version, applied_at) VALUES (1, $1) ON CONFLICT DO NOTHING`,
+		time.Now().UTC().Unix(),
+	); err != nil {
+		return err
+	}
+	const pgAlterSQL = `
+ALTER TABLE telemetry_1m ADD COLUMN IF NOT EXISTS failed_supplier_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_1m ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_1m ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_1m ADD COLUMN IF NOT EXISTS cache_theoretical_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_1m ADD COLUMN IF NOT EXISTS tps_milli_sum BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_1m ADD COLUMN IF NOT EXISTS tps_count BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_5m ADD COLUMN IF NOT EXISTS failed_supplier_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_5m ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_5m ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_5m ADD COLUMN IF NOT EXISTS cache_theoretical_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_5m ADD COLUMN IF NOT EXISTS tps_milli_sum BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE telemetry_5m ADD COLUMN IF NOT EXISTS tps_count BIGINT NOT NULL DEFAULT 0;
+`
+	if _, err := s.db.ExecContext(ctx, pgAlterSQL); err != nil {
+		return fmt.Errorf("apply postgres additive traffic migration: %w", err)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO schema_migrations(version, applied_at) VALUES (2, $1) ON CONFLICT DO NOTHING`,
 		time.Now().UTC().Unix(),
 	)
 	return err
@@ -304,7 +339,8 @@ func (s *Store) upsertTraffic(ctx context.Context, table string, buckets []domai
 			auth_failed, payment_failed, upstream_limited, local_supply_limited, local_caller_limited,
 			upstream_5xx, transport_failed, timed_out, interrupted, empty_output, fallback_count,
 			attempt_fault_reqs, rescued, exhausted,
-			input_tokens, output_tokens, client_cost_units, supplier_cost_units, unknown_cost_count,
+			input_tokens, output_tokens, client_cost_units, supplier_cost_units, failed_supplier_cost_units, unknown_cost_count,
+			cache_read_tokens, cache_write_tokens, cache_theoretical_tokens, tps_milli_sum, tps_count,
 			ttft_hist_json, latency_hist_json
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,$7,$8,
@@ -313,8 +349,9 @@ func (s *Store) upsertTraffic(ctx context.Context, table string, buckets []domai
 			$17,$18,$19,$20,$21,
 			$22,$23,$24,$25,$26,$27,
 			$28,$29,$30,
-			$31,$32,$33,$34,$35,
-			$36,$37
+			$31,$32,$33,$34,$35,$36,
+			$37,$38,$39,$40,$41,
+			$42,$43
 		)
 		ON CONFLICT (source_id, grain, org_ref, model_ref, provider_ref, key_ref, ts) DO UPDATE SET
 			revision = %s.revision + 1,
@@ -344,7 +381,13 @@ func (s *Store) upsertTraffic(ctx context.Context, table string, buckets []domai
 			output_tokens = EXCLUDED.output_tokens,
 			client_cost_units = EXCLUDED.client_cost_units,
 			supplier_cost_units = EXCLUDED.supplier_cost_units,
+			failed_supplier_cost_units = EXCLUDED.failed_supplier_cost_units,
 			unknown_cost_count = EXCLUDED.unknown_cost_count,
+			cache_read_tokens = EXCLUDED.cache_read_tokens,
+			cache_write_tokens = EXCLUDED.cache_write_tokens,
+			cache_theoretical_tokens = EXCLUDED.cache_theoretical_tokens,
+			tps_milli_sum = EXCLUDED.tps_milli_sum,
+			tps_count = EXCLUDED.tps_count,
 			ttft_hist_json = EXCLUDED.ttft_hist_json,
 			latency_hist_json = EXCLUDED.latency_hist_json
 	`, table, table)
@@ -360,6 +403,10 @@ func (s *Store) upsertTraffic(ctx context.Context, table string, buckets []domai
 		if supU == "" {
 			supU = "0"
 		}
+		failSupU := string(b.FailedSupplierCostUnits)
+		if failSupU == "" {
+			failSupU = "0"
+		}
 		rev := b.Revision
 		if rev < 1 {
 			rev = 1
@@ -372,7 +419,8 @@ func (s *Store) upsertTraffic(ctx context.Context, table string, buckets []domai
 			b.AuthFailed, b.PaymentFailed, b.UpstreamLimited, b.LocalSupplyLimited, b.LocalCallerLimited,
 			b.Upstream5xx, b.TransportFailed, b.TimedOut, b.Interrupted, b.EmptyOutput, b.FallbackCount,
 			b.AttemptFaultRequests, b.Rescued, b.Exhausted,
-			b.InputTokens, b.OutputTokens, clientU, supU, b.UnknownCostCount,
+			b.InputTokens, b.OutputTokens, clientU, supU, failSupU, b.UnknownCostCount,
+			b.CacheReadTokens, b.CacheWriteTokens, b.CacheTheoreticalTokens, b.TPSMilliSum, b.TPSCount,
 			string(ttftJSON), string(latJSON),
 		); err != nil {
 			return err
@@ -390,7 +438,8 @@ func (s *Store) listTraffic(ctx context.Context, table, sourceID string, grain d
 			auth_failed, payment_failed, upstream_limited, local_supply_limited, local_caller_limited,
 			upstream_5xx, transport_failed, timed_out, interrupted, empty_output, fallback_count,
 			attempt_fault_reqs, rescued, exhausted,
-			input_tokens, output_tokens, client_cost_units::text, supplier_cost_units::text, unknown_cost_count,
+			input_tokens, output_tokens, client_cost_units::text, supplier_cost_units::text, failed_supplier_cost_units::text, unknown_cost_count,
+			cache_read_tokens, cache_write_tokens, cache_theoretical_tokens, tps_milli_sum, tps_count,
 			ttft_hist_json, latency_hist_json
 		FROM %s
 		WHERE source_id = $1 AND grain = $2 AND ts >= $3 AND ts < $4
@@ -405,7 +454,7 @@ func (s *Store) listTraffic(ctx context.Context, table, sourceID string, grain d
 	var out []domain.TrafficBucket
 	for rows.Next() {
 		var b domain.TrafficBucket
-		var grainStr, clientU, supU, ttftJSON, latJSON string
+		var grainStr, clientU, supU, failSupU, ttftJSON, latJSON string
 		var ts int64
 		if err := rows.Scan(
 			&b.SourceID, &grainStr, &b.OrgRef, &b.ModelRef, &b.ProviderRef, &b.KeyRef, &ts, &b.Revision,
@@ -414,7 +463,8 @@ func (s *Store) listTraffic(ctx context.Context, table, sourceID string, grain d
 			&b.AuthFailed, &b.PaymentFailed, &b.UpstreamLimited, &b.LocalSupplyLimited, &b.LocalCallerLimited,
 			&b.Upstream5xx, &b.TransportFailed, &b.TimedOut, &b.Interrupted, &b.EmptyOutput, &b.FallbackCount,
 			&b.AttemptFaultRequests, &b.Rescued, &b.Exhausted,
-			&b.InputTokens, &b.OutputTokens, &clientU, &supU, &b.UnknownCostCount,
+			&b.InputTokens, &b.OutputTokens, &clientU, &supU, &failSupU, &b.UnknownCostCount,
+			&b.CacheReadTokens, &b.CacheWriteTokens, &b.CacheTheoreticalTokens, &b.TPSMilliSum, &b.TPSCount,
 			&ttftJSON, &latJSON,
 		); err != nil {
 			return nil, err
@@ -423,6 +473,7 @@ func (s *Store) listTraffic(ctx context.Context, table, sourceID string, grain d
 		b.BucketAt = time.Unix(ts, 0).UTC()
 		b.ClientCostUnits, _ = domain.ParseUnits(clientU)
 		b.SupplierCostUnits, _ = domain.ParseUnits(supU)
+		b.FailedSupplierCostUnits, _ = domain.ParseUnits(failSupU)
 		_ = json.Unmarshal([]byte(ttftJSON), &b.TTFTHistogram)
 		_ = json.Unmarshal([]byte(latJSON), &b.LatencyHistogram)
 		out = append(out, b)

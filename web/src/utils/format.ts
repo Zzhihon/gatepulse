@@ -1,0 +1,292 @@
+import type {
+  KlineCandle,
+  KlineMetric,
+  KlineRange,
+  Phenomenon,
+} from '../types/api';
+
+const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const LEGACY_PREFIX_RE = /^\[(?:穿透\s*\d+\s*人|容灾救回[^\]]*|已救回[^\]]*|单用户[^\]]*|供给[^\]]*)\]\s*/;
+
+export function isRawUUID(val?: string): boolean {
+  if (!val) return false;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim());
+}
+
+export function sanitizeText(raw?: string, providerName?: string): string {
+  if (!raw) return '';
+  let out = raw.replace(LEGACY_PREFIX_RE, '').trim();
+  if (providerName && !isRawUUID(providerName)) {
+    out = out.replace(UUID_RE, providerName);
+  } else {
+    out = out.replace(UUID_RE, (m) => `渠道(${m.slice(0, 6)})`);
+  }
+  return out;
+}
+
+export function formatPct(ratio: number, digits = 1): string {
+  if (!Number.isFinite(ratio)) return '0.0%';
+  return `${(ratio * 100).toFixed(digits)}%`;
+}
+
+export function formatSignedPP(deltaRatio: number, digits = 1): string {
+  if (!Number.isFinite(deltaRatio)) return '0.0pp';
+  const pp = deltaRatio * 100;
+  const sign = pp > 0 ? '+' : '';
+  return `${sign}${pp.toFixed(digits)}pp`;
+}
+
+export function formatLatencyMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '—';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+  return `${Math.round(ms)}ms`;
+}
+
+export function formatDurationSec(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 60) return '刚刚出现';
+  const mins = Math.floor(seconds / 60);
+  if (mins < 60) return `持续 ${mins} 分钟`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  if (hrs < 24) return remMin > 0 ? `持续 ${hrs} 小时 ${remMin} 分` : `持续 ${hrs} 小时`;
+  const days = Math.floor(hrs / 24);
+  const remHr = hrs % 24;
+  return remHr > 0 ? `持续 ${days} 天 ${remHr} 小时` : `持续 ${days} 天`;
+}
+
+export function formatClock(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+export function formatShortTime(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+}
+
+export function formatBucketLabel(iso: string, range: KlineRange): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (range === '7d') {
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:00`;
+  }
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatBucketWindow(iso: string, intervalSec: number, range: KlineRange): string {
+  const start = new Date(iso);
+  if (Number.isNaN(start.getTime())) return '—';
+  const end = new Date(start.getTime() + Math.max(60, intervalSec || 300) * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const fmtHM = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (range === '7d') {
+    return `${pad(start.getMonth() + 1)}-${pad(start.getDate())} ${fmtHM(start)} – ${fmtHM(end)}`;
+  }
+  return `${fmtHM(start)} – ${fmtHM(end)}`;
+}
+
+export function formatMetricValue(val: number, metric: KlineMetric): string {
+  if (!Number.isFinite(val)) return '—';
+  if (metric === 'latency') return formatLatencyMs(val);
+  return formatPct(val, 1);
+}
+
+export function formatCredits(raw?: string): string {
+  if (!raw || raw.trim() === '') return '0.00';
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return raw;
+  return n >= 100 ? n.toFixed(1) : n.toFixed(2);
+}
+
+export function parseCredits(raw?: string): number {
+  if (!raw) return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+
+export function resolveIssueProviderName(p: Phenomenon): string {
+  if (p.provider_name && !isRawUUID(p.provider_name)) return p.provider_name;
+  if (p.provider_ref && !isRawUUID(p.provider_ref)) return p.provider_ref;
+  if (p.entity_display && p.entity_display.includes('@')) {
+    const parts = p.entity_display.split('@');
+    const cand = parts[1]?.trim();
+    if (cand && !isRawUUID(cand)) return cand;
+  }
+  return p.provider_ref ? `渠道(${p.provider_ref.slice(0, 6)})` : '平台全通道';
+}
+
+export function displayIssueTitle(p: Phenomenon): string {
+  const prov = resolveIssueProviderName(p);
+  if (p.model_ref && p.provider_ref) {
+    return `${p.model_ref} @ ${prov}`;
+  }
+  if (p.model_ref) return p.model_ref;
+  if (p.provider_ref) return prov;
+  const cleaned = sanitizeText(p.entity_display, prov);
+  return cleaned || sanitizeText(p.headline, prov) || '未知异常';
+}
+
+export function displayIssueSubtitle(p: Phenomenon): string {
+  const prov = resolveIssueProviderName(p);
+  const head = sanitizeText(p.headline, prov);
+  const title = displayIssueTitle(p);
+  if (head && head !== title) return head;
+  const sum = sanitizeText(p.summary, prov);
+  if (sum) return sum;
+  return causeLabel(p.cause);
+}
+
+export function prevalenceInfo(level?: string): { label: string; cls: 'crit' | 'warn' | 'cobalt' | 'neutral' } {
+  switch (level) {
+    case 'widespread':
+      return { label: '普遍', cls: 'crit' };
+    case 'frequent':
+      return { label: '较常见', cls: 'warn' };
+    case 'localized':
+      return { label: '局部', cls: 'cobalt' };
+    case 'isolated':
+      return { label: '个别', cls: 'neutral' };
+    default:
+      return { label: '观察中', cls: 'neutral' };
+  }
+}
+
+export function impactDomainLabel(domain?: string): string {
+  switch (domain) {
+    case 'cache':
+      return '缓存成本';
+    case 'latency':
+      return '响应时延';
+    case 'quota':
+      return '配额限流';
+    case 'cost':
+      return '供给成本';
+    case 'auth':
+      return '鉴权异常';
+    case 'experience':
+    default:
+      return '用户体验';
+  }
+}
+
+export function causeLabel(cause?: string): string {
+  switch (cause) {
+    case 'confirmed_quota_exhaustion':
+      return '订阅额度已打满';
+    case 'confirmed_balance_paused':
+      return '上游余额暂停';
+    case 'confirmed_zero_balance':
+      return '预付余额归零';
+    case 'confirmed_local_supply_credit_limit':
+      return '渠道信用额度触顶';
+    case 'local_supply_capacity_limit':
+    case 'confirmed_local_supply_capacity_limit':
+      return '渠道并发容量触顶';
+    case 'suspected_subscription_exhaustion':
+      return '疑似订阅打满';
+    case 'possible_quota_pressure':
+      return '额度压力抬头';
+    case 'model_supply_incident':
+      return '模型级供给波动';
+    case 'provider_outage':
+      return '上游服务波动';
+    case 'proxy_egress_failure':
+      return '出口链路异常';
+    case 'upstream_auth_failure':
+      return '上游鉴权失效';
+    case 'latency_or_stream_degradation':
+      return '时延或断流恶化';
+    case 'caller_quota_or_billing':
+      return '调用方限额或余额不足';
+    case 'single_user_loop':
+      return '单用户高频重试';
+    default:
+      return '运行波动';
+  }
+}
+
+export function keyStateInfo(raw?: string): { label: string; cls: 'ok' | 'warn' | 'crit' | 'neutral' } {
+  if (!raw) return { label: '未知', cls: 'neutral' };
+  const s = raw.trim().toLowerCase();
+  if (s === 'active' || s === 'healthy' || s === 'normal' || s === 'ok') {
+    return { label: '正常服役', cls: 'ok' };
+  }
+  if (s.includes('balance_paused') || s.includes('zero_balance') || s.includes('balance')) {
+    return { label: '余额暂停', cls: 'crit' };
+  }
+  if (s.includes('suppressed') || s.includes('cooldown')) {
+    return { label: '自动抑制', cls: 'crit' };
+  }
+  if (s.includes('auth') || s.includes('invalid') || s.includes('401') || s.includes('403')) {
+    return { label: '鉴权失效', cls: 'crit' };
+  }
+  if (s.includes('limit') || s.includes('429') || s.includes('quota')) {
+    return { label: '周期限流', cls: 'warn' };
+  }
+  if (s.includes('degraded') || s.includes('warn') || s.includes('5xx')) {
+    return { label: '上游波动', cls: 'warn' };
+  }
+  if (/^[a-z0-9_:-]+$/.test(s)) {
+    return { label: '状态异常', cls: 'warn' };
+  }
+  return { label: raw, cls: 'neutral' };
+}
+
+export function modelStatusInfo(status?: string): { label: string; cls: 'ok' | 'warn' | 'crit' } {
+  switch (status) {
+    case 'critical':
+      return { label: '明显异常', cls: 'crit' };
+    case 'degraded':
+      return { label: '需关注', cls: 'warn' };
+    default:
+      return { label: '运行平稳', cls: 'ok' };
+  }
+}
+
+export function buildGroupNotice(
+  issue: Phenomenon | null,
+  candle: KlineCandle | null,
+  metric: KlineMetric,
+  fallbackTitle: string,
+  aiHint?: string,
+): string {
+  if (aiHint && aiHint.trim()) return aiHint.trim();
+  if (issue?.public_draft && issue.public_draft.trim()) {
+    return sanitizeText(issue.public_draft, resolveIssueProviderName(issue));
+  }
+  const title = issue ? displayIssueTitle(issue) : fallbackTitle;
+  const cause = issue ? causeLabel(issue.cause) : (metric === 'cache' ? '缓存命中率波动' : metric === 'latency' ? '响应时延偏高' : '通道波动');
+  const sliceLine = candle
+    ? `近时段观测失败 ${candle.failed}/${candle.requests} 次，波及约 ${candle.affected_users} 位用户${candle.rescued > 0 ? `（容灾自动兜底 ${candle.rescued} 次）` : ''}。`
+    : '';
+  return `【服务体验简报】当前 ${title} 出现${cause}。${sliceLine}我们正在优先保障主线路稳定性并平滑切流，偶发报错重试即可恢复，失败请求不计费。`;
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}

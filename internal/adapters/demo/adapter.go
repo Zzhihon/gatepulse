@@ -80,8 +80,14 @@ func (a *Adapter) Traffic(_ context.Context, w domain.Window) ([]domain.TrafficB
 				AffectedUsers: glmPlanUsers, AffectedOrgs: 4, LargestUserFailures: 4,
 				Upstream5xx: glmPlan5xx, UpstreamLimited: glmPlan429, Exhausted: glmPlanFail,
 				InputTokens: 920000, OutputTokens: 185000,
-				ClientCostUnits: domain.Units("62000000000"),
-				TTFTHistogram:   []int64{0, 2, 10, 22, 18, 6, 4, 0, 0, 0},
+				ClientCostUnits:        domain.Units("62000000000"),
+				CacheReadTokens:        540000,
+				CacheWriteTokens:       120000,
+				CacheTheoreticalTokens: 780000,
+				TPSMilliSum:            42000 * (glmReqElig - glmReqFail),
+				TPSCount:               glmReqElig - glmReqFail,
+				TTFTHistogram:          []int64{0, 2, 10, 22, 18, 6, 4, 0, 0, 0},
+				LatencyHistogram:       []int64{0, 0, 4, 18, 22, 14, 4, 0, 0, 0},
 			},
 			domain.TrafficBucket{
 				SourceID: a.id, BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
@@ -90,8 +96,9 @@ func (a *Adapter) Traffic(_ context.Context, w domain.Window) ([]domain.TrafficB
 				AffectedUsers: glmPlanUsers, AffectedOrgs: 4, LargestUserFailures: 4,
 				Upstream5xx: glmPlan5xx, UpstreamLimited: glmPlan429,
 				AttemptFaultRequests: glmPlanFail, Rescued: 2, Exhausted: max0(glmPlanFail - 2),
-				SupplierCostUnits: glmSupCost,
-				LatencyHistogram:  []int64{0, 0, 4, 14, 12, 6, 0, 0, 0, 0},
+				SupplierCostUnits:       glmSupCost,
+				FailedSupplierCostUnits: domain.Units(ternaryStr(glmInCliff, "16000000000", "500000000")),
+				LatencyHistogram:        []int64{0, 0, 4, 14, 12, 6, 0, 0, 0, 0},
 			},
 			domain.TrafficBucket{
 				SourceID: a.id, BucketAt: ts, Grain: domain.GrainAttemptModelKey,
@@ -125,17 +132,28 @@ func (a *Adapter) Traffic(_ context.Context, w domain.Window) ([]domain.TrafficB
 			},
 		)
 
-		// --- Scenario 2: Claude Sonnet (pool-a failing 68%, rescued 91% by pool-b -> user UX healthy) ---
+		// --- Scenario 2: Claude Sonnet (pool-a failing 68%, rescued 91% by pool-b -> user UX healthy, cache drop in last 10m) ---
+		claudeCacheRead := int64(2050000)
+		if ageMin <= 10 {
+			claudeCacheRead = 1025000 // 82% -> 41% cache hit drop during failover shift
+		}
 		out = append(out,
 			domain.TrafficBucket{
 				SourceID: a.id, BucketAt: ts, Grain: domain.GrainRequestModel,
 				OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all",
 				Eligible: 110, Succeeded: 108, Failed: 2,
 				AffectedUsers: 2, AffectedOrgs: 1, LargestUserFailures: 1,
+				Interrupted: 1,
 				AttemptFaultRequests: 24, Rescued: 22, Exhausted: 2,
 				InputTokens: 2800000, OutputTokens: 420000,
-				ClientCostUnits: domain.Units("185000000000"),
-				TTFTHistogram:   []int64{0, 5, 18, 52, 26, 7, 2, 0, 0, 0},
+				ClientCostUnits:        domain.Units("185000000000"),
+				CacheReadTokens:        claudeCacheRead,
+				CacheWriteTokens:       450000,
+				CacheTheoreticalTokens: 2500000,
+				TPSMilliSum:            48500 * 108,
+				TPSCount:               108,
+				TTFTHistogram:          []int64{0, 5, 18, 52, 26, 7, 2, 0, 0, 0},
+				LatencyHistogram:       []int64{0, 2, 12, 40, 38, 14, 4, 0, 0, 0},
 			},
 			domain.TrafficBucket{
 				SourceID: a.id, BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
@@ -144,7 +162,9 @@ func (a *Adapter) Traffic(_ context.Context, w domain.Window) ([]domain.TrafficB
 				AffectedUsers: 9, AffectedOrgs: 3, LargestUserFailures: 4,
 				PaymentFailed: 8, UpstreamLimited: 16,
 				AttemptFaultRequests: 24, Rescued: 22,
-				SupplierCostUnits: domain.Units("65000000000"),
+				SupplierCostUnits:       domain.Units("65000000000"),
+				FailedSupplierCostUnits: domain.Units("18000000000"),
+				LatencyHistogram:        []int64{0, 0, 6, 14, 10, 6, 0, 0, 0, 0},
 			},
 			domain.TrafficBucket{
 				SourceID: a.id, BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
@@ -183,8 +203,14 @@ func (a *Adapter) Traffic(_ context.Context, w domain.Window) ([]domain.TrafficB
 				AffectedUsers: 1, AffectedOrgs: 1, LargestUserFailures: 1,
 				LocalCallerLimited: 1,
 				InputTokens: 1600000, OutputTokens: 390000,
-				ClientCostUnits: domain.Units("24000000000"),
-				TTFTHistogram:   []int64{4, 22, 38, 16, 4, 1, 0, 0, 0, 0},
+				ClientCostUnits:        domain.Units("24000000000"),
+				CacheReadTokens:        1180000,
+				CacheWriteTokens:       160000,
+				CacheTheoreticalTokens: 1400000,
+				TPSMilliSum:            52000 * 84,
+				TPSCount:               84,
+				TTFTHistogram:          []int64{4, 22, 38, 16, 4, 1, 0, 0, 0, 0},
+				LatencyHistogram:       []int64{0, 10, 32, 28, 12, 3, 0, 0, 0, 0},
 			},
 			domain.TrafficBucket{
 				SourceID: a.id, BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
@@ -302,6 +328,13 @@ func max0(v int64) int64 {
 }
 
 func ternary(cond bool, a, b int64) int64 {
+	if cond {
+		return a
+	}
+	return b
+}
+
+func ternaryStr(cond bool, a, b string) string {
 	if cond {
 		return a
 	}

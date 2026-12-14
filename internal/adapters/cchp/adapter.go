@@ -4,11 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Zzhihon/gatepulse/internal/config"
@@ -17,12 +21,13 @@ import (
 )
 
 // Adapter reads normalized telemetry from CCHP PostgreSQL strictly through the
-// whitelisted `pulse_read.*_v1` SECURITY DEFINER function pack.
+// whitelisted `pulse_read.*_v1` / `traffic_v2` SECURITY DEFINER function pack.
 type Adapter struct {
-	id               string
-	pool             *pgxpool.Pool
-	schema           string
-	statementTimeout time.Duration
+	id                string
+	pool              *pgxpool.Pool
+	schema            string
+	statementTimeout  time.Duration
+	trafficV2Disabled atomic.Bool
 }
 
 // New constructs a CCHP PostgreSQL adapter targeting the read replica (or standalone PG).
@@ -112,6 +117,75 @@ func (a *Adapter) withReadOnlyTx(ctx context.Context, fn func(tx pgx.Tx) error) 
 }
 
 func (a *Adapter) Traffic(ctx context.Context, w domain.Window) ([]domain.TrafficBucket, error) {
+	if !a.trafficV2Disabled.Load() {
+		out, err := a.trafficV2(ctx, w)
+		if err == nil {
+			return out, nil
+		}
+		if !isUndefinedFunctionErr(err) {
+			return nil, err
+		}
+		a.trafficV2Disabled.Store(true)
+		slog.Info("cchp pulse_read.traffic_v2 unavailable; falling back to traffic_v1", "source_id", a.id)
+	}
+	return a.trafficV1(ctx, w)
+}
+
+func (a *Adapter) trafficV2(ctx context.Context, w domain.Window) ([]domain.TrafficBucket, error) {
+	var out []domain.TrafficBucket
+	q := fmt.Sprintf(`
+		SELECT
+			bucket_at, grain, org_ref, model_ref, provider_ref, key_ref,
+			eligible, succeeded, failed, excluded, unknown_health,
+			affected_users, affected_orgs, largest_user_failures,
+			auth_failed, payment_failed, upstream_limited, local_supply_limited, local_caller_limited,
+			upstream_5xx, transport_failed, timed_out, interrupted, empty_output,
+			attempt_fault_reqs, rescued, exhausted,
+			input_tokens, output_tokens, client_cost_units::text, supplier_cost_units::text, unknown_cost_count,
+			ttft_histogram, latency_histogram,
+			cache_read_tokens, cache_write_tokens, cache_theoretical_tokens,
+			tps_milli_sum, tps_count, failed_supplier_cost_units::text
+		FROM %s.traffic_v2($1, $2)
+	`, a.schema)
+
+	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, q, w.From.UTC(), w.To.UTC())
+		if err != nil {
+			return fmt.Errorf("query traffic_v2: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var b domain.TrafficBucket
+			var grainStr, clientU, supU, failSupU string
+			if err := rows.Scan(
+				&b.BucketAt, &grainStr, &b.OrgRef, &b.ModelRef, &b.ProviderRef, &b.KeyRef,
+				&b.Eligible, &b.Succeeded, &b.Failed, &b.Excluded, &b.UnknownHealth,
+				&b.AffectedUsers, &b.AffectedOrgs, &b.LargestUserFailures,
+				&b.AuthFailed, &b.PaymentFailed, &b.UpstreamLimited, &b.LocalSupplyLimited, &b.LocalCallerLimited,
+				&b.Upstream5xx, &b.TransportFailed, &b.TimedOut, &b.Interrupted, &b.EmptyOutput,
+				&b.AttemptFaultRequests, &b.Rescued, &b.Exhausted,
+				&b.InputTokens, &b.OutputTokens, &clientU, &supU, &b.UnknownCostCount,
+				&b.TTFTHistogram, &b.LatencyHistogram,
+				&b.CacheReadTokens, &b.CacheWriteTokens, &b.CacheTheoreticalTokens,
+				&b.TPSMilliSum, &b.TPSCount, &failSupU,
+			); err != nil {
+				return fmt.Errorf("scan traffic_v2: %w", err)
+			}
+			b.SourceID = a.id
+			b.Grain = domain.Grain(grainStr)
+			b.BucketAt = b.BucketAt.UTC()
+			b.ClientCostUnits, _ = domain.ParseUnits(clientU)
+			b.SupplierCostUnits, _ = domain.ParseUnits(supU)
+			b.FailedSupplierCostUnits, _ = domain.ParseUnits(failSupU)
+			out = append(out, b)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (a *Adapter) trafficV1(ctx context.Context, w domain.Window) ([]domain.TrafficBucket, error) {
 	var out []domain.TrafficBucket
 	q := fmt.Sprintf(`
 		SELECT
@@ -160,6 +234,18 @@ func (a *Adapter) Traffic(ctx context.Context, w domain.Window) ([]domain.Traffi
 	return out, err
 }
 
+func isUndefinedFunctionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "42883" || pgErr.Code == "42501"
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "does not exist") || strings.Contains(msg, "permission denied for function")
+}
+
 func (a *Adapter) TopUsers(ctx context.Context, w domain.Window) ([]domain.UserErrorEntry, error) {
 	var out []domain.UserErrorEntry
 	q := fmt.Sprintf(`
@@ -182,22 +268,29 @@ func (a *Adapter) TopUsers(ctx context.Context, w domain.Window) ([]domain.UserE
 		for rows.Next() {
 			var e domain.UserErrorEntry
 			var resetAt sql.NullTime
-			var costStr string
+			var userRef, orgRef, modelRef, quotaScope, quotaMetric, quotaWin, costStr, domErr sql.NullString
 			if err := rows.Scan(
-				&e.Rank, &e.UserRef, &e.OrgRef, &e.ModelRef,
+				&e.Rank, &userRef, &orgRef, &modelRef,
 				&e.Requests, &e.Failed, &e.FailureRatio,
 				&e.LocalQuotaCount, &e.UpstreamQuotaCount, &e.BillingRejectedCount, &e.ForbiddenCount,
-				&e.QuotaScopeType, &e.QuotaMetric, &e.QuotaWindowKind, &resetAt,
-				&costStr, &e.DominantError,
+				&quotaScope, &quotaMetric, &quotaWin, &resetAt,
+				&costStr, &domErr,
 			); err != nil {
 				return fmt.Errorf("scan top_users_v1: %w", err)
 			}
+			e.UserRef = nullStringVal(userRef)
+			e.OrgRef = nullStringVal(orgRef)
+			e.ModelRef = nullStringVal(modelRef)
+			e.QuotaScopeType = nullStringVal(quotaScope)
+			e.QuotaMetric = nullStringVal(quotaMetric)
+			e.QuotaWindowKind = nullStringVal(quotaWin)
+			e.DominantError = nullStringVal(domErr)
 			e.BucketAt = w.To.UTC()
 			if resetAt.Valid {
 				t := resetAt.Time.UTC()
 				e.QuotaResetAt = &t
 			}
-			e.CostUnits, _ = domain.ParseUnits(costStr)
+			e.CostUnits, _ = domain.ParseUnits(nullStringVal(costStr))
 			out = append(out, e)
 		}
 		return rows.Err()
@@ -205,10 +298,17 @@ func (a *Adapter) TopUsers(ctx context.Context, w domain.Window) ([]domain.UserE
 	return out, err
 }
 
+type supplyRowIterator interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+}
+
 func (a *Adapter) Supply(ctx context.Context) (domain.SupplySnapshot, error) {
+	collectedAt := time.Now().UTC()
 	snap := domain.SupplySnapshot{
 		SourceID:    a.id,
-		CollectedAt: time.Now().UTC(),
+		CollectedAt: collectedAt,
 	}
 	q := fmt.Sprintf(`
 		SELECT
@@ -221,10 +321,6 @@ func (a *Adapter) Supply(ctx context.Context) (domain.SupplySnapshot, error) {
 		FROM %s.supply_v1()
 	`, a.schema)
 
-	keyMap := make(map[string]*domain.SupplyKeyState)
-	keyOrder := make([]string, 0)
-	groupBindings := make(map[string][]string)
-
 	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, q)
 		if err != nil {
@@ -232,77 +328,103 @@ func (a *Adapter) Supply(ctx context.Context) (domain.SupplySnapshot, error) {
 		}
 		defer rows.Close()
 
-		for rows.Next() {
-			var rowKind, orgRef, provRef, provName, keyRef, keyName, keyStatus, upType string
-			var provEnabled bool
-			var priority, weight int
-			var multPPM int64
-			var pausedAt, balCheckedAt, cooldownUntil, supExpires sql.NullTime
-			var balJSON, supReason, scopeType, scopeID, limitsJSON, winJSON, groupID string
-			if err := rows.Scan(
-				&rowKind, &orgRef, &provRef, &provName, &provEnabled,
-				&keyRef, &keyName, &keyStatus, &priority, &weight, &multPPM,
-				&upType, &pausedAt, &balJSON,
-				&balCheckedAt, &cooldownUntil,
-				&supReason, &supExpires,
-				&scopeType, &scopeID, &limitsJSON, &winJSON, &groupID,
-			); err != nil {
-				return fmt.Errorf("scan supply_v1: %w", err)
-			}
-			switch rowKind {
-			case "key":
-				ks := &domain.SupplyKeyState{
-					OrgRef:            orgRef,
-					ProviderRef:       provRef,
-					ProviderName:      provName,
-					ProviderEnabled:   provEnabled,
-					KeyRef:            keyRef,
-					KeyName:           keyName,
-					Status:            keyStatus,
-					Priority:          priority,
-					Weight:            weight,
-					CostMultiplierPPM: multPPM,
-					UpstreamType:      upType,
-				}
-				if pausedAt.Valid {
-					t := pausedAt.Time.UTC()
-					ks.UpstreamBalancePausedAt = &t
-				}
-				if balCheckedAt.Valid {
-					t := balCheckedAt.Time.UTC()
-					ks.BalanceCheckedAt = &t
-				}
-				if cooldownUntil.Valid {
-					t := cooldownUntil.Time.UTC()
-					ks.ProbeCooldownUntil = &t
-				}
-				if supReason != "" {
-					ks.ActiveSuppressionReason = supReason
-					if supExpires.Valid {
-						t := supExpires.Time.UTC()
-						ks.ActiveSuppressionExpires = &t
-					}
-				}
-				parsePublishedBalance(balJSON, ks)
-				keyMap[keyRef] = ks
-				keyOrder = append(keyOrder, keyRef)
-			case "policy":
-				snap.QuotaPolicies = append(snap.QuotaPolicies, domain.SupplyQuotaPolicy{
-					OrgRef:     orgRef,
-					ScopeType:  scopeType,
-					ScopeID:    scopeID,
-					LimitsJSON: limitsJSON,
-					WindowJSON: winJSON,
-				})
-			case "binding":
-				if keyRef != "" && groupID != "" {
-					groupBindings[keyRef] = append(groupBindings[keyRef], groupID)
-				}
-			}
+		parsed, err := collectSupplySnapshot(a.id, collectedAt, rows)
+		if err != nil {
+			return err
 		}
-		return rows.Err()
+		snap = parsed
+		return nil
 	})
 	if err != nil {
+		slog.Warn("cchp supply_v1 snapshot failed", "source_id", a.id, "err", err)
+		return snap, err
+	}
+	return snap, nil
+}
+
+func collectSupplySnapshot(sourceID string, collectedAt time.Time, rows supplyRowIterator) (domain.SupplySnapshot, error) {
+	snap := domain.SupplySnapshot{
+		SourceID:    sourceID,
+		CollectedAt: collectedAt,
+	}
+	keyMap := make(map[string]*domain.SupplyKeyState)
+	keyOrder := make([]string, 0)
+	groupBindings := make(map[string][]string)
+
+	for rows.Next() {
+		var rowKind, orgRef, provRef, provName, keyRef, keyName, keyStatus, upType sql.NullString
+		var provEnabled sql.NullBool
+		var priority, weight sql.NullInt32
+		var multPPM sql.NullInt64
+		var pausedAt, balCheckedAt, cooldownUntil, supExpires sql.NullTime
+		var balJSON, supReason, scopeType, scopeID, limitsJSON, winJSON, groupID sql.NullString
+		if err := rows.Scan(
+			&rowKind, &orgRef, &provRef, &provName, &provEnabled,
+			&keyRef, &keyName, &keyStatus, &priority, &weight, &multPPM,
+			&upType, &pausedAt, &balJSON,
+			&balCheckedAt, &cooldownUntil,
+			&supReason, &supExpires,
+			&scopeType, &scopeID, &limitsJSON, &winJSON, &groupID,
+		); err != nil {
+			return snap, fmt.Errorf("scan supply_v1: %w", err)
+		}
+		switch nullStringVal(rowKind) {
+		case "key":
+			kRef := nullStringVal(keyRef)
+			ks := &domain.SupplyKeyState{
+				OrgRef:            nullStringVal(orgRef),
+				ProviderRef:       nullStringVal(provRef),
+				ProviderName:      nullStringVal(provName),
+				ProviderEnabled:   provEnabled.Valid && provEnabled.Bool,
+				KeyRef:            kRef,
+				KeyName:           nullStringVal(keyName),
+				Status:            nullStringVal(keyStatus),
+				Priority:          int(priority.Int32),
+				Weight:            int(weight.Int32),
+				CostMultiplierPPM: multPPM.Int64,
+				UpstreamType:      nullStringVal(upType),
+			}
+			if pausedAt.Valid {
+				t := pausedAt.Time.UTC()
+				ks.UpstreamBalancePausedAt = &t
+			}
+			if balCheckedAt.Valid {
+				t := balCheckedAt.Time.UTC()
+				ks.BalanceCheckedAt = &t
+			}
+			if cooldownUntil.Valid {
+				t := cooldownUntil.Time.UTC()
+				ks.ProbeCooldownUntil = &t
+			}
+			if reason := nullStringVal(supReason); reason != "" {
+				ks.ActiveSuppressionReason = reason
+				if supExpires.Valid {
+					t := supExpires.Time.UTC()
+					ks.ActiveSuppressionExpires = &t
+				}
+			}
+			parsePublishedBalance(nullStringVal(balJSON), ks)
+			if _, exists := keyMap[kRef]; !exists {
+				keyOrder = append(keyOrder, kRef)
+			}
+			keyMap[kRef] = ks
+		case "policy":
+			snap.QuotaPolicies = append(snap.QuotaPolicies, domain.SupplyQuotaPolicy{
+				OrgRef:     nullStringVal(orgRef),
+				ScopeType:  nullStringVal(scopeType),
+				ScopeID:    nullStringVal(scopeID),
+				LimitsJSON: nullStringVal(limitsJSON),
+				WindowJSON: nullStringVal(winJSON),
+			})
+		case "binding":
+			kRef := nullStringVal(keyRef)
+			gID := nullStringVal(groupID)
+			if kRef != "" && gID != "" {
+				groupBindings[kRef] = append(groupBindings[kRef], gID)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return snap, err
 	}
 	for _, kRef := range keyOrder {
@@ -311,6 +433,13 @@ func (a *Adapter) Supply(ctx context.Context) (domain.SupplySnapshot, error) {
 		snap.Keys = append(snap.Keys, *ks)
 	}
 	return snap, nil
+}
+
+func nullStringVal(ns sql.NullString) string {
+	if !ns.Valid {
+		return ""
+	}
+	return ns.String
 }
 
 func (a *Adapter) ErrorSummary(ctx context.Context, w domain.Window) ([]domain.ErrorSignature, error) {

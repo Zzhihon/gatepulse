@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -113,5 +114,110 @@ func TestSQLitePhenomenonFeedbackOutboxAndPruning(t *testing.T) {
 	pruned, err := st.PruneExpired(ctx, now, 30)
 	if err != nil || pruned < 1 {
 		t.Fatalf("expected >=1 pruned row, got %d err=%v", pruned, err)
+	}
+}
+
+func TestSQLiteAdditiveMigrationFromLegacyV1Schema(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-v1.db")
+
+	// Seed a legacy v1 DB missing the 6 additive cache/tps/wasted-cost columns
+	rawDB, err := sql.Open("sqlite", buildDSN(dbPath, false, false))
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	legacyDDL := `
+	CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+	INSERT INTO schema_migrations(version, applied_at) VALUES (1, 1700000000);
+	CREATE TABLE telemetry_1m (
+		source_id TEXT NOT NULL, grain TEXT NOT NULL, org_ref TEXT NOT NULL,
+		model_ref TEXT NOT NULL, provider_ref TEXT NOT NULL, key_ref TEXT NOT NULL,
+		ts INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+		eligible INTEGER NOT NULL DEFAULT 0, succeeded INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+		excluded INTEGER NOT NULL DEFAULT 0, unknown_health INTEGER NOT NULL DEFAULT 0,
+		affected_users INTEGER NOT NULL DEFAULT 0, affected_orgs INTEGER NOT NULL DEFAULT 0, largest_user_failures INTEGER NOT NULL DEFAULT 0,
+		auth_failed INTEGER NOT NULL DEFAULT 0, payment_failed INTEGER NOT NULL DEFAULT 0, upstream_limited INTEGER NOT NULL DEFAULT 0,
+		local_supply_limited INTEGER NOT NULL DEFAULT 0, local_caller_limited INTEGER NOT NULL DEFAULT 0,
+		upstream_5xx INTEGER NOT NULL DEFAULT 0, transport_failed INTEGER NOT NULL DEFAULT 0, timed_out INTEGER NOT NULL DEFAULT 0,
+		interrupted INTEGER NOT NULL DEFAULT 0, empty_output INTEGER NOT NULL DEFAULT 0, fallback_count INTEGER NOT NULL DEFAULT 0,
+		attempt_fault_reqs INTEGER NOT NULL DEFAULT 0, rescued INTEGER NOT NULL DEFAULT 0, exhausted INTEGER NOT NULL DEFAULT 0,
+		input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+		client_cost_units TEXT NOT NULL DEFAULT '0', supplier_cost_units TEXT NOT NULL DEFAULT '0',
+		unknown_cost_count INTEGER NOT NULL DEFAULT 0, ttft_hist_json TEXT NOT NULL DEFAULT '[]', latency_hist_json TEXT NOT NULL DEFAULT '[]',
+		PRIMARY KEY (source_id, grain, org_ref, model_ref, provider_ref, key_ref, ts)
+	);
+	CREATE TABLE telemetry_5m (
+		source_id TEXT NOT NULL, grain TEXT NOT NULL, org_ref TEXT NOT NULL,
+		model_ref TEXT NOT NULL, provider_ref TEXT NOT NULL, key_ref TEXT NOT NULL,
+		ts INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+		eligible INTEGER NOT NULL DEFAULT 0, succeeded INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+		excluded INTEGER NOT NULL DEFAULT 0, unknown_health INTEGER NOT NULL DEFAULT 0,
+		affected_users INTEGER NOT NULL DEFAULT 0, affected_orgs INTEGER NOT NULL DEFAULT 0, largest_user_failures INTEGER NOT NULL DEFAULT 0,
+		auth_failed INTEGER NOT NULL DEFAULT 0, payment_failed INTEGER NOT NULL DEFAULT 0, upstream_limited INTEGER NOT NULL DEFAULT 0,
+		local_supply_limited INTEGER NOT NULL DEFAULT 0, local_caller_limited INTEGER NOT NULL DEFAULT 0,
+		upstream_5xx INTEGER NOT NULL DEFAULT 0, transport_failed INTEGER NOT NULL DEFAULT 0, timed_out INTEGER NOT NULL DEFAULT 0,
+		interrupted INTEGER NOT NULL DEFAULT 0, empty_output INTEGER NOT NULL DEFAULT 0, fallback_count INTEGER NOT NULL DEFAULT 0,
+		attempt_fault_reqs INTEGER NOT NULL DEFAULT 0, rescued INTEGER NOT NULL DEFAULT 0, exhausted INTEGER NOT NULL DEFAULT 0,
+		input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+		client_cost_units TEXT NOT NULL DEFAULT '0', supplier_cost_units TEXT NOT NULL DEFAULT '0',
+		unknown_cost_count INTEGER NOT NULL DEFAULT 0, ttft_hist_json TEXT NOT NULL DEFAULT '[]', latency_hist_json TEXT NOT NULL DEFAULT '[]',
+		PRIMARY KEY (source_id, grain, org_ref, model_ref, provider_ref, key_ref, ts)
+	);
+	INSERT INTO telemetry_1m (source_id, grain, org_ref, model_ref, provider_ref, key_ref, ts, eligible, succeeded, failed)
+	VALUES ('cchp', 'request_model', 'all', 'glm-5', 'all', '', 1700000040, 50, 48, 2);
+	`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		t.Fatalf("seed legacy v1 schema: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Re-open with Store.Open (triggers additive Migrate)
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy DB failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	oldRows, err := st.ListTrafficBuckets1m(ctx, "cchp", domain.GrainRequestModel, time.Unix(1700000000, 0).UTC(), time.Unix(1700000100, 0).UTC())
+	if err != nil || len(oldRows) != 1 || oldRows[0].Eligible != 50 || oldRows[0].FailedSupplierCostUnits != domain.ZeroUnits {
+		t.Fatalf("legacy row preservation failed: rows=%+v err=%v", oldRows, err)
+	}
+
+	// Verify round-trip of all 6 new columns on both 1m and 5m tables
+	ts := time.Now().UTC().Truncate(5 * time.Minute)
+	newBucket := domain.TrafficBucket{
+		SourceID:                "cchp",
+		BucketAt:                ts,
+		Grain:                   domain.GrainRequestModel,
+		OrgRef:                  "all",
+		ModelRef:                "claude-sonnet-4-6",
+		ProviderRef:             "all",
+		Eligible:                100,
+		Succeeded:               98,
+		Failed:                  2,
+		CacheReadTokens:         820000,
+		CacheWriteTokens:        120000,
+		CacheTheoreticalTokens:  1000000,
+		TPSMilliSum:             4850000,
+		TPSCount:                100,
+		FailedSupplierCostUnits: domain.Units("12500000000"),
+	}
+	if err := st.UpsertTrafficBuckets1m(ctx, []domain.TrafficBucket{newBucket}); err != nil {
+		t.Fatalf("UpsertTrafficBuckets1m after migration: %v", err)
+	}
+	if err := st.UpsertTrafficBuckets5m(ctx, []domain.TrafficBucket{newBucket}); err != nil {
+		t.Fatalf("UpsertTrafficBuckets5m after migration: %v", err)
+	}
+	got5m, err := st.ListTrafficBuckets5m(ctx, "cchp", domain.GrainRequestModel, ts.Add(-time.Minute), ts.Add(time.Minute))
+	if err != nil || len(got5m) != 1 {
+		t.Fatalf("ListTrafficBuckets5m failed: len=%d err=%v", len(got5m), err)
+	}
+	r := got5m[0]
+	if r.CacheReadTokens != 820000 || r.CacheWriteTokens != 120000 || r.CacheTheoreticalTokens != 1000000 ||
+		r.TPSMilliSum != 4850000 || r.TPSCount != 100 || r.FailedSupplierCostUnits != domain.Units("12500000000") {
+		t.Fatalf("additive column round-trip mismatch: %+v", r)
+	}
+	if r.CacheHitRatio() != 0.82 || r.AvgTPS() != 48.5 {
+		t.Fatalf("unexpected computed cache/tps: cache=%v tps=%v", r.CacheHitRatio(), r.AvgTPS())
 	}
 }

@@ -186,7 +186,7 @@ func Evaluate(in EvalInput) EvalOutput {
 		}
 		provDisplay := provNameByRef[k.prov]
 		if provDisplay == "" {
-			provDisplay = k.prov
+			provDisplay = shortUUIDFallback(k.prov)
 		}
 		display := fmt.Sprintf("%s @ %s", k.model, provDisplay)
 
@@ -565,6 +565,9 @@ func transitionPhenomenon(
 			O = reqUX.affectedOrgs
 		}
 	}
+	if D <= 0 && U == 1 && F > 0 {
+		D = 1.0
+	}
 
 	singleUser := U == 1 || D >= 0.80 || cause == domain.CauseSingleUserLoop
 	rescuedHeavy := A >= 10 && q >= 0.80
@@ -689,7 +692,7 @@ func transitionPhenomenon(
 }
 
 func buildHeadline(p domain.Phenomenon) string {
-	causeLabel := causeLabelZH(p.Cause)
+	causeLabel := p.Cause.LabelZH()
 	switch {
 	case p.SingleUserLoop:
 		return fmt.Sprintf("[单用户高频] %s · %s（仅 %d 人，占比 %.0f%%）", p.EntityDisplay, causeLabel, p.AffectedUsers, p.DominantUserShare*100)
@@ -702,7 +705,7 @@ func buildHeadline(p domain.Phenomenon) string {
 
 func buildSummary(p domain.Phenomenon) string {
 	return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），波及 %d 个独立用户 / %d 个组织；判定：%s（置信度：%s，证据分 %d/100）。",
-		p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AffectedUsers, p.AffectedOrgs, causeLabelZH(p.Cause), p.Confidence, p.CauseScore)
+		p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AffectedUsers, p.AffectedOrgs, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore)
 }
 
 // buildSanitizedPublicDraft generates a ready-to-copy user announcement with ZERO provider/key/balance/user-count leaks.
@@ -721,38 +724,7 @@ func buildSanitizedPublicDraft(p domain.Phenomenon) string {
 }
 
 func causeLabelZH(c domain.CauseClass) string {
-	switch c {
-	case domain.CauseQuotaConfirmed:
-		return "确认：配额耗尽停用"
-	case domain.CauseBalancePaused:
-		return "确认：上游余额低于阈值暂停"
-	case domain.CauseBalanceZero:
-		return "确认：上游余额耗尽"
-	case domain.CauseLocalSupplyCredit:
-		return "确认：触发供应侧本地限额"
-	case domain.CauseLocalSupplyCapacity:
-		return "确认：触发供应侧并发/RPM 上限"
-	case domain.CauseSuspectedQuota:
-		return "高疑似：订阅计划额度已打满"
-	case domain.CausePossibleQuota:
-		return "疑似：订阅额度承压"
-	case domain.CauseModelSupply:
-		return "疑似：模型多上游大面积异常"
-	case domain.CauseProviderOutage:
-		return "疑似：单供应商上游故障"
-	case domain.CauseProxyEgress:
-		return "代理出口链路故障"
-	case domain.CauseAuthFailure:
-		return "上游鉴权失效（401/403）"
-	case domain.CauseLatencyDegradation:
-		return "延迟/断流/空回复劣化"
-	case domain.CauseCallerQuotaOrBilling:
-		return "调用方本地限额或余额不足"
-	case domain.CauseSingleUserLoop:
-		return "单用户脚本高频重试"
-	default:
-		return "未归类异常"
-	}
+	return c.LabelZH()
 }
 
 type aggBucket struct {
@@ -791,6 +763,9 @@ func (a *aggBucket) failureRatio() float64 {
 func (a *aggBucket) dominantUserShare() float64 {
 	if a == nil || a.failed <= 0 {
 		return 0
+	}
+	if a.largestUserFail <= 0 && a.affectedUsers == 1 {
+		return 1.0
 	}
 	return float64(a.largestUserFail) / float64(a.failed)
 }
@@ -929,4 +904,11 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func shortUUIDFallback(ref string) string {
+	if len(ref) == 36 && ref[8] == '-' && ref[13] == '-' && ref[18] == '-' && ref[23] == '-' {
+		return "#" + ref[:8]
+	}
+	return ref
 }

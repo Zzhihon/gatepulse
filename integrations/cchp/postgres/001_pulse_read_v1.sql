@@ -788,13 +788,450 @@ BEGIN
 END;
 $$;
 
+-- =============================================================================
+-- 5. pulse_read.traffic_v2(from_at, to_at)
+--    Additive extension over traffic_v1 (keeps traffic_v1 100% backward-compatible):
+--    adds cache_read_tokens, cache_write_tokens, cache_theoretical_tokens,
+--    tps_milli_sum, tps_count, failed_supplier_cost_units, and request duration histogram.
+-- =============================================================================
+CREATE OR REPLACE FUNCTION pulse_read.traffic_v2(
+    from_at timestamptz,
+    to_at   timestamptz
+)
+RETURNS TABLE (
+    bucket_at                  timestamptz,
+    grain                      text,
+    org_ref                    text,
+    model_ref                  text,
+    provider_ref               text,
+    key_ref                    text,
+    eligible                   bigint,
+    succeeded                  bigint,
+    failed                     bigint,
+    excluded                   bigint,
+    unknown_health             bigint,
+    affected_users             bigint,
+    affected_orgs              bigint,
+    largest_user_failures      bigint,
+    auth_failed                bigint,
+    payment_failed             bigint,
+    upstream_limited           bigint,
+    local_supply_limited       bigint,
+    local_caller_limited       bigint,
+    upstream_5xx               bigint,
+    transport_failed           bigint,
+    timed_out                  bigint,
+    interrupted                bigint,
+    empty_output               bigint,
+    attempt_fault_reqs         bigint,
+    rescued                    bigint,
+    exhausted                  bigint,
+    input_tokens               bigint,
+    output_tokens              bigint,
+    client_cost_units          numeric(38, 0),
+    supplier_cost_units        numeric(38, 0),
+    unknown_cost_count         bigint,
+    ttft_histogram             bigint[],
+    latency_histogram          bigint[],
+    cache_read_tokens          bigint,
+    cache_write_tokens         bigint,
+    cache_theoretical_tokens   bigint,
+    tps_milli_sum              bigint,
+    tps_count                  bigint,
+    failed_supplier_cost_units numeric(38, 0)
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+SET work_mem = '8MB'
+AS $$
+DECLARE
+    has_allowlist boolean;
+BEGIN
+    IF from_at IS NULL OR to_at IS NULL
+       OR to_at <= from_at
+       OR (to_at - from_at) > interval '5 minutes'
+       OR to_at > statement_timestamp() + interval '5 seconds'
+       OR from_at < statement_timestamp() - interval '25 hours'
+    THEN
+        RAISE EXCEPTION 'invalid polling window [%, %)', from_at, to_at
+            USING ERRCODE = '22023';
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1 FROM pulse_read.authorized_orgs WHERE reader_role = session_user
+    ) INTO has_allowlist;
+
+    RETURN QUERY
+    WITH scoped_logs AS (
+        SELECT
+            date_trunc('minute', l.started_at) AS b_at,
+            l.organization_id AS org_id,
+            COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown')::text AS req_model,
+            COALESCE(NULLIF(l.provider_id, ''), 'unassigned')::text AS prov_id,
+            NULLIF(l.user_id, '')::text AS uid,
+            l.request_id,
+            l.status,
+            l.health_outcome,
+            l.error_category,
+            l.http_status,
+            l.error_code,
+            l.rate_limit_source,
+            l.quota_scope_type,
+            COALESCE(l.input_tokens, 0)::bigint AS in_tok,
+            COALESCE(l.output_tokens, 0)::bigint AS out_tok,
+            COALESCE(l.cost_units, 0)::numeric(38, 0) AS c_units,
+            l.ttft_ms,
+            COALESCE(l.duration_ms, 0) AS dur_ms,
+            COALESCE(l.cache_read_tokens, 0)::bigint AS cache_read_tok,
+            COALESCE(l.cache_write_tokens, 0)::bigint AS cache_write_tok,
+            COALESCE(l.cache_theoretical_tokens, 0)::bigint AS cache_theo_tok,
+            l.tps_milli
+        FROM public.usage_logs AS l
+        WHERE l.started_at >= from_at
+          AND l.started_at < to_at
+          AND (l.request_origin IS NULL OR l.request_origin = 'client')
+          AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+          AND (
+              NOT has_allowlist
+              OR EXISTS (
+                  SELECT 1 FROM pulse_read.authorized_orgs ao
+                  WHERE ao.reader_role = session_user AND ao.organization_id = l.organization_id
+              )
+          )
+    ),
+    req_model_per_user AS (
+        SELECT
+            b_at, req_model, org_id, uid,
+            count(*) FILTER (WHERE health_outcome IN ('success', 'failure')) AS elig,
+            count(*) FILTER (WHERE health_outcome = 'success') AS succ,
+            count(*) FILTER (WHERE health_outcome = 'failure') AS fail,
+            count(*) FILTER (WHERE health_outcome NOT IN ('success', 'failure') AND health_outcome IS NOT NULL) AS excl,
+            count(*) FILTER (WHERE health_outcome IS NULL) AS unk_h,
+            count(*) FILTER (WHERE http_status IN (401, 403)) AS auth_f,
+            count(*) FILTER (WHERE http_status = 402 OR error_code IN (20004, 20018)) AS pay_f,
+            count(*) FILTER (WHERE rate_limit_source = 'upstream' OR http_status = 429) AS up_lim,
+            count(*) FILTER (WHERE rate_limit_source = 'local_quota' AND quota_scope_type IN ('provider', 'provider_key', 'provider_group')) AS loc_sup_lim,
+            count(*) FILTER (WHERE rate_limit_source = 'local_quota' AND quota_scope_type IN ('organization', 'organization_member', 'team', 'user', 'user_key', 'cache')) AS loc_call_lim,
+            count(*) FILTER (WHERE http_status >= 500 AND http_status <= 599) AS up_5xx,
+            count(*) FILTER (WHERE error_category = 'TRANSPORT_FAILURE') AS tr_f,
+            count(*) FILTER (WHERE status = 'timed_out' OR error_category = 'TIMEOUT') AS to_f,
+            count(*) FILTER (WHERE status = 'interrupted') AS intr_f,
+            count(*) FILTER (WHERE error_code = 20002) AS exh_f,
+            sum(in_tok)::bigint AS in_tok,
+            sum(out_tok)::bigint AS out_tok,
+            sum(c_units)::numeric(38, 0) AS c_units,
+            sum(CASE WHEN cache_theo_tok > 0 THEN cache_read_tok ELSE 0 END)::bigint AS cache_read_sum,
+            sum(cache_write_tok)::bigint AS cache_write_sum,
+            sum(CASE WHEN cache_theo_tok > 0 THEN cache_theo_tok ELSE 0 END)::bigint AS cache_theo_sum,
+            COALESCE(sum(tps_milli) FILTER (WHERE tps_milli IS NOT NULL AND tps_milli > 0), 0)::bigint AS tps_sum,
+            count(*) FILTER (WHERE tps_milli IS NOT NULL AND tps_milli > 0)::bigint AS tps_cnt,
+            ARRAY[
+                count(*) FILTER (WHERE ttft_ms IS NOT NULL AND ttft_ms <= 100),
+                count(*) FILTER (WHERE ttft_ms > 100 AND ttft_ms <= 250),
+                count(*) FILTER (WHERE ttft_ms > 250 AND ttft_ms <= 500),
+                count(*) FILTER (WHERE ttft_ms > 500 AND ttft_ms <= 1000),
+                count(*) FILTER (WHERE ttft_ms > 1000 AND ttft_ms <= 2500),
+                count(*) FILTER (WHERE ttft_ms > 2500 AND ttft_ms <= 5000),
+                count(*) FILTER (WHERE ttft_ms > 5000 AND ttft_ms <= 10000),
+                count(*) FILTER (WHERE ttft_ms > 10000 AND ttft_ms <= 30000),
+                count(*) FILTER (WHERE ttft_ms > 30000 AND ttft_ms <= 60000),
+                count(*) FILTER (WHERE ttft_ms > 60000)
+            ]::bigint[] AS ttft_h,
+            ARRAY[
+                count(*) FILTER (WHERE dur_ms > 0 AND dur_ms <= 100),
+                count(*) FILTER (WHERE dur_ms > 100 AND dur_ms <= 250),
+                count(*) FILTER (WHERE dur_ms > 250 AND dur_ms <= 500),
+                count(*) FILTER (WHERE dur_ms > 500 AND dur_ms <= 1000),
+                count(*) FILTER (WHERE dur_ms > 1000 AND dur_ms <= 2500),
+                count(*) FILTER (WHERE dur_ms > 2500 AND dur_ms <= 5000),
+                count(*) FILTER (WHERE dur_ms > 5000 AND dur_ms <= 10000),
+                count(*) FILTER (WHERE dur_ms > 10000 AND dur_ms <= 30000),
+                count(*) FILTER (WHERE dur_ms > 30000 AND dur_ms <= 60000),
+                count(*) FILTER (WHERE dur_ms > 60000)
+            ]::bigint[] AS dur_h
+        FROM scoped_logs
+        GROUP BY 1, 2, 3, 4
+    ),
+    req_model_agg AS (
+        SELECT
+            b_at AS bucket_at,
+            'request_model'::text AS grain,
+            'all'::text AS org_ref,
+            req_model AS model_ref,
+            'all'::text AS provider_ref,
+            ''::text AS key_ref,
+            sum(elig)::bigint AS eligible,
+            sum(succ)::bigint AS succeeded,
+            sum(fail)::bigint AS failed,
+            sum(excl)::bigint AS excluded,
+            sum(unk_h)::bigint AS unknown_health,
+            count(DISTINCT uid) FILTER (WHERE uid IS NOT NULL AND fail > 0)::bigint AS affected_users,
+            count(DISTINCT org_id) FILTER (WHERE fail > 0)::bigint AS affected_orgs,
+            COALESCE(max(fail) FILTER (WHERE uid IS NOT NULL), 0)::bigint AS largest_user_failures,
+            sum(auth_f)::bigint AS auth_failed,
+            sum(pay_f)::bigint AS payment_failed,
+            sum(up_lim)::bigint AS upstream_limited,
+            sum(loc_sup_lim)::bigint AS local_supply_limited,
+            sum(loc_call_lim)::bigint AS local_caller_limited,
+            sum(up_5xx)::bigint AS upstream_5xx,
+            sum(tr_f)::bigint AS transport_failed,
+            sum(to_f)::bigint AS timed_out,
+            sum(intr_f)::bigint AS interrupted,
+            0::bigint AS empty_output,
+            0::bigint AS attempt_fault_reqs,
+            0::bigint AS rescued,
+            sum(exh_f)::bigint AS exhausted,
+            sum(in_tok)::bigint AS input_tokens,
+            sum(out_tok)::bigint AS output_tokens,
+            sum(c_units)::numeric(38, 0) AS client_cost_units,
+            0::numeric(38, 0) AS supplier_cost_units,
+            0::bigint AS unknown_cost_count,
+            ARRAY[
+                COALESCE(sum(ttft_h[1]), 0)::bigint, COALESCE(sum(ttft_h[2]), 0)::bigint,
+                COALESCE(sum(ttft_h[3]), 0)::bigint, COALESCE(sum(ttft_h[4]), 0)::bigint,
+                COALESCE(sum(ttft_h[5]), 0)::bigint, COALESCE(sum(ttft_h[6]), 0)::bigint,
+                COALESCE(sum(ttft_h[7]), 0)::bigint, COALESCE(sum(ttft_h[8]), 0)::bigint,
+                COALESCE(sum(ttft_h[9]), 0)::bigint, COALESCE(sum(ttft_h[10]), 0)::bigint
+            ]::bigint[] AS ttft_histogram,
+            ARRAY[
+                COALESCE(sum(dur_h[1]), 0)::bigint, COALESCE(sum(dur_h[2]), 0)::bigint,
+                COALESCE(sum(dur_h[3]), 0)::bigint, COALESCE(sum(dur_h[4]), 0)::bigint,
+                COALESCE(sum(dur_h[5]), 0)::bigint, COALESCE(sum(dur_h[6]), 0)::bigint,
+                COALESCE(sum(dur_h[7]), 0)::bigint, COALESCE(sum(dur_h[8]), 0)::bigint,
+                COALESCE(sum(dur_h[9]), 0)::bigint, COALESCE(sum(dur_h[10]), 0)::bigint
+            ]::bigint[] AS latency_histogram,
+            COALESCE(sum(cache_read_sum), 0)::bigint AS cache_read_tokens,
+            COALESCE(sum(cache_write_sum), 0)::bigint AS cache_write_tokens,
+            COALESCE(sum(cache_theo_sum), 0)::bigint AS cache_theoretical_tokens,
+            COALESCE(sum(tps_sum), 0)::bigint AS tps_milli_sum,
+            COALESCE(sum(tps_cnt), 0)::bigint AS tps_count,
+            0::numeric(38, 0) AS failed_supplier_cost_units
+        FROM req_model_per_user
+        GROUP BY 1, 4
+    ),
+    req_model_prov_per_user AS (
+        SELECT
+            b_at, req_model, prov_id, org_id, uid,
+            count(*) FILTER (WHERE health_outcome IN ('success', 'failure')) AS elig,
+            count(*) FILTER (WHERE health_outcome = 'success') AS succ,
+            count(*) FILTER (WHERE health_outcome = 'failure') AS fail,
+            count(*) FILTER (WHERE health_outcome NOT IN ('success', 'failure') AND health_outcome IS NOT NULL) AS excl,
+            count(*) FILTER (WHERE health_outcome IS NULL) AS unk_h,
+            count(*) FILTER (WHERE http_status IN (401, 403)) AS auth_f,
+            count(*) FILTER (WHERE http_status = 402 OR error_code IN (20004, 20018)) AS pay_f,
+            count(*) FILTER (WHERE rate_limit_source = 'upstream' OR http_status = 429) AS up_lim,
+            count(*) FILTER (WHERE rate_limit_source = 'local_quota' AND quota_scope_type IN ('provider', 'provider_key', 'provider_group')) AS loc_sup_lim,
+            count(*) FILTER (WHERE rate_limit_source = 'local_quota' AND quota_scope_type IN ('organization', 'organization_member', 'team', 'user', 'user_key', 'cache')) AS loc_call_lim,
+            count(*) FILTER (WHERE http_status >= 500 AND http_status <= 599) AS up_5xx,
+            count(*) FILTER (WHERE error_category = 'TRANSPORT_FAILURE') AS tr_f,
+            count(*) FILTER (WHERE status = 'timed_out' OR error_category = 'TIMEOUT') AS to_f,
+            count(*) FILTER (WHERE status = 'interrupted') AS intr_f,
+            count(*) FILTER (WHERE error_code = 20002) AS exh_f,
+            sum(in_tok)::bigint AS in_tok,
+            sum(out_tok)::bigint AS out_tok,
+            sum(c_units)::numeric(38, 0) AS c_units,
+            sum(CASE WHEN cache_theo_tok > 0 THEN cache_read_tok ELSE 0 END)::bigint AS cache_read_sum,
+            sum(cache_write_tok)::bigint AS cache_write_sum,
+            sum(CASE WHEN cache_theo_tok > 0 THEN cache_theo_tok ELSE 0 END)::bigint AS cache_theo_sum,
+            COALESCE(sum(tps_milli) FILTER (WHERE tps_milli IS NOT NULL AND tps_milli > 0), 0)::bigint AS tps_sum,
+            count(*) FILTER (WHERE tps_milli IS NOT NULL AND tps_milli > 0)::bigint AS tps_cnt
+        FROM scoped_logs
+        GROUP BY 1, 2, 3, 4, 5
+    ),
+    req_model_prov_agg AS (
+        SELECT
+            b_at AS bucket_at,
+            'request_model_provider'::text AS grain,
+            'all'::text AS org_ref,
+            req_model AS model_ref,
+            prov_id AS provider_ref,
+            ''::text AS key_ref,
+            sum(elig)::bigint, sum(succ)::bigint, sum(fail)::bigint, sum(excl)::bigint, sum(unk_h)::bigint,
+            count(DISTINCT uid) FILTER (WHERE uid IS NOT NULL AND fail > 0)::bigint,
+            count(DISTINCT org_id) FILTER (WHERE fail > 0)::bigint,
+            COALESCE(max(fail) FILTER (WHERE uid IS NOT NULL), 0)::bigint,
+            sum(auth_f)::bigint, sum(pay_f)::bigint, sum(up_lim)::bigint, sum(loc_sup_lim)::bigint, sum(loc_call_lim)::bigint,
+            sum(up_5xx)::bigint, sum(tr_f)::bigint, sum(to_f)::bigint, sum(intr_f)::bigint,
+            0::bigint, 0::bigint, 0::bigint, sum(exh_f)::bigint,
+            sum(in_tok)::bigint, sum(out_tok)::bigint, sum(c_units)::numeric(38, 0),
+            0::numeric(38, 0), 0::bigint,
+            ARRAY[0,0,0,0,0,0,0,0,0,0]::bigint[],
+            ARRAY[0,0,0,0,0,0,0,0,0,0]::bigint[],
+            COALESCE(sum(cache_read_sum), 0)::bigint,
+            COALESCE(sum(cache_write_sum), 0)::bigint,
+            COALESCE(sum(cache_theo_sum), 0)::bigint,
+            COALESCE(sum(tps_sum), 0)::bigint,
+            COALESCE(sum(tps_cnt), 0)::bigint,
+            0::numeric(38, 0)
+        FROM req_model_prov_per_user
+        GROUP BY 1, 4, 5
+    ),
+    scoped_attempts AS (
+        SELECT
+            date_trunc('minute', a.started_at) AS b_at,
+            a.organization_id AS org_id,
+            a.request_id,
+            COALESCE(NULLIF(a.requested_model, ''), NULLIF(a.final_model, ''), NULLIF(a.model_id, ''), NULLIF(a.upstream_model, ''), 'unknown')::text AS att_model,
+            COALESCE(NULLIF(a.provider_id, ''), 'unassigned')::text AS prov_id,
+            COALESCE(NULLIF(a.provider_key_id, ''), '')::text AS key_id,
+            a.result,
+            a.health_outcome,
+            a.failure_class,
+            a.http_status,
+            a.latency_ms,
+            a.supplier_cost_units
+        FROM public.usage_attempts AS a
+        WHERE a.started_at >= from_at
+          AND a.started_at < to_at
+          AND a.result <> 'hedge_lost'
+          AND (
+              NOT has_allowlist
+              OR EXISTS (
+                  SELECT 1 FROM pulse_read.authorized_orgs ao
+                  WHERE ao.reader_role = session_user AND ao.organization_id = a.organization_id
+              )
+          )
+    ),
+    attempt_req_folded AS (
+        SELECT
+            a.b_at,
+            a.org_id,
+            a.request_id,
+            a.att_model,
+            a.prov_id,
+            bool_or(a.health_outcome = 'failure') AS had_fault,
+            l.status AS final_req_status,
+            l.uid
+        FROM scoped_attempts AS a
+        LEFT JOIN scoped_logs AS l
+          ON l.org_id = a.org_id AND l.request_id = a.request_id
+        GROUP BY 1, 2, 3, 4, 5, 7, 8
+    ),
+    attempt_prov_rescue AS (
+        SELECT
+            b_at, att_model, prov_id,
+            count(*) FILTER (WHERE had_fault)::bigint AS fault_reqs,
+            count(*) FILTER (WHERE had_fault AND final_req_status = 'succeeded')::bigint AS rescued_reqs,
+            count(DISTINCT uid) FILTER (WHERE had_fault AND uid IS NOT NULL)::bigint AS fault_users,
+            count(DISTINCT org_id) FILTER (WHERE had_fault)::bigint AS fault_orgs
+        FROM attempt_req_folded
+        GROUP BY 1, 2, 3
+    ),
+    attempt_prov_agg AS (
+        SELECT
+            a.b_at AS bucket_at,
+            'attempt_model_provider'::text AS grain,
+            'all'::text AS org_ref,
+            a.att_model AS model_ref,
+            a.prov_id AS provider_ref,
+            ''::text AS key_ref,
+            count(*) FILTER (WHERE a.health_outcome IN ('success', 'failure'))::bigint AS eligible,
+            count(*) FILTER (WHERE a.health_outcome = 'success')::bigint AS succeeded,
+            count(*) FILTER (WHERE a.health_outcome = 'failure')::bigint AS failed,
+            count(*) FILTER (WHERE a.health_outcome NOT IN ('success', 'failure') AND a.health_outcome IS NOT NULL)::bigint AS excluded,
+            count(*) FILTER (WHERE a.health_outcome IS NULL)::bigint AS unknown_health,
+            COALESCE(max(r.fault_users), 0)::bigint AS affected_users,
+            COALESCE(max(r.fault_orgs), 0)::bigint AS affected_orgs,
+            0::bigint AS largest_user_failures,
+            count(*) FILTER (WHERE a.http_status IN (401, 403))::bigint AS auth_failed,
+            count(*) FILTER (WHERE a.http_status = 402)::bigint AS payment_failed,
+            count(*) FILTER (WHERE a.http_status = 429)::bigint AS upstream_limited,
+            0::bigint AS local_supply_limited,
+            0::bigint AS local_caller_limited,
+            count(*) FILTER (WHERE a.http_status >= 500 AND a.http_status <= 599)::bigint AS upstream_5xx,
+            count(*) FILTER (WHERE a.failure_class = 'TRANSPORT_FAILURE')::bigint AS transport_failed,
+            count(*) FILTER (WHERE a.failure_class = 'TIMEOUT')::bigint AS timed_out,
+            0::bigint AS interrupted,
+            count(*) FILTER (WHERE a.failure_class = 'EMPTY_OUTPUT')::bigint AS empty_output,
+            COALESCE(max(r.fault_reqs), 0)::bigint AS attempt_fault_reqs,
+            COALESCE(max(r.rescued_reqs), 0)::bigint AS rescued,
+            0::bigint AS exhausted,
+            0::bigint AS input_tokens,
+            0::bigint AS output_tokens,
+            0::numeric(38, 0) AS client_cost_units,
+            COALESCE(sum(a.supplier_cost_units), 0)::numeric(38, 0) AS supplier_cost_units,
+            count(*) FILTER (WHERE a.supplier_cost_units IS NULL)::bigint AS unknown_cost_count,
+            ARRAY[0,0,0,0,0,0,0,0,0,0]::bigint[] AS ttft_histogram,
+            ARRAY[
+                count(*) FILTER (WHERE a.latency_ms <= 100),
+                count(*) FILTER (WHERE a.latency_ms > 100 AND a.latency_ms <= 250),
+                count(*) FILTER (WHERE a.latency_ms > 250 AND a.latency_ms <= 500),
+                count(*) FILTER (WHERE a.latency_ms > 500 AND a.latency_ms <= 1000),
+                count(*) FILTER (WHERE a.latency_ms > 1000 AND a.latency_ms <= 2500),
+                count(*) FILTER (WHERE a.latency_ms > 2500 AND a.latency_ms <= 5000),
+                count(*) FILTER (WHERE a.latency_ms > 5000 AND a.latency_ms <= 10000),
+                count(*) FILTER (WHERE a.latency_ms > 10000 AND a.latency_ms <= 30000),
+                count(*) FILTER (WHERE a.latency_ms > 30000 AND a.latency_ms <= 60000),
+                count(*) FILTER (WHERE a.latency_ms > 60000)
+            ]::bigint[] AS latency_histogram,
+            0::bigint AS cache_read_tokens,
+            0::bigint AS cache_write_tokens,
+            0::bigint AS cache_theoretical_tokens,
+            0::bigint AS tps_milli_sum,
+            0::bigint AS tps_count,
+            COALESCE(sum(a.supplier_cost_units) FILTER (WHERE a.health_outcome = 'failure'), 0)::numeric(38, 0) AS failed_supplier_cost_units
+        FROM scoped_attempts AS a
+        LEFT JOIN attempt_prov_rescue AS r
+          ON r.b_at = a.b_at AND r.att_model = a.att_model AND r.prov_id = a.prov_id
+        GROUP BY 1, 4, 5
+    ),
+    attempt_key_agg AS (
+        SELECT
+            a.b_at AS bucket_at,
+            'attempt_model_key'::text AS grain,
+            'all'::text AS org_ref,
+            a.att_model AS model_ref,
+            a.prov_id AS provider_ref,
+            a.key_id AS key_ref,
+            count(*) FILTER (WHERE a.health_outcome IN ('success', 'failure'))::bigint,
+            count(*) FILTER (WHERE a.health_outcome = 'success')::bigint,
+            count(*) FILTER (WHERE a.health_outcome = 'failure')::bigint,
+            count(*) FILTER (WHERE a.health_outcome NOT IN ('success', 'failure') AND a.health_outcome IS NOT NULL)::bigint,
+            count(*) FILTER (WHERE a.health_outcome IS NULL)::bigint,
+            0::bigint, 0::bigint, 0::bigint,
+            count(*) FILTER (WHERE a.http_status IN (401, 403))::bigint,
+            count(*) FILTER (WHERE a.http_status = 402)::bigint,
+            count(*) FILTER (WHERE a.http_status = 429)::bigint,
+            0::bigint, 0::bigint,
+            count(*) FILTER (WHERE a.http_status >= 500 AND a.http_status <= 599)::bigint,
+            count(*) FILTER (WHERE a.failure_class = 'TRANSPORT_FAILURE')::bigint,
+            count(*) FILTER (WHERE a.failure_class = 'TIMEOUT')::bigint,
+            0::bigint,
+            count(*) FILTER (WHERE a.failure_class = 'EMPTY_OUTPUT')::bigint,
+            0::bigint, 0::bigint, 0::bigint,
+            0::bigint, 0::bigint,
+            0::numeric(38, 0),
+            COALESCE(sum(a.supplier_cost_units), 0)::numeric(38, 0),
+            count(*) FILTER (WHERE a.supplier_cost_units IS NULL)::bigint,
+            ARRAY[0,0,0,0,0,0,0,0,0,0]::bigint[],
+            ARRAY[0,0,0,0,0,0,0,0,0,0]::bigint[],
+            0::bigint, 0::bigint, 0::bigint, 0::bigint, 0::bigint,
+            COALESCE(sum(a.supplier_cost_units) FILTER (WHERE a.health_outcome = 'failure'), 0)::numeric(38, 0)
+        FROM scoped_attempts AS a
+        WHERE a.key_id <> ''
+        GROUP BY 1, 4, 5, 6
+    )
+    SELECT * FROM req_model_agg
+    UNION ALL
+    SELECT * FROM req_model_prov_agg
+    UNION ALL
+    SELECT * FROM attempt_prov_agg
+    UNION ALL
+    SELECT * FROM attempt_key_agg;
+END;
+$$;
+
 -- Exact least-privilege grants inside the same transaction
 REVOKE ALL ON FUNCTION pulse_read.traffic_v1(timestamptz, timestamptz) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pulse_read.traffic_v2(timestamptz, timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.top_users_v1(timestamptz, timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.supply_v1() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.error_summary_v1(timestamptz, timestamptz) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pulse_read.traffic_v1(timestamptz, timestamptz) TO gatepulse_reader;
+GRANT EXECUTE ON FUNCTION pulse_read.traffic_v2(timestamptz, timestamptz) TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.top_users_v1(timestamptz, timestamptz) TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.supply_v1() TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.error_summary_v1(timestamptz, timestamptz) TO gatepulse_reader;

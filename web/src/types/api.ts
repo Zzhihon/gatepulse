@@ -1,6 +1,10 @@
 export type Lifecycle = 'emerging' | 'degraded' | 'resolved';
 export type Confidence = 'observed' | 'suspected' | 'confirmed';
-export type PublicState = 'operational' | 'degraded' | 'outage' | 'maintenance' | 'unknown';
+export type PrevalenceLevel = 'widespread' | 'frequent' | 'localized' | 'isolated';
+export type ImpactDomain = 'experience' | 'latency' | 'quota' | 'cost' | 'auth' | 'cache';
+export type ModelHealthStatus = 'healthy' | 'degraded' | 'critical';
+export type KlineRange = '15m' | '1h' | '6h' | '24h' | '7d';
+export type KlineMetric = 'failure' | 'latency' | 'cache';
 
 export interface EvidenceItem {
   code: string;
@@ -21,15 +25,27 @@ export interface ErrorSignature {
   sample: string;
 }
 
-export interface ExternalSignal {
-  entity_kind: string;
-  entity_id: string;
-  source_kind: string;
-  topic: string;
-  mentions: number;
-  authors: number;
-  confidence: number;
-  observed_at: string;
+export interface AffectedKeySummary {
+  key_ref: string;
+  key_name: string;
+  eligible: number;
+  failed: number;
+  failure_ratio: number;
+  auth_failed: number;
+  upstream_limited: number;
+  upstream_5xx: number;
+  key_state: string;
+  balance_display: string;
+}
+
+export interface PeerProviderSummary {
+  provider_ref: string;
+  provider_name: string;
+  eligible: number;
+  failed: number;
+  failure_ratio: number;
+  rescued_ratio: number;
+  is_current: boolean;
 }
 
 export interface Phenomenon {
@@ -67,12 +83,23 @@ export interface Phenomenon {
   public_draft: string;
   evidence: EvidenceItem[];
   error_signatures?: ErrorSignature[];
-  external_signals: ExternalSignal[];
   llm_explanation?: string;
-  latest_verdict?: string;
   opened_at: string;
   updated_at: string;
   resolved_at?: string;
+  // Enriched read-time context
+  provider_name?: string;
+  duration_seconds: number;
+  baseline_failure_ratio: number;
+  p95_latency_ms: number;
+  supplier_credits?: string;
+  active_key_state?: string;
+  balance_display?: string;
+  affected_keys?: AffectedKeySummary[];
+  peer_providers?: PeerProviderSummary[];
+  prevalence_level?: PrevalenceLevel | string;
+  prevalence_score?: number;
+  impact_domain?: ImpactDomain | string;
 }
 
 export interface MatrixRow {
@@ -91,123 +118,48 @@ export interface MatrixRow {
   balance_display: string;
 }
 
-export interface UserErrorEntry {
-  bucket_at: string;
-  rank: number;
-  user_ref: string;
-  org_ref: string;
+export interface ModelHealthRow {
   model_ref: string;
-  requests: number;
+  eligible: number;
   failed: number;
-  failure_ratio: number;
-  local_quota_count: number;
-  upstream_quota_count: number;
-  billing_rejected_count: number;
-  forbidden_count: number;
-  quota_scope_type?: string;
-  quota_metric?: string;
-  quota_window_kind?: string;
-  quota_reset_at?: string;
-  cost_units: string;
-  dominant_error: string;
+  success_ratio: number;
+  p50_ttft_ms: number;
+  p95_ttft_ms: number;
+  p95_latency_ms: number;
+  cache_hit_ratio: number;
+  has_cache_data?: boolean;
+  has_ttft_data?: boolean;
+  avg_tps: number;
+  interrupted_ratio: number;
+  empty_output_ratio: number;
+  client_credits: string;
+  supplier_credits: string;
+  wasted_fail_credits: string;
+  rescued: number;
+  affected_users: number;
+  active_issue_count: number;
+  status: ModelHealthStatus | string;
 }
 
-export interface SubscriptionProfile {
-  id: string;
-  pool_id: string;
-  display_name: string;
-  provider_ref: string;
-  billing_mode: string;
-  window_kind: string;
-  window_seconds: number;
-  timezone: string;
-  reset_rule: string;
-  consumption: string;
-  manual_ceiling?: string;
-  member_keys: string[];
-  notes?: string;
-  version: number;
-  updated_at: string;
-}
-
-export interface QuotaBaseline {
-  pool_id: string;
-  profile_version: number;
-  version: number;
-  consumption_metric: string;
-  ceiling: string;
-  median: string;
-  mad: string;
-  sample_count: number;
-  confidence: string;
-  quarantined: boolean;
-  quarantine_count: number;
-  computed_at: string;
-}
-
-export interface TimeCell {
-  label: string;
-  state: PublicState;
-}
-
-export interface PublicModel {
-  slug: string;
-  name: string;
-  group?: string;
-  state: PublicState;
-  since: string;
-  updated_at: string;
-  history: TimeCell[];
-}
-
-export interface PublicBanner {
-  id: string;
-  title: string;
-  message: string;
-  kind: 'info' | 'warning' | 'maintenance';
-  starts_at: string;
-  ends_at: string;
-}
-
-export interface PublicSnapshot {
-  version: number;
-  revision: string;
-  site_title: string;
-  site_subtitle: string;
-  generated_at: string;
-  valid_until: string;
-  overall: PublicState;
-  models: PublicModel[];
-  banners?: PublicBanner[];
-}
-
-export interface PublicModelCatalogEntry {
-  slug: string;
-  name: string;
-  group: string;
-  model_ref: string;
-  enabled: boolean;
-  sort_order: number;
-}
-
-export interface StatusOverride {
-  id: string;
-  model_slug: string;
-  state: PublicState;
-  reason: string;
-  actor_ref: string;
-  starts_at: string;
-  ends_at: string;
-}
-
-export interface AuditLog {
-  id: string;
-  ts: string;
-  actor_ref: string;
-  action: string;
-  target_ref: string;
-  detail: string;
-  diff_hash: string;
+export interface BusinessHealth {
+  cache_hit_ratio: number;
+  cache_hit_baseline_ratio: number;
+  has_cache_data?: boolean;
+  has_ttft_data?: boolean;
+  p50_ttft_ms: number;
+  p95_ttft_ms: number;
+  p95_latency_ms: number;
+  avg_tps: number;
+  success_ratio: number;
+  success_baseline_ratio: number;
+  rescued_count_5m: number;
+  interrupted_ratio: number;
+  empty_output_ratio: number;
+  client_credits_5m: string;
+  supplier_credits_5m: string;
+  wasted_fail_credits_5m: string;
+  affected_users_5m: number;
+  model_health_grid: ModelHealthRow[];
 }
 
 export interface OverviewResponse {
@@ -225,22 +177,48 @@ export interface OverviewResponse {
     supply_risks: number;
     single_user_loops: number;
   };
+  business_health?: BusinessHealth;
+  ranked_issues?: Phenomenon[];
   hot_feed: Phenomenon[];
   supply_feed: Phenomenon[];
   single_user_feed: Phenomenon[];
   resolved_feed: Phenomenon[];
   matrix: MatrixRow[];
-  top_users: UserErrorEntry[];
-  profiles: SubscriptionProfile[];
-  baselines: QuotaBaseline[];
-  public_catalog: PublicModelCatalogEntry[];
-  public_banners: PublicBanner[];
-  public_overrides: StatusOverride[];
-  public_snapshot?: PublicSnapshot;
-  links?: {
-    srenautix_url?: string;
-    grafana_url?: string;
-  };
+}
+
+export interface KlineCandle {
+  ts: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  requests: number;
+  failed: number;
+  affected_users: number;
+  rescued: number;
+  supplier_credits: string;
+  p95_ms: number;
+  cache_hit_ratio: number;
+  auth_failed: number;
+  upstream_limited: number;
+  upstream_5xx: number;
+  interrupted: number;
+  empty_output: number;
+  wasted_fail_credits: string;
+}
+
+export interface KlineResponse {
+  model: string;
+  provider: string;
+  provider_name: string;
+  range: KlineRange;
+  metric: KlineMetric;
+  interval_seconds: number;
+  from: string;
+  to: string;
+  baseline?: number;
+  has_cache_data?: boolean;
+  candles: KlineCandle[];
 }
 
 export interface ExplanationResponse {

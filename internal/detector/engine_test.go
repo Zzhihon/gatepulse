@@ -2,6 +2,7 @@ package detector
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,5 +91,56 @@ func TestDetectorClassifiesSubscriptionCliffRescuedSupplyAndSingleUserLoop(t *te
 	}
 	if gptHot >= glmHot {
 		t.Fatalf("single-user loop hot score (%.1f) must be demoted below multi-user GLM cliff (%.1f)", gptHot, glmHot)
+	}
+}
+
+func TestDominantUserShareSingleUserWithoutLargestUserFailures(t *testing.T) {
+	b := &aggBucket{
+		eligible:        21,
+		failed:          9,
+		affectedUsers:   1,
+		largestUserFail: 0,
+	}
+	if got := b.dominantUserShare(); got != 1.0 {
+		t.Fatalf("expected dominantUserShare()=1.0 for 1 affected user when largestUserFail=0, got %v", got)
+	}
+
+	// Zero failures still returns 0
+	bZero := &aggBucket{eligible: 21, failed: 0, affectedUsers: 1, largestUserFail: 0}
+	if got := bZero.dominantUserShare(); got != 0 {
+		t.Fatalf("expected dominantUserShare()=0 when failed=0, got %v", got)
+	}
+
+	// End-to-end Evaluate check on attempt_model_provider bucket (where largest_user_failures=0 in CCHP SQL)
+	now := time.Now().UTC().Truncate(time.Minute)
+	provUUID := "7a3f1b2c-1234-5678-9abc-def012345678"
+	res := Evaluate(EvalInput{
+		Now:      now,
+		SourceID: "cchp-prod",
+		AttemptProv1m: []domain.TrafficBucket{
+			{
+				SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "deepseek-v4.1-flash-1017", ProviderRef: provUUID,
+				Eligible: 11, Succeeded: 2, Failed: 9,
+				AffectedUsers: 1, AffectedOrgs: 1, LargestUserFailures: 0,
+				AuthFailed: 9,
+			},
+		},
+	})
+	if len(res.Phenomena) != 1 {
+		t.Fatalf("expected 1 phenomenon, got %d", len(res.Phenomena))
+	}
+	p := res.Phenomena[0]
+	if !p.SingleUserLoop {
+		t.Fatalf("expected SingleUserLoop=true for 1 affected user, got %+v", p)
+	}
+	if p.DominantUserShare != 1.0 {
+		t.Fatalf("expected DominantUserShare=1.0, got %v", p.DominantUserShare)
+	}
+	if !strings.Contains(p.Headline, "仅 1 人，占比 100%") {
+		t.Fatalf("expected headline to report '仅 1 人，占比 100%%', got %q", p.Headline)
+	}
+	if strings.Contains(p.EntityDisplay, provUUID) || !strings.Contains(p.EntityDisplay, "#7a3f1b2c") {
+		t.Fatalf("expected UUID fallback '#7a3f1b2c' when supply lacks provider name, got %q", p.EntityDisplay)
 	}
 }

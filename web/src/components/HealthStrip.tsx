@@ -1,0 +1,216 @@
+import { ChevronRight } from 'lucide-react';
+import type { BusinessHealth, KlineMetric, OverviewResponse } from '../types/api';
+import {
+  formatCredits,
+  formatLatencyMs,
+  formatPct,
+  formatSignedPP,
+  parseCredits,
+} from '../utils/format';
+
+interface HealthStripProps {
+  health?: BusinessHealth;
+  kpis: OverviewResponse['kpis'];
+  onOpenPlatformTrend: (metric: KlineMetric) => void;
+}
+
+export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripProps) {
+  const hasCacheData =
+    health?.has_cache_data ??
+    Boolean(health && (health.cache_hit_ratio > 0 || health.cache_hit_baseline_ratio > 0));
+
+  const cacheRatio = health?.cache_hit_ratio ?? 0;
+  const cacheBase = health?.cache_hit_baseline_ratio ?? 0;
+  const cacheDelta = cacheRatio - cacheBase;
+  const cacheStatus: 'ok' | 'warn' | 'crit' | 'neutral' = !hasCacheData
+    ? 'neutral'
+    : cacheRatio < 0.55 || cacheDelta <= -0.15
+      ? 'crit'
+      : cacheRatio < 0.72 || cacheDelta <= -0.08
+        ? 'warn'
+        : 'ok';
+  const cacheBadge = !hasCacheData
+    ? '待开启 V2 采集'
+    : cacheStatus === 'crit'
+      ? '偏低 · 推高成本'
+      : cacheStatus === 'warn'
+        ? '较基线走低'
+        : '命中健康';
+
+  const hasTTFT = health?.has_ttft_data ?? Boolean(health && health.p95_ttft_ms > 0);
+  const primaryLatMs = hasTTFT && (health?.p95_ttft_ms ?? 0) > 0
+    ? (health?.p95_ttft_ms ?? 0)
+    : (health?.p95_latency_ms ?? 0);
+  const latLabel = hasTTFT && (health?.p95_ttft_ms ?? 0) > 0 ? 'P95 首字' : 'P95 总耗时';
+  const latStatus: 'ok' | 'warn' | 'crit' | 'neutral' = primaryLatMs <= 0
+    ? 'neutral'
+    : (hasTTFT ? primaryLatMs >= 5000 : primaryLatMs >= 20000)
+      ? 'crit'
+      : (hasTTFT ? primaryLatMs >= 2500 : primaryLatMs >= 10000)
+        ? 'warn'
+        : 'ok';
+  const latBadge = primaryLatMs <= 0
+    ? '暂无样本'
+    : latStatus === 'crit'
+      ? '响应偏慢'
+      : latStatus === 'warn'
+        ? '局部偏慢'
+        : '响应流畅';
+
+  const succRatio = health?.success_ratio ?? (kpis.requests_5m > 0 ? (kpis.requests_5m - kpis.failed_5m) / kpis.requests_5m : 1);
+  const succBase = health?.success_baseline_ratio ?? succRatio;
+  const succDelta = succRatio - succBase;
+  const rescued5m = health?.rescued_count_5m ?? kpis.rescued_5m;
+  const succStatus: 'ok' | 'warn' | 'crit' =
+    kpis.requests_5m === 0
+      ? 'ok'
+      : succRatio < 0.90
+        ? 'crit'
+        : succRatio < 0.97
+          ? 'warn'
+          : 'ok';
+  const succBadge = succStatus === 'crit' ? '成功率告警' : succStatus === 'warn' ? '略有波动' : '大盘可控';
+
+  const intrRatio = health?.interrupted_ratio ?? 0;
+  const emptyRatio = health?.empty_output_ratio ?? 0;
+  const streamIssueRatio = intrRatio + emptyRatio;
+  const streamStatus: 'ok' | 'warn' | 'crit' =
+    streamIssueRatio >= 0.03 ? 'crit' : streamIssueRatio >= 0.008 ? 'warn' : 'ok';
+  const streamBadge = streamStatus === 'crit' ? '断流偏高' : streamStatus === 'warn' ? '略有抬头' : '输出稳定';
+
+  const supCredits = parseCredits(health?.supplier_credits_5m);
+  const wastedCredits = parseCredits(health?.wasted_fail_credits_5m);
+  const wasteShare = supCredits > 0 ? wastedCredits / supCredits : 0;
+  const affectedUsers = health?.affected_users_5m ?? 0;
+  const costStatus: 'ok' | 'warn' | 'crit' =
+    wasteShare >= 0.15 ? 'crit' : wasteShare >= 0.05 || wastedCredits >= 5 ? 'warn' : 'ok';
+  const costBadge =
+    wastedCredits > 0 ? `无效损耗 ${formatCredits(health?.wasted_fail_credits_5m)} Cr` : '损耗极低';
+
+  return (
+    <section className="health-strip" aria-label="核心经营与体验健康指标">
+      {/* 1. Prompt Cache Hit Rate */}
+      <button
+        type="button"
+        className={`vital-card st-${cacheStatus} is-clickable`}
+        onClick={() => onOpenPlatformTrend('cache')}
+        title="点击查看全站缓存命中率趋势"
+      >
+        <div className="vital-top">
+          <span className="vital-label">Prompt 缓存命中率</span>
+          <span className={`badge badge-${cacheStatus}`}>{cacheBadge}</span>
+        </div>
+        <div className="vital-mid">
+          <span className={`vital-value ${hasCacheData ? cacheStatus : 'muted'}`}>
+            {hasCacheData ? formatPct(cacheRatio, 1) : '—'}
+          </span>
+          <span className="vital-drill">
+            趋势 <ChevronRight size={13} />
+          </span>
+        </div>
+        <div className="vital-foot">
+          <span className={`vital-delta ${hasCacheData && cacheDelta < -0.05 ? 'text-crit' : 'text-muted'}`}>
+            {hasCacheData ? `较基线 ${formatSignedPP(cacheDelta, 1)}` : '当前为 V1 遥测'}
+          </span>
+          <span className="vital-note">
+            {hasCacheData ? `30m 基线 ${formatPct(cacheBase, 1)}` : '升级 traffic_v2 后自动采集'}
+          </span>
+        </div>
+      </button>
+
+      {/* 2. First-Token Latency & TPS */}
+      <button
+        type="button"
+        className={`vital-card st-${latStatus} is-clickable`}
+        onClick={() => onOpenPlatformTrend('latency')}
+        title="点击查看全站时延趋势"
+      >
+        <div className="vital-top">
+          <span className="vital-label">首字时延与均速</span>
+          <span className={`badge badge-${latStatus}`}>{latBadge}</span>
+        </div>
+        <div className="vital-mid">
+          <span className={`vital-value ${latStatus === 'neutral' ? 'muted' : latStatus}`}>
+            {formatLatencyMs(primaryLatMs)}
+          </span>
+          <span className="vital-drill">
+            趋势 <ChevronRight size={13} />
+          </span>
+        </div>
+        <div className="vital-foot">
+          <span className="vital-delta mono">
+            {(health?.avg_tps ?? 0) > 0 ? `${health!.avg_tps.toFixed(1)} tok/s` : latLabel}
+          </span>
+          <span className="vital-note">
+            {hasTTFT && (health?.p50_ttft_ms ?? 0) > 0
+              ? `P50 ${formatLatencyMs(health!.p50_ttft_ms)} · 耗时 ${formatLatencyMs(health!.p95_latency_ms)}`
+              : `${latLabel} · 近 5 分钟`}
+          </span>
+        </div>
+      </button>
+
+      {/* 3. Overall Request Success Rate */}
+      <button
+        type="button"
+        className={`vital-card st-${succStatus} is-clickable`}
+        onClick={() => onOpenPlatformTrend('failure')}
+        title={`30m 基线 ${formatPct(succBase, 1)}（较基线 ${formatSignedPP(succDelta, 1)}）· 点击查看全站趋势`}
+      >
+        <div className="vital-top">
+          <span className="vital-label">整体请求成功率</span>
+          <span className={`badge badge-${succStatus}`}>{succBadge}</span>
+        </div>
+        <div className="vital-mid">
+          <span className={`vital-value ${succStatus}`}>
+            {kpis.requests_5m > 0 ? formatPct(succRatio, 1) : '100.0%'}
+          </span>
+          <span className="vital-drill">
+            趋势 <ChevronRight size={13} />
+          </span>
+        </div>
+        <div className="vital-foot">
+          <span className={`vital-delta ${rescued5m > 0 ? 'text-cobalt' : succDelta < -0.02 ? 'text-crit' : 'text-muted'}`}>
+            {rescued5m > 0 ? `容灾兜底 ${rescued5m.toLocaleString()} 次` : `较基线 ${formatSignedPP(succDelta, 1)}`}
+          </span>
+          <span className="vital-note">
+            5m 请求 {kpis.requests_5m.toLocaleString()}
+          </span>
+        </div>
+      </button>
+
+      {/* 4. Interrupted & Empty Output Rate */}
+      <div className={`vital-card st-${streamStatus}`}>
+        <div className="vital-top">
+          <span className="vital-label">中途中断与空输出</span>
+          <span className={`badge badge-${streamStatus}`}>{streamBadge}</span>
+        </div>
+        <div className="vital-mid">
+          <span className={`vital-value ${streamStatus}`}>
+            {formatPct(streamIssueRatio, 2)}
+          </span>
+        </div>
+        <div className="vital-foot">
+          <span className="vital-delta mono">中断 {formatPct(intrRatio, 2)}</span>
+          <span className="vital-note">空输出 {formatPct(emptyRatio, 2)}</span>
+        </div>
+      </div>
+
+      {/* 5. Platform Cost & Wasted Failure Spend */}
+      <div className={`vital-card st-${costStatus}`}>
+        <div className="vital-top">
+          <span className="vital-label">平台成本与无效损耗</span>
+          <span className={`badge badge-${costStatus}`}>{costBadge}</span>
+        </div>
+        <div className="vital-mid">
+          <span className={`vital-value ${costStatus === 'ok' ? '' : costStatus}`}>
+            {formatCredits(health?.supplier_credits_5m)} <span className="vital-unit">Cr</span>
+          </span>
+        </div>
+        <div className="vital-foot">
+          <span className="vital-delta mono">计费 {formatCredits(health?.client_credits_5m)} Cr</span>
+          <span className="vital-note">波及 {affectedUsers} 人 · 近 5m</span>
+        </div>
+      </div>
+    </section>
+  );
+}

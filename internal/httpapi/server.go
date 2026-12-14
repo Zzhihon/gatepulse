@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"path"
 	"sort"
@@ -75,6 +77,7 @@ func (s *Server) Handler(publicHandler http.Handler) http.Handler {
 
 	// Authenticated internal APIs
 	mux.HandleFunc("GET /api/overview", s.requireAuth(s.handleOverview))
+	mux.HandleFunc("GET /api/kline", s.requireAuth(s.handleKline))
 	mux.HandleFunc("GET /api/phenomena", s.requireAuth(s.handleListPhenomena))
 	mux.HandleFunc("GET /api/phenomena/{id}", s.requireAuth(s.handleGetPhenomenon))
 	mux.HandleFunc("POST /api/phenomena/{id}/feedback", s.requireAuth(s.handleFeedback))
@@ -109,10 +112,16 @@ func (s *Server) Handler(publicHandler http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/audit", s.requireAuth(s.handleListAudit))
 
 	// Optional combined-mode delegation for single-container quickstart (--role=all)
-	if publicHandler != nil {
+	if publicHandler != nil && s.cfg.PublicStatus.Enabled {
 		mux.Handle("GET /api/public/", publicHandler)
 		mux.Handle("GET /status", publicHandler)
 		mux.Handle("GET /status/", publicHandler)
+	} else if !s.cfg.PublicStatus.Enabled {
+		mux.HandleFunc("GET /status", http.NotFound)
+		mux.HandleFunc("GET /status/", http.NotFound)
+		mux.HandleFunc("GET /api/public/", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "public status disabled"})
+		})
 	}
 
 	mux.HandleFunc("GET /assets/", s.handleStaticAsset)
@@ -182,34 +191,36 @@ type matrixRow struct {
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string) {
 	ctx := r.Context()
 	now := time.Now().UTC()
-	lastOK, lastErr, stale := s.runner.Status()
+	var lastOK time.Time
+	var lastErr string
+	var stale bool
+	var pubSnap *domain.PublicSnapshot
+	if s.runner != nil {
+		lastOK, lastErr, stale = s.runner.Status()
+		pubSnap = s.runner.LatestPublicSnapshot()
+	}
+
+	now5mCut := now.Add(-6 * time.Minute)
+	baseStartCut := now.Add(-36 * time.Minute)
 
 	phenomena, _ := s.store.ListPhenomena(ctx, true, 100)
-	var hotFeed, supplyFeed, singleUserFeed, resolvedFeed []domain.Phenomenon
-	for _, p := range phenomena {
-		if p.Lifecycle == domain.LifecycleResolved {
-			resolvedFeed = append(resolvedFeed, p)
-			continue
-		}
-		if p.SingleUserLoop || p.Cause == domain.CauseCallerQuotaOrBilling {
-			singleUserFeed = append(singleUserFeed, p)
-			continue
-		}
-		hotFeed = append(hotFeed, p)
-		if p.EntityKind == "provider" || p.FailoverRescue || p.Cause.Family() == "quota_supply" {
-			supplyFeed = append(supplyFeed, p)
-		}
-	}
-	sort.Slice(supplyFeed, func(i, j int) bool { return supplyFeed[i].SupplyRisk > supplyFeed[j].SupplyRisk })
-
-	// Build 5m Model × Provider matrix
-	attBuckets, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, domain.GrainAttemptModelProvider, now.Add(-6*time.Minute), now.Add(time.Minute))
-	reqBuckets, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, domain.GrainRequestModel, now.Add(-6*time.Minute), now.Add(time.Minute))
+	// Fetch 35m attempt_model_provider & request_model buckets once: [now-36m, now-6m) for 30m baseline, [now-6m, now+1m) for 5m live metrics.
+	attProvBuckets, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, domain.GrainAttemptModelProvider, baseStartCut, now.Add(time.Minute))
+	attKeyBuckets, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, domain.GrainAttemptModelKey, now5mCut, now.Add(time.Minute))
+	reqBuckets35m, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, domain.GrainRequestModel, baseStartCut, now.Add(time.Minute))
 	supplySnap, _ := s.store.LatestSupplySnapshot(ctx, s.sourceID)
 
 	provMeta := make(map[string]domain.SupplyKeyState)
+	provNames := make(map[string]string)
+	provKeys := make(map[string][]domain.SupplyKeyState)
+	keyMeta := make(map[string]domain.SupplyKeyState)
 	if supplySnap != nil {
 		for _, k := range supplySnap.Keys {
+			keyMeta[k.KeyRef] = k
+			provKeys[k.ProviderRef] = append(provKeys[k.ProviderRef], k)
+			if name := strings.TrimSpace(k.ProviderName); name != "" {
+				provNames[k.ProviderRef] = name
+			}
 			if _, exists := provMeta[k.ProviderRef]; !exists || k.ActiveSuppressionReason != "" || k.UpstreamBalancePausedAt != nil {
 				provMeta[k.ProviderRef] = k
 			}
@@ -217,12 +228,37 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	}
 
 	type mpKey struct{ m, p string }
+	type ratioAcc struct{ eligible, failed int64 }
+
 	agg := make(map[mpKey]*domain.TrafficBucket)
-	for _, b := range attBuckets {
+	baseAgg := make(map[mpKey]*ratioAcc)
+	baseModelAgg := make(map[string]*ratioAcc)
+	for _, b := range attProvBuckets {
 		k := mpKey{m: b.ModelRef, p: b.ProviderRef}
+		if b.BucketAt.Before(now5mCut) {
+			ba := baseAgg[k]
+			if ba == nil {
+				ba = &ratioAcc{}
+				baseAgg[k] = ba
+			}
+			ba.eligible += b.Eligible
+			ba.failed += b.Failed
+
+			bm := baseModelAgg[b.ModelRef]
+			if bm == nil {
+				bm = &ratioAcc{}
+				baseModelAgg[b.ModelRef] = bm
+			}
+			bm.eligible += b.Eligible
+			bm.failed += b.Failed
+			continue
+		}
 		dst := agg[k]
 		if dst == nil {
 			cp := b
+			if len(b.LatencyHistogram) > 0 {
+				cp.LatencyHistogram = append([]int64(nil), b.LatencyHistogram...)
+			}
 			agg[k] = &cp
 		} else {
 			dst.Eligible += b.Eligible
@@ -234,33 +270,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 			dst.AttemptFaultRequests += b.AttemptFaultRequests
 			dst.Rescued += b.Rescued
 			dst.SupplierCostUnits = domain.AddUnits(dst.SupplierCostUnits, b.SupplierCostUnits)
+			dst.LatencyHistogram = mergeLatencyHist(dst.LatencyHistogram, b.LatencyHistogram)
 		}
 	}
+
 	var matrix []matrixRow
 	for k, b := range agg {
 		meta := provMeta[k.p]
-		pName := meta.ProviderName
-		if pName == "" {
-			pName = k.p
-		}
-		keyState := "active"
-		if meta.ActiveSuppressionReason != "" {
-			keyState = "suppressed:" + meta.ActiveSuppressionReason
-		} else if meta.UpstreamBalancePausedAt != nil {
-			keyState = "balance_paused"
-		}
-		balDisp := "未知/无余额接口"
-		if meta.BalanceStatus == "ok" {
-			if meta.BalanceUnlimited {
-				balDisp = "不限额"
-			} else if meta.BalanceAmount != "" {
-				balDisp = meta.BalanceAmount + " " + meta.BalanceUnit
-			}
-		}
 		matrix = append(matrix, matrixRow{
 			ModelRef:        k.m,
 			ProviderRef:     k.p,
-			ProviderName:    pName,
+			ProviderName:    resolveProviderName(k.p, provNames),
 			Eligible:        b.Eligible,
 			Succeeded:       b.Succeeded,
 			Failed:          b.Failed,
@@ -269,23 +289,268 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 			RescuedRatio:    b.RescuedRatio(),
 			P95LatencyMs:    domain.EstimatePercentileMs(b.LatencyHistogram, 0.95),
 			SupplierCredits: b.SupplierCostUnits.FormatCredits(2),
-			ActiveKeyState:  keyState,
-			BalanceDisplay:  balDisp,
+			ActiveKeyState:  formatKeyState(meta),
+			BalanceDisplay:  formatBalanceDisplay(meta),
 		})
 	}
 	sort.Slice(matrix, func(i, j int) bool {
 		if matrix[i].FailureRatio != matrix[j].FailureRatio {
 			return matrix[i].FailureRatio > matrix[j].FailureRatio
 		}
-		return matrix[i].Eligible > matrix[j].Eligible
+		if matrix[i].Eligible != matrix[j].Eligible {
+			return matrix[i].Eligible > matrix[j].Eligible
+		}
+		if matrix[i].ModelRef != matrix[j].ModelRef {
+			return matrix[i].ModelRef < matrix[j].ModelRef
+		}
+		return matrix[i].ProviderRef < matrix[j].ProviderRef
 	})
 
-	// Request-level KPI totals
+	matrixByMP := make(map[mpKey]matrixRow, len(matrix))
+	matrixByModel := make(map[string][]matrixRow)
+	for _, row := range matrix {
+		matrixByMP[mpKey{m: row.ModelRef, p: row.ProviderRef}] = row
+		matrixByModel[row.ModelRef] = append(matrixByModel[row.ModelRef], row)
+	}
+
+	// Aggregate 5m attempt_model_key buckets for per-key breakdown on phenomena
+	type mpkKey struct{ m, p, k string }
+	keyAgg := make(map[mpkKey]*domain.TrafficBucket)
+	for _, b := range attKeyBuckets {
+		if b.KeyRef == "" {
+			continue
+		}
+		kk := mpkKey{m: b.ModelRef, p: b.ProviderRef, k: b.KeyRef}
+		dst := keyAgg[kk]
+		if dst == nil {
+			cp := b
+			keyAgg[kk] = &cp
+		} else {
+			dst.Eligible += b.Eligible
+			dst.Succeeded += b.Succeeded
+			dst.Failed += b.Failed
+			dst.AuthFailed += b.AuthFailed
+			dst.UpstreamLimited += b.UpstreamLimited
+			dst.Upstream5xx += b.Upstream5xx
+		}
+	}
+	keysByMP := make(map[mpKey][]*domain.TrafficBucket)
+	keysByModel := make(map[string][]*domain.TrafficBucket)
+	for kk, b := range keyAgg {
+		mp := mpKey{m: kk.m, p: kk.p}
+		keysByMP[mp] = append(keysByMP[mp], b)
+		keysByModel[kk.m] = append(keysByModel[kk.m], b)
+	}
+
+	enrichPhenomenon := func(p domain.Phenomenon) domain.Phenomenon {
+		rewriteProviderDisplay(&p, provNames)
+
+		endTime := now
+		if p.Lifecycle == domain.LifecycleResolved && p.ResolvedAt != nil {
+			endTime = *p.ResolvedAt
+		}
+		dur := int64(endTime.Sub(p.OpenedAt).Seconds())
+		if dur < 0 {
+			dur = 0
+		}
+		p.DurationSeconds = dur
+
+		if p.ModelRef != "" && p.ProviderRef != "" {
+			if ba := baseAgg[mpKey{m: p.ModelRef, p: p.ProviderRef}]; ba != nil && ba.eligible > 0 {
+				p.BaselineFailureRatio = roundRatio4(float64(ba.failed) / float64(ba.eligible))
+			}
+		} else if p.ModelRef != "" {
+			if bm := baseModelAgg[p.ModelRef]; bm != nil && bm.eligible > 0 {
+				p.BaselineFailureRatio = roundRatio4(float64(bm.failed) / float64(bm.eligible))
+			}
+		}
+
+		if p.ModelRef != "" && p.ProviderRef != "" {
+			if mr, ok := matrixByMP[mpKey{m: p.ModelRef, p: p.ProviderRef}]; ok {
+				p.P95LatencyMs = mr.P95LatencyMs
+				p.SupplierCredits = mr.SupplierCredits
+				p.ActiveKeyState = mr.ActiveKeyState
+				p.BalanceDisplay = mr.BalanceDisplay
+			} else if meta, ok := provMeta[p.ProviderRef]; ok {
+				p.ActiveKeyState = formatKeyState(meta)
+				p.BalanceDisplay = formatBalanceDisplay(meta)
+			}
+		} else if p.ProviderRef != "" {
+			if meta, ok := provMeta[p.ProviderRef]; ok {
+				p.ActiveKeyState = formatKeyState(meta)
+				p.BalanceDisplay = formatBalanceDisplay(meta)
+			}
+		}
+
+		// Build affected_keys (sorted by failed DESC, top 5)
+		var candidates []*domain.TrafficBucket
+		switch {
+		case p.ModelRef != "" && p.ProviderRef != "":
+			candidates = keysByMP[mpKey{m: p.ModelRef, p: p.ProviderRef}]
+		case p.ProviderRef != "":
+			byKey := make(map[string]*domain.TrafficBucket)
+			for kk, b := range keyAgg {
+				if kk.p != p.ProviderRef {
+					continue
+				}
+				dst := byKey[kk.k]
+				if dst == nil {
+					cp := *b
+					byKey[kk.k] = &cp
+				} else {
+					dst.Eligible += b.Eligible
+					dst.Succeeded += b.Succeeded
+					dst.Failed += b.Failed
+					dst.AuthFailed += b.AuthFailed
+					dst.UpstreamLimited += b.UpstreamLimited
+					dst.Upstream5xx += b.Upstream5xx
+				}
+			}
+			for _, b := range byKey {
+				candidates = append(candidates, b)
+			}
+		case p.ModelRef != "":
+			candidates = keysByModel[p.ModelRef]
+		}
+
+		var affected []domain.AffectedKeySummary
+		seenKeys := make(map[string]bool)
+		appendKeySummary := func(b *domain.TrafficBucket) {
+			if seenKeys[b.KeyRef] {
+				return
+			}
+			seenKeys[b.KeyRef] = true
+			meta := keyMeta[b.KeyRef]
+			affected = append(affected, domain.AffectedKeySummary{
+				KeyRef:          b.KeyRef,
+				KeyName:         resolveKeyName(b.KeyRef, keyMeta),
+				Eligible:        b.Eligible,
+				Failed:          b.Failed,
+				FailureRatio:    roundRatio4(b.FailureRatio()),
+				AuthFailed:      b.AuthFailed,
+				UpstreamLimited: b.UpstreamLimited,
+				Upstream5xx:     b.Upstream5xx,
+				KeyState:        formatKeyState(meta),
+				BalanceDisplay:  formatBalanceDisplay(meta),
+			})
+		}
+		for _, b := range candidates {
+			meta := keyMeta[b.KeyRef]
+			if b.Failed > 0 || meta.ActiveSuppressionReason != "" || meta.UpstreamBalancePausedAt != nil {
+				appendKeySummary(b)
+			}
+		}
+		// Include suppressed or balance-paused provider keys even when 5m traffic dropped to zero
+		if p.ProviderRef != "" {
+			for _, k := range provKeys[p.ProviderRef] {
+				if seenKeys[k.KeyRef] {
+					continue
+				}
+				if k.ActiveSuppressionReason != "" || k.UpstreamBalancePausedAt != nil {
+					seenKeys[k.KeyRef] = true
+					affected = append(affected, domain.AffectedKeySummary{
+						KeyRef:         k.KeyRef,
+						KeyName:        resolveKeyName(k.KeyRef, keyMeta),
+						KeyState:       formatKeyState(k),
+						BalanceDisplay: formatBalanceDisplay(k),
+					})
+				}
+			}
+		}
+		// Fallback for non-failure anomalies (e.g., pure latency degradation)
+		if len(affected) == 0 && len(candidates) > 0 {
+			for _, b := range candidates {
+				appendKeySummary(b)
+			}
+		}
+		sort.Slice(affected, func(i, j int) bool {
+			if affected[i].Failed != affected[j].Failed {
+				return affected[i].Failed > affected[j].Failed
+			}
+			if affected[i].FailureRatio != affected[j].FailureRatio {
+				return affected[i].FailureRatio > affected[j].FailureRatio
+			}
+			if affected[i].Eligible != affected[j].Eligible {
+				return affected[i].Eligible > affected[j].Eligible
+			}
+			return affected[i].KeyRef < affected[j].KeyRef
+		})
+		if len(affected) > 5 {
+			affected = affected[:5]
+		}
+		p.AffectedKeys = nonNilSlice(affected)
+
+		// Build peer_providers from matrix rows serving the same model_ref
+		var peers []domain.PeerProviderSummary
+		if p.ModelRef != "" {
+			for _, row := range matrixByModel[p.ModelRef] {
+				peers = append(peers, domain.PeerProviderSummary{
+					ProviderRef:  row.ProviderRef,
+					ProviderName: row.ProviderName,
+					Eligible:     row.Eligible,
+					Failed:       row.Failed,
+					FailureRatio: row.FailureRatio,
+					RescuedRatio: row.RescuedRatio,
+					IsCurrent:    p.ProviderRef != "" && row.ProviderRef == p.ProviderRef,
+				})
+			}
+			sort.Slice(peers, func(i, j int) bool {
+				if peers[i].IsCurrent != peers[j].IsCurrent {
+					return peers[i].IsCurrent
+				}
+				if peers[i].FailureRatio != peers[j].FailureRatio {
+					return peers[i].FailureRatio > peers[j].FailureRatio
+				}
+				if peers[i].Eligible != peers[j].Eligible {
+					return peers[i].Eligible > peers[j].Eligible
+				}
+				return peers[i].ProviderRef < peers[j].ProviderRef
+			})
+		}
+		p.PeerProviders = nonNilSlice(peers)
+		if p.Lifecycle != domain.LifecycleResolved {
+			p.PrevalenceLevel, p.PrevalenceScore, p.ImpactDomain = classifyPrevalence(p)
+		}
+		return p
+	}
+
+	var activeEnriched, hotFeed, supplyFeed, singleUserFeed, resolvedFeed []domain.Phenomenon
+	for _, raw := range phenomena {
+		p := enrichPhenomenon(raw)
+		if p.Lifecycle == domain.LifecycleResolved {
+			resolvedFeed = append(resolvedFeed, p)
+			continue
+		}
+		activeEnriched = append(activeEnriched, p)
+		if p.SingleUserLoop || p.Cause == domain.CauseCallerQuotaOrBilling {
+			singleUserFeed = append(singleUserFeed, p)
+			continue
+		}
+		if p.FailoverRescue {
+			supplyFeed = append(supplyFeed, p)
+			continue
+		}
+		hotFeed = append(hotFeed, p)
+		if p.EntityKind == "provider" || p.Cause.Family() == "quota_supply" {
+			supplyFeed = append(supplyFeed, p)
+		}
+	}
+	sort.Slice(supplyFeed, func(i, j int) bool { return supplyFeed[i].SupplyRisk > supplyFeed[j].SupplyRisk })
+	rankedIssues := buildRankedIssues(activeEnriched)
+	businessHealth := buildBusinessHealth(reqBuckets35m, attProvBuckets, activeEnriched, now5mCut)
+
+	// Request-level KPI totals (5m window)
 	var totalReq, totalFail, totalRescued int64
-	for _, b := range reqBuckets {
+	for _, b := range reqBuckets35m {
+		if b.BucketAt.Before(now5mCut) {
+			continue
+		}
 		totalReq += b.Eligible
 		totalFail += b.Failed
 		totalRescued += b.Rescued
+	}
+	if totalRescued == 0 && businessHealth.RescuedCount5m > 0 {
+		totalRescued = businessHealth.RescuedCount5m
 	}
 
 	topUsers, _ := s.store.ListLatestUserErrors(ctx, 20)
@@ -296,20 +561,23 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	overrides, _ := s.store.ListActiveOverrides(ctx, now)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"generated_at":     now,
-		"source_id":        s.sourceID,
-		"gateway_type":     s.cfg.Gateway.Type,
-		"last_poll_ok_at":  lastOK,
-		"last_error":       lastErr,
-		"data_stale":       stale,
+		"generated_at":          now,
+		"source_id":             s.sourceID,
+		"gateway_type":          s.cfg.Gateway.Type,
+		"public_status_enabled": s.cfg.PublicStatus.Enabled,
+		"last_poll_ok_at":       lastOK,
+		"last_error":            lastErr,
+		"data_stale":            stale,
 		"kpis": map[string]any{
-			"requests_5m":        totalReq,
-			"failed_5m":          totalFail,
-			"rescued_5m":         totalRescued,
-			"active_phenomena":   len(hotFeed),
-			"supply_risks":       len(supplyFeed),
-			"single_user_loops":  len(singleUserFeed),
+			"requests_5m":       totalReq,
+			"failed_5m":         totalFail,
+			"rescued_5m":        totalRescued,
+			"active_phenomena":  len(hotFeed),
+			"supply_risks":      len(supplyFeed),
+			"single_user_loops": len(singleUserFeed),
 		},
+		"business_health":  businessHealth,
+		"ranked_issues":    nonNilSlice(rankedIssues),
 		"hot_feed":         nonNilSlice(hotFeed),
 		"supply_feed":      nonNilSlice(supplyFeed),
 		"single_user_feed": nonNilSlice(singleUserFeed),
@@ -322,7 +590,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 		"public_catalog":   nonNilSlice(catalog),
 		"public_banners":   nonNilSlice(banners),
 		"public_overrides": nonNilSlice(overrides),
-		"public_snapshot":  s.runner.LatestPublicSnapshot(),
+		"public_snapshot":  pubSnap,
 		"links":            s.cfg.Links,
 	})
 }
@@ -334,6 +602,10 @@ func (s *Server) handleListPhenomena(w http.ResponseWriter, r *http.Request, _ s
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	provNames := s.providerNameMap(r.Context())
+	for i := range list {
+		rewriteProviderDisplay(&list[i], provNames)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": nonNilSlice(list)})
 }
 
@@ -344,6 +616,7 @@ func (s *Server) handleGetPhenomenon(w http.ResponseWriter, r *http.Request, _ s
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "phenomenon not found"})
 		return
 	}
+	rewriteProviderDisplay(p, s.providerNameMap(r.Context()))
 	events, _ := s.store.ListPhenomenonEvents(r.Context(), id, 50)
 	feedback, _ := s.store.ListFeedback(r.Context(), id)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -420,6 +693,11 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request, actor str
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "phenomenon not found"})
 		return
 	}
+	if s.explainer == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "explainer unavailable"})
+		return
+	}
+	rewriteProviderDisplay(p, s.providerNameMap(r.Context()))
 	var prof *domain.SubscriptionProfile
 	var bl *domain.QuotaBaseline
 	if p.PoolID != "" {
@@ -752,4 +1030,135 @@ func nonNilSlice[T any](s []T) []T {
 		return []T{}
 	}
 	return s
+}
+
+func (s *Server) providerNameMap(ctx context.Context) map[string]string {
+	provNames := make(map[string]string)
+	supplySnap, err := s.store.LatestSupplySnapshot(ctx, s.sourceID)
+	if err != nil || supplySnap == nil {
+		return provNames
+	}
+	for _, k := range supplySnap.Keys {
+		if name := strings.TrimSpace(k.ProviderName); name != "" {
+			provNames[k.ProviderRef] = name
+		}
+	}
+	return provNames
+}
+
+func rewriteProviderDisplay(p *domain.Phenomenon, provNames map[string]string) {
+	if p == nil {
+		return
+	}
+	ref := p.ProviderRef
+	if ref == "" && p.EntityKind == "provider" {
+		ref = p.EntityRef
+	}
+	if ref == "" {
+		return
+	}
+	pName := resolveProviderName(ref, provNames)
+	p.ProviderName = pName
+	replaceAll := func(oldVal, newVal string) {
+		if oldVal == "" || newVal == "" || oldVal == newVal {
+			return
+		}
+		p.EntityDisplay = strings.ReplaceAll(p.EntityDisplay, oldVal, newVal)
+		p.Headline = strings.ReplaceAll(p.Headline, oldVal, newVal)
+		p.Summary = strings.ReplaceAll(p.Summary, oldVal, newVal)
+	}
+	replaceAll(ref, pName)
+	if p.EntityKind == "provider" && p.EntityRef != "" && p.EntityRef != ref {
+		replaceAll(p.EntityRef, pName)
+	}
+	if realName := strings.TrimSpace(provNames[ref]); realName != "" {
+		if shortTag := shortUUIDTag(ref); shortTag != "" {
+			replaceAll(shortTag, realName)
+		}
+	}
+	if p.EntityDisplay == "" && p.ModelRef != "" && pName != "" {
+		p.EntityDisplay = fmt.Sprintf("%s @ %s", p.ModelRef, pName)
+	}
+}
+
+func shortUUIDTag(ref string) string {
+	if _, err := uuid.Parse(ref); err == nil && len(ref) >= 8 {
+		return "#" + ref[:8]
+	}
+	return ""
+}
+
+func resolveProviderName(provRef string, provNames map[string]string) string {
+	if provRef == "" {
+		return ""
+	}
+	if name := strings.TrimSpace(provNames[provRef]); name != "" {
+		return name
+	}
+	if short := shortUUIDTag(provRef); short != "" {
+		return short
+	}
+	return provRef
+}
+
+func resolveKeyName(keyRef string, keyMeta map[string]domain.SupplyKeyState) string {
+	if keyRef == "" {
+		return ""
+	}
+	if meta, ok := keyMeta[keyRef]; ok {
+		if name := strings.TrimSpace(meta.KeyName); name != "" {
+			return name
+		}
+	}
+	if short := shortUUIDTag(keyRef); short != "" {
+		return short
+	}
+	return keyRef
+}
+
+func formatKeyState(meta domain.SupplyKeyState) string {
+	if meta.ActiveSuppressionReason != "" {
+		return "suppressed:" + meta.ActiveSuppressionReason
+	}
+	if meta.UpstreamBalancePausedAt != nil {
+		return "balance_paused"
+	}
+	if meta.Status != "" {
+		return meta.Status
+	}
+	return "active"
+}
+
+func formatBalanceDisplay(meta domain.SupplyKeyState) string {
+	if meta.BalanceStatus == "ok" {
+		if meta.BalanceUnlimited {
+			return "不限额"
+		}
+		if meta.BalanceAmount != "" {
+			if meta.BalanceUnit != "" {
+				return meta.BalanceAmount + " " + meta.BalanceUnit
+			}
+			return meta.BalanceAmount
+		}
+	}
+	return "未知/无余额接口"
+}
+
+func mergeLatencyHist(dst, src []int64) []int64 {
+	if len(src) == 0 {
+		return dst
+	}
+	if len(dst) < len(src) {
+		grown := make([]int64, len(src))
+		copy(grown, dst)
+		dst = grown
+	}
+	for i := range src {
+		dst[i] += src[i]
+	}
+	return dst
+}
+
+func roundRatio4(v float64) float64 {
+	return math.Round(v*10000) / 10000
 }

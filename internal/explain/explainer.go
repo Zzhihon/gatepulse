@@ -204,12 +204,17 @@ func buildCompactEvidence(in ports.ExplanationInput) map[string]any {
 	for _, s := range p.ErrorSignatures {
 		sigs = append(sigs, fmt.Sprintf("HTTP %d %s (%d次)", s.HTTPStatus, s.ErrorKind, s.Count))
 	}
+	provLabel := p.ProviderName
+	if provLabel == "" {
+		provLabel = p.EntityDisplay
+	}
 	out := map[string]any{
 		"model":            p.ModelRef,
-		"provider":         p.EntityDisplay,
+		"provider":         provLabel,
+		"entity_display":   p.EntityDisplay,
 		"lifecycle":        p.Lifecycle,
-		"cause":            p.Cause,
-		"confidence":       p.Confidence,
+		"cause":            p.Cause.LabelZH(),
+		"confidence":       p.Confidence.LabelZH(),
 		"cause_score":      p.CauseScore,
 		"eligible_5m":      p.EligibleRequests,
 		"failed_5m":        p.FailedRequests,
@@ -221,6 +226,20 @@ func buildCompactEvidence(in ports.ExplanationInput) map[string]any {
 		"single_user_loop": p.SingleUserLoop,
 		"headline":         p.Headline,
 		"evidence":         ev,
+	}
+	if len(p.AffectedKeys) > 0 {
+		keys := make([]string, 0, len(p.AffectedKeys))
+		for _, k := range p.AffectedKeys {
+			keys = append(keys, fmt.Sprintf("%s（失败 %d/%d，状态:%s，余额:%s）", k.KeyName, k.Failed, k.Eligible, k.KeyState, k.BalanceDisplay))
+		}
+		out["affected_keys"] = keys
+	}
+	if len(p.PeerProviders) > 0 {
+		peers := make([]string, 0, len(p.PeerProviders))
+		for _, peer := range p.PeerProviders {
+			peers = append(peers, fmt.Sprintf("%s（失败率 %.1f%%，请求 %d）", peer.ProviderName, peer.FailureRatio*100, peer.Eligible))
+		}
+		out["peer_providers"] = peers
 	}
 	if len(sigs) > 0 {
 		out["error_signatures"] = sigs
@@ -336,22 +355,31 @@ func extractJSONPayload(raw string) string {
 // deterministicFallback generates a zero-token structured readout when LLM is disabled or unavailable.
 func (e *OpenAIExplainer) deterministicFallback(in ports.ExplanationInput, fallbackNote string) ports.Explanation {
 	p := in.Phenomenon
+	causeZH := p.Cause.LabelZH()
 	checks := []string{
 		"核对目标渠道密钥在 CCHP 控制台的余额、冷却与临时停用记录",
-		"对比同模型其他渠道的失败率，确认是否局限于单一订阅池",
-		"核实后请点击卡片上的反馈按钮（确认订阅打满 / 上游波动 / 误报）以校准 30 天额度基线",
+		"对比同模型其他渠道的失败率与缓存命中变化，确认是否局限于单一上游",
+		"观察趋势时间轴上的周期波动规律，判断是否需要临时切流或补充备用额度",
 	}
 	if p.FailoverRescue {
-		checks = append([]string{"当前故障已由 failover 救回大部分请求，用户基本无感，建议优先扩容或补充备路防止备用渠道过载"}, checks...)
+		checks = append([]string{"当前故障已由容灾路由救回大部分请求，用户基本无感，建议优先检查备用渠道余量与额外重试成本"}, checks...)
 	}
-	mech := fmt.Sprintf("基于确定性规则（%s，证据分 %d/100），未启用外部 LLM 路由，已直接输出可验证结构化摘要。", p.Cause, p.CauseScore)
+	mech := fmt.Sprintf("基于确定性规则判定为「%s」（置信度：%s，证据分 %d/100），当前直接输出可验证结构化诊断摘要。", causeZH, p.Confidence.LabelZH(), p.CauseScore)
 	modelLabel := "deterministic-rule-summary"
 	if fallbackNote != "" {
-		mech = fallbackNote + "。" + fmt.Sprintf("当前确定性规则判定为 %s（证据分 %d/100）。", p.Cause, p.CauseScore)
+		mech = fallbackNote + "。" + fmt.Sprintf("当前确定性规则判定为「%s」（证据分 %d/100）。", causeZH, p.CauseScore)
 		modelLabel = "deterministic-rule-summary (fallback)"
 	}
+	summaryText := strings.TrimSpace(p.Headline)
+	if s := strings.TrimSpace(p.Summary); s != "" {
+		if summaryText != "" {
+			summaryText += "。" + s
+		} else {
+			summaryText = s
+		}
+	}
 	return ports.Explanation{
-		Summary:          p.Headline + "。" + p.Summary,
+		Summary:          summaryText,
 		LikelyMechanism:  mech,
 		SuggestedChecks:  checks,
 		PublicNoticeHint: p.PublicDraft,

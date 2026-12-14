@@ -1,0 +1,890 @@
+package httpapi
+
+import (
+	"context"
+	"math"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Zzhihon/gatepulse/internal/domain"
+)
+
+type modelHealthRow struct {
+	ModelRef          string  `json:"model_ref"`
+	Eligible          int64   `json:"eligible"`
+	Failed            int64   `json:"failed"`
+	SuccessRatio      float64 `json:"success_ratio"`
+	P50TTFTMs         int     `json:"p50_ttft_ms"`
+	P95TTFTMs         int     `json:"p95_ttft_ms"`
+	P95LatencyMs      int     `json:"p95_latency_ms"`
+	CacheHitRatio     float64 `json:"cache_hit_ratio"`
+	HasCacheData      bool    `json:"has_cache_data"`
+	HasTTFTData       bool    `json:"has_ttft_data"`
+	AvgTPS            float64 `json:"avg_tps"`
+	InterruptedRatio  float64 `json:"interrupted_ratio"`
+	EmptyOutputRatio  float64 `json:"empty_output_ratio"`
+	ClientCredits     string  `json:"client_credits"`
+	SupplierCredits   string  `json:"supplier_credits"`
+	WastedFailCredits string  `json:"wasted_fail_credits"`
+	Rescued           int64   `json:"rescued"`
+	AffectedUsers     int64   `json:"affected_users"`
+	ActiveIssueCount  int     `json:"active_issue_count"`
+	Status            string  `json:"status"` // healthy | degraded | critical
+}
+
+type businessHealthSummary struct {
+	CacheHitRatio         float64          `json:"cache_hit_ratio"`
+	CacheHitBaselineRatio float64          `json:"cache_hit_baseline_ratio"`
+	HasCacheData          bool             `json:"has_cache_data"`
+	HasTTFTData           bool             `json:"has_ttft_data"`
+	P50TTFTMs             int              `json:"p50_ttft_ms"`
+	P95TTFTMs             int              `json:"p95_ttft_ms"`
+	P95LatencyMs          int              `json:"p95_latency_ms"`
+	AvgTPS                float64          `json:"avg_tps"`
+	SuccessRatio          float64          `json:"success_ratio"`
+	SuccessBaselineRatio  float64          `json:"success_baseline_ratio"`
+	RescuedCount5m        int64            `json:"rescued_count_5m"`
+	InterruptedRatio      float64          `json:"interrupted_ratio"`
+	EmptyOutputRatio      float64          `json:"empty_output_ratio"`
+	ClientCredits5m       string           `json:"client_credits_5m"`
+	SupplierCredits5m     string           `json:"supplier_credits_5m"`
+	WastedFailCredits5m   string           `json:"wasted_fail_credits_5m"`
+	AffectedUsers5m       int64            `json:"affected_users_5m"`
+	ModelHealthGrid       []modelHealthRow `json:"model_health_grid"`
+}
+
+type klineCandle struct {
+	TS                time.Time `json:"ts"`
+	Open              float64   `json:"open"`
+	High              float64   `json:"high"`
+	Low               float64   `json:"low"`
+	Close             float64   `json:"close"`
+	Requests          int64     `json:"requests"`
+	Failed            int64     `json:"failed"`
+	AffectedUsers     int64     `json:"affected_users"`
+	Rescued           int64     `json:"rescued"`
+	SupplierCredits   string    `json:"supplier_credits"`
+	P95Ms             int       `json:"p95_ms"`
+	CacheHitRatio     float64   `json:"cache_hit_ratio"`
+	AuthFailed        int64     `json:"auth_failed"`
+	UpstreamLimited   int64     `json:"upstream_limited"`
+	Upstream5xx       int64     `json:"upstream_5xx"`
+	Interrupted       int64     `json:"interrupted"`
+	EmptyOutput       int64     `json:"empty_output"`
+	WastedFailCredits string    `json:"wasted_fail_credits"`
+}
+
+func buildBusinessHealth(
+	reqBuckets35m []domain.TrafficBucket,
+	attProvBuckets35m []domain.TrafficBucket,
+	activePhenomena []domain.Phenomenon,
+	now5mCut time.Time,
+) businessHealthSummary {
+	type modelAcc struct {
+		reqElig, reqSucc, reqFail, reqIntr, reqEmpty, reqRescued int64
+		reqUsers                                                 int64
+		cacheRead, cacheWrite, cacheTheo, inputTok               int64
+		tpsMilliSum, tpsCount                                    int64
+		clientUnits                                              domain.Units
+		ttftHist, reqLatHist                                     []int64
+
+		attElig, attSucc, attFail, attEmpty, attRescued int64
+		attUsers                                        int64
+		supUnits, failSupUnits                          domain.Units
+		attLatHist                                      []int64
+	}
+	getAcc := func(m map[string]*modelAcc, model string) *modelAcc {
+		a := m[model]
+		if a == nil {
+			a = &modelAcc{
+				clientUnits:  domain.ZeroUnits,
+				supUnits:     domain.ZeroUnits,
+				failSupUnits: domain.ZeroUnits,
+			}
+			m[model] = a
+		}
+		return a
+	}
+
+	perModel := make(map[string]*modelAcc)
+	var reqBaseElig, reqBaseSucc int64
+	var reqBaseCacheRead, reqBaseCacheWrite, reqBaseCacheTheo, reqBaseInput int64
+
+	for _, b := range reqBuckets35m {
+		if b.BucketAt.Before(now5mCut) {
+			reqBaseElig += b.Eligible
+			reqBaseSucc += b.Succeeded
+			reqBaseCacheRead += b.CacheReadTokens
+			reqBaseCacheWrite += b.CacheWriteTokens
+			reqBaseCacheTheo += b.CacheTheoreticalTokens
+			reqBaseInput += b.InputTokens
+			continue
+		}
+		a := getAcc(perModel, b.ModelRef)
+		a.reqElig += b.Eligible
+		a.reqSucc += b.Succeeded
+		a.reqFail += b.Failed
+		a.reqIntr += b.Interrupted
+		a.reqEmpty += b.EmptyOutput
+		a.reqRescued += b.Rescued
+		if b.AffectedUsers > a.reqUsers {
+			a.reqUsers = b.AffectedUsers
+		}
+		a.cacheRead += b.CacheReadTokens
+		a.cacheWrite += b.CacheWriteTokens
+		a.cacheTheo += b.CacheTheoreticalTokens
+		a.inputTok += b.InputTokens
+		a.tpsMilliSum += b.TPSMilliSum
+		a.tpsCount += b.TPSCount
+		a.clientUnits = domain.AddUnits(a.clientUnits, b.ClientCostUnits)
+		a.ttftHist = mergeLatencyHist(a.ttftHist, b.TTFTHistogram)
+		a.reqLatHist = mergeLatencyHist(a.reqLatHist, b.LatencyHistogram)
+	}
+
+	var attBaseElig, attBaseSucc int64
+	for _, b := range attProvBuckets35m {
+		if b.BucketAt.Before(now5mCut) {
+			attBaseElig += b.Eligible
+			attBaseSucc += b.Succeeded
+			continue
+		}
+		a := getAcc(perModel, b.ModelRef)
+		a.attElig += b.Eligible
+		a.attSucc += b.Succeeded
+		a.attFail += b.Failed
+		a.attEmpty += b.EmptyOutput
+		a.attRescued += b.Rescued
+		if b.AffectedUsers > a.attUsers {
+			a.attUsers = b.AffectedUsers
+		}
+		a.supUnits = domain.AddUnits(a.supUnits, b.SupplierCostUnits)
+		a.failSupUnits = domain.AddUnits(a.failSupUnits, b.FailedSupplierCostUnits)
+		a.attLatHist = mergeLatencyHist(a.attLatHist, b.LatencyHistogram)
+	}
+
+	issueCountByModel := make(map[string]int)
+	for _, p := range activePhenomena {
+		if p.Lifecycle == domain.LifecycleResolved || p.ModelRef == "" {
+			continue
+		}
+		issueCountByModel[p.ModelRef]++
+	}
+
+	var (
+		totReqElig, totReqSucc, totReqIntr, totReqEmpty, totReqRescued int64
+		totAttElig, totAttSucc, totAttEmpty, totAttRescued             int64
+		totCacheRead, totCacheWrite, totCacheTheo, totInput            int64
+		totTPSMilli, totTPSCount                                       int64
+		totAffectedUsers                                               int64
+		totTTFT, totReqLat, totAttLat                                  []int64
+	)
+	totClientUnits := domain.ZeroUnits
+	totSupUnits := domain.ZeroUnits
+	totFailSupUnits := domain.ZeroUnits
+
+	grid := make([]modelHealthRow, 0, len(perModel))
+	for model, a := range perModel {
+		totReqElig += a.reqElig
+		totReqSucc += a.reqSucc
+		totReqIntr += a.reqIntr
+		totReqEmpty += a.reqEmpty
+		totReqRescued += a.reqRescued
+		totAttElig += a.attElig
+		totAttSucc += a.attSucc
+		totAttEmpty += a.attEmpty
+		totAttRescued += a.attRescued
+		totCacheRead += a.cacheRead
+		totCacheWrite += a.cacheWrite
+		totCacheTheo += a.cacheTheo
+		totInput += a.inputTok
+		totTPSMilli += a.tpsMilliSum
+		totTPSCount += a.tpsCount
+		totClientUnits = domain.AddUnits(totClientUnits, a.clientUnits)
+		totSupUnits = domain.AddUnits(totSupUnits, a.supUnits)
+		totFailSupUnits = domain.AddUnits(totFailSupUnits, a.failSupUnits)
+		totTTFT = mergeLatencyHist(totTTFT, a.ttftHist)
+		totReqLat = mergeLatencyHist(totReqLat, a.reqLatHist)
+		totAttLat = mergeLatencyHist(totAttLat, a.attLatHist)
+
+		elig, succ, fail := a.reqElig, a.reqSucc, a.reqFail
+		users := a.reqUsers
+		if elig == 0 && a.attElig > 0 {
+			elig, succ, fail = a.attElig, a.attSucc, a.attFail
+			users = a.attUsers
+		}
+		totAffectedUsers += users
+
+		succRatio := 0.0
+		if elig > 0 {
+			succRatio = roundRatio4(float64(succ) / float64(elig))
+		}
+		intrRatio := 0.0
+		if a.reqElig > 0 {
+			intrRatio = roundRatio4(float64(a.reqIntr) / float64(a.reqElig))
+		}
+		emptyRatio := 0.0
+		if a.reqEmpty > 0 && a.reqElig > 0 {
+			emptyRatio = roundRatio4(float64(a.reqEmpty) / float64(a.reqElig))
+		} else if a.attEmpty > 0 && a.attElig > 0 {
+			emptyRatio = roundRatio4(float64(a.attEmpty) / float64(a.attElig))
+		}
+
+		rescued := a.reqRescued
+		if rescued == 0 && a.attRescued > 0 {
+			rescued = a.attRescued
+		}
+
+		p95Lat := domain.EstimatePercentileMs(a.reqLatHist, 0.95)
+		if p95Lat == 0 {
+			p95Lat = domain.EstimatePercentileMs(a.attLatHist, 0.95)
+		}
+		cacheRatio := roundRatio4(calcCacheHitRatio(a.cacheRead, a.cacheWrite, a.cacheTheo, a.inputTok))
+		avgTPS := round1(calcAvgTPS(a.tpsMilliSum, a.tpsCount))
+		issues := issueCountByModel[model]
+
+		status := "healthy"
+		if elig >= 10 && succRatio < 0.85 {
+			status = "critical"
+		} else if issues > 0 || (elig >= 10 && succRatio < 0.97) || (a.cacheTheo > 0 && cacheRatio < 0.50) || p95Lat >= 15000 {
+			status = "degraded"
+		}
+
+		grid = append(grid, modelHealthRow{
+			ModelRef:          model,
+			Eligible:          elig,
+			Failed:            fail,
+			SuccessRatio:      succRatio,
+			P50TTFTMs:         domain.EstimatePercentileMs(a.ttftHist, 0.50),
+			P95TTFTMs:         domain.EstimatePercentileMs(a.ttftHist, 0.95),
+			P95LatencyMs:      p95Lat,
+			CacheHitRatio:     cacheRatio,
+			HasCacheData:      a.cacheTheo > 0 || a.cacheRead > 0,
+			HasTTFTData:       histHasSamples(a.ttftHist),
+			AvgTPS:            avgTPS,
+			InterruptedRatio:  intrRatio,
+			EmptyOutputRatio:  emptyRatio,
+			ClientCredits:     a.clientUnits.FormatCredits(2),
+			SupplierCredits:   a.supUnits.FormatCredits(2),
+			WastedFailCredits: a.failSupUnits.FormatCredits(2),
+			Rescued:           rescued,
+			AffectedUsers:     users,
+			ActiveIssueCount:  issues,
+			Status:            status,
+		})
+	}
+	sort.Slice(grid, func(i, j int) bool {
+		if grid[i].ActiveIssueCount != grid[j].ActiveIssueCount {
+			return grid[i].ActiveIssueCount > grid[j].ActiveIssueCount
+		}
+		if grid[i].SuccessRatio != grid[j].SuccessRatio {
+			return grid[i].SuccessRatio < grid[j].SuccessRatio
+		}
+		if grid[i].Eligible != grid[j].Eligible {
+			return grid[i].Eligible > grid[j].Eligible
+		}
+		return grid[i].ModelRef < grid[j].ModelRef
+	})
+
+	successRatio := 0.0
+	if totReqElig > 0 {
+		successRatio = roundRatio4(float64(totReqSucc) / float64(totReqElig))
+	} else if totAttElig > 0 {
+		successRatio = roundRatio4(float64(totAttSucc) / float64(totAttElig))
+	}
+	successBaseline := 0.0
+	if reqBaseElig > 0 {
+		successBaseline = roundRatio4(float64(reqBaseSucc) / float64(reqBaseElig))
+	} else if attBaseElig > 0 {
+		successBaseline = roundRatio4(float64(attBaseSucc) / float64(attBaseElig))
+	}
+
+	rescued5m := totReqRescued
+	if rescued5m == 0 && totAttRescued > 0 {
+		rescued5m = totAttRescued
+	}
+
+	intrRatio := 0.0
+	if totReqElig > 0 {
+		intrRatio = roundRatio4(float64(totReqIntr) / float64(totReqElig))
+	}
+	emptyRatio := 0.0
+	if totReqEmpty > 0 && totReqElig > 0 {
+		emptyRatio = roundRatio4(float64(totReqEmpty) / float64(totReqElig))
+	} else if totAttEmpty > 0 && totAttElig > 0 {
+		emptyRatio = roundRatio4(float64(totAttEmpty) / float64(totAttElig))
+	}
+
+	p95Latency := domain.EstimatePercentileMs(totReqLat, 0.95)
+	if p95Latency == 0 {
+		p95Latency = domain.EstimatePercentileMs(totAttLat, 0.95)
+	}
+
+	return businessHealthSummary{
+		CacheHitRatio:         roundRatio4(calcCacheHitRatio(totCacheRead, totCacheWrite, totCacheTheo, totInput)),
+		CacheHitBaselineRatio: roundRatio4(calcCacheHitRatio(reqBaseCacheRead, reqBaseCacheWrite, reqBaseCacheTheo, reqBaseInput)),
+		HasCacheData:          totCacheTheo > 0 || totCacheRead > 0,
+		HasTTFTData:           histHasSamples(totTTFT),
+		P50TTFTMs:             domain.EstimatePercentileMs(totTTFT, 0.50),
+		P95TTFTMs:             domain.EstimatePercentileMs(totTTFT, 0.95),
+		P95LatencyMs:          p95Latency,
+		AvgTPS:                round1(calcAvgTPS(totTPSMilli, totTPSCount)),
+		SuccessRatio:          successRatio,
+		SuccessBaselineRatio:  successBaseline,
+		RescuedCount5m:        rescued5m,
+		InterruptedRatio:      intrRatio,
+		EmptyOutputRatio:      emptyRatio,
+		ClientCredits5m:       totClientUnits.FormatCredits(2),
+		SupplierCredits5m:     totSupUnits.FormatCredits(2),
+		WastedFailCredits5m:   totFailSupUnits.FormatCredits(2),
+		AffectedUsers5m:       totAffectedUsers,
+		ModelHealthGrid:       nonNilSlice(grid),
+	}
+}
+
+func classifyPrevalence(p domain.Phenomenon) (level string, score float64, impactDomain string) {
+	switch p.Cause {
+	case domain.CauseLatencyDegradation:
+		impactDomain = "latency"
+	case domain.CauseQuotaConfirmed, domain.CauseSuspectedQuota, domain.CausePossibleQuota,
+		domain.CauseLocalSupplyCredit, domain.CauseLocalSupplyCapacity:
+		impactDomain = "quota"
+	case domain.CauseBalanceZero, domain.CauseBalancePaused:
+		impactDomain = "cost"
+	case domain.CauseAuthFailure:
+		impactDomain = "auth"
+	default:
+		impactDomain = "experience"
+	}
+
+	isIsolated := p.SingleUserLoop || p.Cause == domain.CauseCallerQuotaOrBilling || (!p.FailoverRescue && p.AffectedUsers <= 1)
+	switch {
+	case isIsolated:
+		level = "isolated"
+	case !p.FailoverRescue && (p.AffectedUsers >= 10 || p.Cause == domain.CauseModelSupply || p.Cause == domain.CauseProxyEgress || (p.AffectedUsers >= 5 && p.FailureRatio >= 0.50)):
+		level = "widespread"
+	case (!p.FailoverRescue && p.AffectedUsers >= 3) || (p.FailoverRescue && p.FailedRequests >= 30 && p.FailureRatio >= 0.50):
+		level = "frequent"
+	default:
+		level = "localized"
+	}
+
+	base := p.HotScore
+	if p.FailoverRescue {
+		base = math.Max(p.HotScore, p.SupplyRisk*0.65)
+	}
+	userBoost := math.Min(20.0, float64(p.AffectedUsers)*1.5)
+	raw := base*0.80 + userBoost
+	if isIsolated {
+		raw = math.Min(raw, 25.0)
+	}
+	if raw < 0 {
+		raw = 0
+	}
+	if raw > 100 {
+		raw = 100
+	}
+	score = round1(raw)
+	return level, score, impactDomain
+}
+
+func buildRankedIssues(active []domain.Phenomenon) []domain.Phenomenon {
+	seen := make(map[string]bool, len(active))
+	ranked := make([]domain.Phenomenon, 0, len(active))
+	for _, p := range active {
+		if p.Lifecycle == domain.LifecycleResolved || seen[p.ID] {
+			continue
+		}
+		seen[p.ID] = true
+		if p.PrevalenceLevel == "" {
+			p.PrevalenceLevel, p.PrevalenceScore, p.ImpactDomain = classifyPrevalence(p)
+		}
+		ranked = append(ranked, p)
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].PrevalenceScore != ranked[j].PrevalenceScore {
+			return ranked[i].PrevalenceScore > ranked[j].PrevalenceScore
+		}
+		if ranked[i].AffectedUsers != ranked[j].AffectedUsers {
+			return ranked[i].AffectedUsers > ranked[j].AffectedUsers
+		}
+		if ranked[i].FailedRequests != ranked[j].FailedRequests {
+			return ranked[i].FailedRequests > ranked[j].FailedRequests
+		}
+		return ranked[i].ID < ranked[j].ID
+	})
+	return nonNilSlice(ranked)
+}
+
+func (s *Server) handleKline(w http.ResponseWriter, r *http.Request, _ string) {
+	ctx := r.Context()
+	now := time.Now().UTC()
+
+	model := strings.TrimSpace(r.URL.Query().Get("model"))
+	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
+	rangeParam := strings.TrimSpace(r.URL.Query().Get("range"))
+	if rangeParam == "" {
+		rangeParam = "24h"
+	}
+	metric := strings.TrimSpace(r.URL.Query().Get("metric"))
+	if metric == "" {
+		metric = "failure"
+	}
+
+	var lookback, interval time.Duration
+	var prefer5m bool
+	switch rangeParam {
+	case "15m":
+		lookback = 15 * time.Minute
+		interval = time.Minute
+	case "1h":
+		lookback = time.Hour
+		interval = 5 * time.Minute
+	case "6h":
+		lookback = 6 * time.Hour
+		interval = 15 * time.Minute
+	case "24h":
+		lookback = 24 * time.Hour
+		interval = time.Hour
+		prefer5m = true
+	case "7d":
+		lookback = 7 * 24 * time.Hour
+		interval = 6 * time.Hour
+		prefer5m = true
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported range (want 15m, 1h, 6h, 24h, or 7d)"})
+		return
+	}
+
+	switch metric {
+	case "failure", "latency", "cache":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported metric (want failure, latency, or cache)"})
+		return
+	}
+
+	from := now.Add(-lookback)
+	to := now.Add(time.Minute)
+
+	// Select primary grain and optional supplementary grain without ever double-counting across grains.
+	var primaryGrain, suppGrain domain.Grain
+	if provider != "" {
+		if metric == "cache" {
+			primaryGrain = domain.GrainRequestModelProvider
+			suppGrain = domain.GrainAttemptModelProvider
+		} else {
+			primaryGrain = domain.GrainAttemptModelProvider
+			suppGrain = domain.GrainRequestModelProvider
+		}
+	} else {
+		primaryGrain = domain.GrainRequestModel
+		suppGrain = domain.GrainAttemptModelProvider
+	}
+
+	primaryBuckets := s.loadKlineBuckets(ctx, primaryGrain, from, to, prefer5m)
+	primaryBuckets = filterBuckets(primaryBuckets, model, provider)
+	usedFallbackGrain := false
+	if len(primaryBuckets) == 0 && suppGrain != "" {
+		primaryBuckets = filterBuckets(s.loadKlineBuckets(ctx, suppGrain, from, to, prefer5m), model, provider)
+		usedFallbackGrain = true
+	}
+
+	var suppBuckets []domain.TrafficBucket
+	if !usedFallbackGrain && suppGrain != "" {
+		suppBuckets = filterBuckets(s.loadKlineBuckets(ctx, suppGrain, from, to, prefer5m), model, provider)
+	}
+
+	candles := buildKlineCandles(primaryBuckets, suppBuckets, interval, metric, primaryGrain, usedFallbackGrain)
+	baseline := computeKlineBaseline(candles, metric)
+	hasCacheData := bucketsHaveCacheData(primaryBuckets) || bucketsHaveCacheData(suppBuckets)
+
+	provName := ""
+	if provider != "" {
+		provName = resolveProviderName(provider, s.providerNameMap(ctx))
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"model":            model,
+		"provider":         provider,
+		"provider_name":    provName,
+		"range":            rangeParam,
+		"metric":           metric,
+		"interval_seconds": int64(interval.Seconds()),
+		"from":             from,
+		"to":               now,
+		"baseline":         baseline,
+		"has_cache_data":   hasCacheData,
+		"candles":          nonNilSlice(candles),
+	})
+}
+
+func (s *Server) loadKlineBuckets(ctx context.Context, grain domain.Grain, from, to time.Time, prefer5m bool) []domain.TrafficBucket {
+	if prefer5m {
+		b5, _ := s.store.ListTrafficBuckets5m(ctx, s.sourceID, grain, from, to)
+		if len(b5) > 0 {
+			// Append strictly newer 1m buckets past the latest 5m slot so the newest candle stays live without double-counting.
+			latest5m := b5[len(b5)-1].BucketAt.UTC()
+			tailFrom := latest5m.Add(5 * time.Minute)
+			if tailFrom.Before(to) {
+				b1Tail, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, grain, tailFrom, to)
+				if len(b1Tail) > 0 {
+					b5 = append(b5, b1Tail...)
+				}
+			}
+			return b5
+		}
+		b1, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, grain, from, to)
+		return b1
+	}
+	b1, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, grain, from, to)
+	if len(b1) > 0 {
+		return b1
+	}
+	b5, _ := s.store.ListTrafficBuckets5m(ctx, s.sourceID, grain, from, to)
+	return b5
+}
+
+func filterBuckets(buckets []domain.TrafficBucket, model, provider string) []domain.TrafficBucket {
+	if model == "" && provider == "" {
+		return buckets
+	}
+	out := make([]domain.TrafficBucket, 0, len(buckets))
+	for _, b := range buckets {
+		if model != "" && b.ModelRef != model {
+			continue
+		}
+		if provider != "" && b.ProviderRef != provider {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+func buildKlineCandles(
+	primary []domain.TrafficBucket,
+	supp []domain.TrafficBucket,
+	interval time.Duration,
+	metric string,
+	primaryGrain domain.Grain,
+	usedFallback bool,
+) []klineCandle {
+	if len(primary) == 0 {
+		return []klineCandle{}
+	}
+
+	type subPoint struct {
+		ts time.Time
+		b  domain.TrafficBucket
+	}
+
+	// Fold rows sharing the exact sub-bucket timestamp first (needed when model=="" or provider=="").
+	bySubTS := make(map[int64]*domain.TrafficBucket)
+	for _, b := range primary {
+		tsKey := b.BucketAt.UTC().Unix()
+		dst := bySubTS[tsKey]
+		if dst == nil {
+			cp := b
+			if len(b.TTFTHistogram) > 0 {
+				cp.TTFTHistogram = append([]int64(nil), b.TTFTHistogram...)
+			}
+			if len(b.LatencyHistogram) > 0 {
+				cp.LatencyHistogram = append([]int64(nil), b.LatencyHistogram...)
+			}
+			bySubTS[tsKey] = &cp
+		} else {
+			mergeTrafficBucketInto(dst, b)
+		}
+	}
+
+	subs := make([]subPoint, 0, len(bySubTS))
+	for _, b := range bySubTS {
+		subs = append(subs, subPoint{ts: b.BucketAt.UTC(), b: *b})
+	}
+	sort.Slice(subs, func(i, j int) bool { return subs[i].ts.Before(subs[j].ts) })
+
+	// Index supplementary grain per candle slot (for supplier credits, rescued count, cache hit, or latency fallback).
+	suppBySlot := make(map[int64]*domain.TrafficBucket)
+	for _, b := range supp {
+		slotKey := b.BucketAt.UTC().Truncate(interval).Unix()
+		dst := suppBySlot[slotKey]
+		if dst == nil {
+			cp := b
+			if len(b.TTFTHistogram) > 0 {
+				cp.TTFTHistogram = append([]int64(nil), b.TTFTHistogram...)
+			}
+			if len(b.LatencyHistogram) > 0 {
+				cp.LatencyHistogram = append([]int64(nil), b.LatencyHistogram...)
+			}
+			suppBySlot[slotKey] = &cp
+		} else {
+			mergeTrafficBucketInto(dst, b)
+		}
+	}
+
+	// Also build supplementary sub-points for latency fallback when metric=="latency" on request_model without dur histogram.
+	suppSubByTS := make(map[int64]*domain.TrafficBucket)
+	if metric == "latency" && !usedFallback && len(supp) > 0 {
+		for _, b := range supp {
+			tsKey := b.BucketAt.UTC().Unix()
+			dst := suppSubByTS[tsKey]
+			if dst == nil {
+				cp := b
+				if len(b.LatencyHistogram) > 0 {
+					cp.LatencyHistogram = append([]int64(nil), b.LatencyHistogram...)
+				}
+				suppSubByTS[tsKey] = &cp
+			} else {
+				dst.LatencyHistogram = mergeLatencyHist(dst.LatencyHistogram, b.LatencyHistogram)
+			}
+		}
+	}
+
+	type candleAcc struct {
+		slotTS   time.Time
+		hasVal   bool
+		open     float64
+		high     float64
+		low      float64
+		close    float64
+		agg      domain.TrafficBucket
+	}
+
+	slots := make(map[int64]*candleAcc)
+	for _, sp := range subs {
+		slotTS := sp.ts.Truncate(interval)
+		slotKey := slotTS.Unix()
+		ca := slots[slotKey]
+		if ca == nil {
+			ca = &candleAcc{
+				slotTS: slotTS,
+				agg: domain.TrafficBucket{
+					ClientCostUnits:         domain.ZeroUnits,
+					SupplierCostUnits:       domain.ZeroUnits,
+					FailedSupplierCostUnits: domain.ZeroUnits,
+				},
+			}
+			slots[slotKey] = ca
+		}
+
+		var val float64
+		switch metric {
+		case "failure":
+			val = roundRatio4(sp.b.FailureRatio())
+		case "latency":
+			p95 := domain.EstimatePercentileMs(sp.b.LatencyHistogram, 0.95)
+			if p95 == 0 {
+				if sb := suppSubByTS[sp.ts.Unix()]; sb != nil {
+					p95 = domain.EstimatePercentileMs(sb.LatencyHistogram, 0.95)
+				}
+			}
+			if p95 == 0 {
+				p95 = domain.EstimatePercentileMs(sp.b.TTFTHistogram, 0.95)
+			}
+			val = float64(p95)
+		case "cache":
+			val = roundRatio4(sp.b.CacheHitRatio())
+		}
+
+		if !ca.hasVal {
+			ca.hasVal = true
+			ca.open = val
+			ca.high = val
+			ca.low = val
+			ca.close = val
+		} else {
+			if val > ca.high {
+				ca.high = val
+			}
+			if val < ca.low {
+				ca.low = val
+			}
+			ca.close = val
+		}
+		mergeTrafficBucketInto(&ca.agg, sp.b)
+	}
+
+	out := make([]klineCandle, 0, len(slots))
+	for slotKey, ca := range slots {
+		sb := suppBySlot[slotKey]
+
+		rescued := ca.agg.Rescued
+		supUnits := ca.agg.SupplierCostUnits
+		failSupUnits := ca.agg.FailedSupplierCostUnits
+		emptyOut := ca.agg.EmptyOutput
+		p95Ms := domain.EstimatePercentileMs(ca.agg.LatencyHistogram, 0.95)
+		cacheHit := ca.agg.CacheHitRatio()
+
+		if sb != nil {
+			if rescued == 0 && sb.Rescued > 0 {
+				rescued = sb.Rescued
+			}
+			if (primaryGrain == domain.GrainRequestModel || primaryGrain == domain.GrainRequestModelProvider) && !usedFallback {
+				supUnits = sb.SupplierCostUnits
+				failSupUnits = sb.FailedSupplierCostUnits
+			} else if supUnits == "" || supUnits == domain.ZeroUnits {
+				supUnits = sb.SupplierCostUnits
+				failSupUnits = sb.FailedSupplierCostUnits
+			}
+			if emptyOut == 0 && sb.EmptyOutput > 0 {
+				emptyOut = sb.EmptyOutput
+			}
+			if p95Ms == 0 {
+				p95Ms = domain.EstimatePercentileMs(sb.LatencyHistogram, 0.95)
+			}
+			if cacheHit == 0 && (sb.CacheTheoreticalTokens > 0 || sb.CacheReadTokens > 0) {
+				cacheHit = sb.CacheHitRatio()
+			}
+		}
+		if p95Ms == 0 {
+			p95Ms = domain.EstimatePercentileMs(ca.agg.TTFTHistogram, 0.95)
+		}
+
+		out = append(out, klineCandle{
+			TS:                ca.slotTS,
+			Open:              finiteFloat(ca.open),
+			High:              finiteFloat(ca.high),
+			Low:               finiteFloat(ca.low),
+			Close:             finiteFloat(ca.close),
+			Requests:          ca.agg.Eligible,
+			Failed:            ca.agg.Failed,
+			AffectedUsers:     ca.agg.AffectedUsers,
+			Rescued:           rescued,
+			SupplierCredits:   supUnits.FormatCredits(2),
+			P95Ms:             p95Ms,
+			CacheHitRatio:     finiteFloat(roundRatio4(cacheHit)),
+			AuthFailed:        ca.agg.AuthFailed,
+			UpstreamLimited:   ca.agg.UpstreamLimited,
+			Upstream5xx:       ca.agg.Upstream5xx,
+			Interrupted:       ca.agg.Interrupted,
+			EmptyOutput:       emptyOut,
+			WastedFailCredits: failSupUnits.FormatCredits(2),
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool { return out[i].TS.Before(out[j].TS) })
+	return out
+}
+
+func mergeTrafficBucketInto(dst *domain.TrafficBucket, src domain.TrafficBucket) {
+	dst.Eligible += src.Eligible
+	dst.Succeeded += src.Succeeded
+	dst.Failed += src.Failed
+	dst.Excluded += src.Excluded
+	dst.UnknownHealth += src.UnknownHealth
+	if src.AffectedUsers > dst.AffectedUsers {
+		dst.AffectedUsers = src.AffectedUsers
+	}
+	if src.AffectedOrgs > dst.AffectedOrgs {
+		dst.AffectedOrgs = src.AffectedOrgs
+	}
+	dst.LargestUserFailures += src.LargestUserFailures
+	dst.AuthFailed += src.AuthFailed
+	dst.PaymentFailed += src.PaymentFailed
+	dst.UpstreamLimited += src.UpstreamLimited
+	dst.LocalSupplyLimited += src.LocalSupplyLimited
+	dst.LocalCallerLimited += src.LocalCallerLimited
+	dst.Upstream5xx += src.Upstream5xx
+	dst.TransportFailed += src.TransportFailed
+	dst.TimedOut += src.TimedOut
+	dst.Interrupted += src.Interrupted
+	dst.EmptyOutput += src.EmptyOutput
+	dst.FallbackCount += src.FallbackCount
+	dst.AttemptFaultRequests += src.AttemptFaultRequests
+	dst.Rescued += src.Rescued
+	dst.Exhausted += src.Exhausted
+	dst.InputTokens += src.InputTokens
+	dst.OutputTokens += src.OutputTokens
+	dst.ClientCostUnits = domain.AddUnits(dst.ClientCostUnits, src.ClientCostUnits)
+	dst.SupplierCostUnits = domain.AddUnits(dst.SupplierCostUnits, src.SupplierCostUnits)
+	dst.FailedSupplierCostUnits = domain.AddUnits(dst.FailedSupplierCostUnits, src.FailedSupplierCostUnits)
+	dst.UnknownCostCount += src.UnknownCostCount
+	dst.CacheReadTokens += src.CacheReadTokens
+	dst.CacheWriteTokens += src.CacheWriteTokens
+	dst.CacheTheoreticalTokens += src.CacheTheoreticalTokens
+	dst.TPSMilliSum += src.TPSMilliSum
+	dst.TPSCount += src.TPSCount
+	dst.TTFTHistogram = mergeLatencyHist(dst.TTFTHistogram, src.TTFTHistogram)
+	dst.LatencyHistogram = mergeLatencyHist(dst.LatencyHistogram, src.LatencyHistogram)
+}
+
+func calcCacheHitRatio(readTok, writeTok, theoTok, inputTok int64) float64 {
+	if theoTok > 0 {
+		r := float64(readTok) / float64(theoTok)
+		if r > 1 {
+			return 1
+		}
+		if r < 0 {
+			return 0
+		}
+		return r
+	}
+	denom := readTok + inputTok + writeTok
+	if readTok > 0 && denom > 0 {
+		r := float64(readTok) / float64(denom)
+		if r > 1 {
+			return 1
+		}
+		return r
+	}
+	return 0
+}
+
+func calcAvgTPS(tpsMilliSum, tpsCount int64) float64 {
+	if tpsCount <= 0 || tpsMilliSum <= 0 {
+		return 0
+	}
+	return float64(tpsMilliSum) / float64(tpsCount) / 1000.0
+}
+
+func round1(v float64) float64 {
+	return finiteFloat(math.Round(v*10) / 10)
+}
+
+func finiteFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+func histHasSamples(hist []int64) bool {
+	for _, c := range hist {
+		if c > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func bucketsHaveCacheData(buckets []domain.TrafficBucket) bool {
+	for _, b := range buckets {
+		if b.CacheTheoreticalTokens > 0 || b.CacheReadTokens > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func computeKlineBaseline(candles []klineCandle, metric string) float64 {
+	if len(candles) == 0 {
+		return 0
+	}
+	vals := make([]float64, 0, len(candles))
+	for _, c := range candles {
+		vals = append(vals, finiteFloat(c.Close))
+	}
+	sort.Float64s(vals)
+	mid := len(vals) / 2
+	var med float64
+	if len(vals)%2 == 1 {
+		med = vals[mid]
+	} else {
+		med = (vals[mid-1] + vals[mid]) / 2.0
+	}
+	if metric == "latency" {
+		return finiteFloat(math.Round(med))
+	}
+	return finiteFloat(roundRatio4(med))
+}

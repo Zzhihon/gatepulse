@@ -70,11 +70,19 @@ type TrafficBucket struct {
 	Exhausted            int64 `json:"exhausted"`              // all attempts failed
 
 	// Exact consumption metrics (strings for credit units, never float64)
-	InputTokens       int64 `json:"input_tokens"`
-	OutputTokens      int64 `json:"output_tokens"`
-	ClientCostUnits   Units `json:"client_cost_units"`
-	SupplierCostUnits Units `json:"supplier_cost_units"`
-	UnknownCostCount  int64 `json:"unknown_cost_count"`
+	InputTokens             int64 `json:"input_tokens"`
+	OutputTokens            int64 `json:"output_tokens"`
+	ClientCostUnits         Units `json:"client_cost_units"`
+	SupplierCostUnits       Units `json:"supplier_cost_units"`
+	FailedSupplierCostUnits Units `json:"failed_supplier_cost_units"`
+	UnknownCostCount        int64 `json:"unknown_cost_count"`
+
+	// Cache efficiency & output speed metrics (additive; zero-safe for traffic_v1)
+	CacheReadTokens        int64 `json:"cache_read_tokens"`
+	CacheWriteTokens       int64 `json:"cache_write_tokens"`
+	CacheTheoreticalTokens int64 `json:"cache_theoretical_tokens"`
+	TPSMilliSum            int64 `json:"tps_milli_sum"`
+	TPSCount               int64 `json:"tps_count"`
 
 	// Fixed-bucket histograms (len == len(LatencyBucketBoundsMs)+1)
 	TTFTHistogram    []int64 `json:"ttft_histogram"`
@@ -103,6 +111,38 @@ func (b TrafficBucket) RescuedRatio() float64 {
 		return 0
 	}
 	return float64(b.Rescued) / float64(b.AttemptFaultRequests)
+}
+
+// CacheHitRatio returns prompt cache hit ratio clamped to [0, 1].
+// Follows CCHP's canonical cache_read_tokens / cache_theoretical_tokens contract when available.
+func (b TrafficBucket) CacheHitRatio() float64 {
+	if b.CacheTheoreticalTokens > 0 {
+		r := float64(b.CacheReadTokens) / float64(b.CacheTheoreticalTokens)
+		if r > 1 {
+			return 1
+		}
+		if r < 0 {
+			return 0
+		}
+		return r
+	}
+	denom := b.CacheReadTokens + b.InputTokens + b.CacheWriteTokens
+	if b.CacheReadTokens > 0 && denom > 0 {
+		r := float64(b.CacheReadTokens) / float64(denom)
+		if r > 1 {
+			return 1
+		}
+		return r
+	}
+	return 0
+}
+
+// AvgTPS returns weighted average output tokens per second (0 when no speed samples).
+func (b TrafficBucket) AvgTPS() float64 {
+	if b.TPSCount <= 0 || b.TPSMilliSum <= 0 {
+		return 0
+	}
+	return float64(b.TPSMilliSum) / float64(b.TPSCount) / 1000.0
 }
 
 // EstimatePercentileMs estimates the p-th percentile (0..1) from a fixed latency histogram.

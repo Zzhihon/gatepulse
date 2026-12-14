@@ -213,6 +213,7 @@ func (r *Runner) RunOnce(ctx context.Context, now time.Time) {
 		_ = r.store.SaveSupplySnapshot(ctx, sup)
 		supplySnap = &sup
 	} else {
+		r.logger.Warn("gateway supply snapshot failed; falling back to cached snapshot", "source_id", r.gateway.ID(), "err", err)
 		supplySnap, _ = r.store.LatestSupplySnapshot(ctx, r.gateway.ID())
 	}
 
@@ -338,7 +339,7 @@ func (r *Runner) RunOnce(ctx context.Context, now time.Time) {
 
 // PublishPublicStatus recomputes and atomically writes the sanitized public snapshot.
 func (r *Runner) PublishPublicStatus(ctx context.Context, now time.Time, reqModel1m []domain.TrafficBucket) error {
-	if r.publisher == nil {
+	if r.publisher == nil || !r.cfg.PublicStatus.Enabled {
 		return nil
 	}
 	if reqModel1m == nil {
@@ -446,6 +447,12 @@ func (r *Runner) rollup5m(ctx context.Context, buckets []domain.TrafficBucket, s
 		if dst == nil {
 			cp := b
 			cp.BucketAt = slot5m
+			if len(b.TTFTHistogram) > 0 {
+				cp.TTFTHistogram = append([]int64(nil), b.TTFTHistogram...)
+			}
+			if len(b.LatencyHistogram) > 0 {
+				cp.LatencyHistogram = append([]int64(nil), b.LatencyHistogram...)
+			}
 			agg[k] = &cp
 			continue
 		}
@@ -478,7 +485,15 @@ func (r *Runner) rollup5m(ctx context.Context, buckets []domain.TrafficBucket, s
 		dst.OutputTokens += b.OutputTokens
 		dst.ClientCostUnits = domain.AddUnits(dst.ClientCostUnits, b.ClientCostUnits)
 		dst.SupplierCostUnits = domain.AddUnits(dst.SupplierCostUnits, b.SupplierCostUnits)
+		dst.FailedSupplierCostUnits = domain.AddUnits(dst.FailedSupplierCostUnits, b.FailedSupplierCostUnits)
 		dst.UnknownCostCount += b.UnknownCostCount
+		dst.CacheReadTokens += b.CacheReadTokens
+		dst.CacheWriteTokens += b.CacheWriteTokens
+		dst.CacheTheoreticalTokens += b.CacheTheoreticalTokens
+		dst.TPSMilliSum += b.TPSMilliSum
+		dst.TPSCount += b.TPSCount
+		dst.TTFTHistogram = mergeHistSlice(dst.TTFTHistogram, b.TTFTHistogram)
+		dst.LatencyHistogram = mergeHistSlice(dst.LatencyHistogram, b.LatencyHistogram)
 	}
 	if len(agg) == 0 {
 		return
@@ -488,6 +503,21 @@ func (r *Runner) rollup5m(ctx context.Context, buckets []domain.TrafficBucket, s
 		out = append(out, *v)
 	}
 	_ = r.store.UpsertTrafficBuckets5m(ctx, out)
+}
+
+func mergeHistSlice(dst, src []int64) []int64 {
+	if len(src) == 0 {
+		return dst
+	}
+	if len(dst) < len(src) {
+		grown := make([]int64, len(src))
+		copy(grown, dst)
+		dst = grown
+	}
+	for i := range src {
+		dst[i] += src[i]
+	}
+	return dst
 }
 
 func (r *Runner) recordPollError(err error) {

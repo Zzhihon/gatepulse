@@ -61,6 +61,42 @@ func (c CauseClass) Family() string {
 	}
 }
 
+// LabelZH returns a crisp Chinese operator-facing label for this cause class.
+func (c CauseClass) LabelZH() string {
+	switch c {
+	case CauseQuotaConfirmed:
+		return "确认：配额耗尽停用"
+	case CauseBalancePaused:
+		return "确认：上游余额低于阈值暂停"
+	case CauseBalanceZero:
+		return "确认：上游余额耗尽"
+	case CauseLocalSupplyCredit:
+		return "确认：触发供应侧本地限额"
+	case CauseLocalSupplyCapacity:
+		return "确认：触发供应侧并发/RPM 上限"
+	case CauseSuspectedQuota:
+		return "高疑似：订阅计划额度已打满"
+	case CausePossibleQuota:
+		return "疑似：订阅额度承压"
+	case CauseModelSupply:
+		return "疑似：模型多上游大面积异常"
+	case CauseProviderOutage:
+		return "疑似：单供应商上游故障"
+	case CauseProxyEgress:
+		return "代理出口链路故障"
+	case CauseAuthFailure:
+		return "上游鉴权失效（401/403）"
+	case CauseLatencyDegradation:
+		return "延迟/断流/空回复劣化"
+	case CauseCallerQuotaOrBilling:
+		return "调用方本地限额或余额不足"
+	case CauseSingleUserLoop:
+		return "单用户脚本高频重试"
+	default:
+		return "未归类异常"
+	}
+}
+
 // Confidence tracks evidence certainty. Inference alone caps at ConfidenceSuspected.
 type Confidence string
 
@@ -69,6 +105,20 @@ const (
 	ConfidenceSuspected Confidence = "suspected"
 	ConfidenceConfirmed Confidence = "confirmed"
 )
+
+// LabelZH returns a crisp Chinese label for confidence level.
+func (c Confidence) LabelZH() string {
+	switch c {
+	case ConfidenceConfirmed:
+		return "已核实"
+	case ConfidenceSuspected:
+		return "高疑似"
+	case ConfidenceObserved:
+		return "已观测"
+	default:
+		return "待确认"
+	}
+}
 
 // EvidenceItem explains one deterministic check contributing to a phenomenon's classification.
 type EvidenceItem struct {
@@ -94,6 +144,31 @@ type ExternalSignal struct {
 	Authors    int       `json:"authors"`
 	Confidence int       `json:"confidence"` // 0..100
 	ObservedAt time.Time `json:"observed_at"`
+}
+
+// AffectedKeySummary captures per-key 5m telemetry and live supply state for a phenomenon.
+type AffectedKeySummary struct {
+	KeyRef          string  `json:"key_ref"`
+	KeyName         string  `json:"key_name"`
+	Eligible        int64   `json:"eligible"`
+	Failed          int64   `json:"failed"`
+	FailureRatio    float64 `json:"failure_ratio"`
+	AuthFailed      int64   `json:"auth_failed"`
+	UpstreamLimited int64   `json:"upstream_limited"`
+	Upstream5xx     int64   `json:"upstream_5xx"`
+	KeyState        string  `json:"key_state"`
+	BalanceDisplay  string  `json:"balance_display"`
+}
+
+// PeerProviderSummary compares all providers in the live matrix serving the same model.
+type PeerProviderSummary struct {
+	ProviderRef  string  `json:"provider_ref"`
+	ProviderName string  `json:"provider_name"`
+	Eligible     int64   `json:"eligible"`
+	Failed       int64   `json:"failed"`
+	FailureRatio float64 `json:"failure_ratio"`
+	RescuedRatio float64 `json:"rescued_ratio"`
+	IsCurrent    bool    `json:"is_current"`
 }
 
 // Phenomenon represents one tracked, stateful anomaly episode surfaced on the radar.
@@ -150,6 +225,20 @@ type Phenomenon struct {
 	OpenedAt   time.Time  `json:"opened_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`
 	ResolvedAt *time.Time `json:"resolved_at,omitempty"`
+
+	// Live decision context populated on read in /api/overview (zero DB schema change)
+	ProviderName         string                `json:"provider_name,omitempty"`
+	DurationSeconds      int64                 `json:"duration_seconds"`
+	BaselineFailureRatio float64               `json:"baseline_failure_ratio"`
+	P95LatencyMs         int                   `json:"p95_latency_ms"`
+	SupplierCredits      string                `json:"supplier_credits,omitempty"`
+	ActiveKeyState       string                `json:"active_key_state,omitempty"`
+	BalanceDisplay       string                `json:"balance_display,omitempty"`
+	AffectedKeys         []AffectedKeySummary  `json:"affected_keys"`
+	PeerProviders        []PeerProviderSummary `json:"peer_providers"`
+	PrevalenceLevel      string                `json:"prevalence_level,omitempty"` // widespread | frequent | localized | isolated
+	PrevalenceScore      float64               `json:"prevalence_score,omitempty"` // 0..100 unified ranking score
+	ImpactDomain         string                `json:"impact_domain,omitempty"`    // experience | latency | quota | cost | auth
 }
 
 // PhenomenonFingerprint computes the deterministic identity hash (excludes volatile counts/timestamps/text).
