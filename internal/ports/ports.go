@@ -73,6 +73,14 @@ type OpportunityStore interface {
 	LatestOpportunityBucketAt(ctx context.Context, sourceID string) (time.Time, error)
 }
 
+// TuningStore defines persistence for operator tuning checkpoints and before/after verification.
+type TuningStore interface {
+	CreateTuningCheckpoint(ctx context.Context, cp domain.TuningCheckpoint) error
+	ListTuningCheckpoints(ctx context.Context, sourceID string, limit int) ([]domain.TuningCheckpoint, error)
+	DeleteTuningCheckpoint(ctx context.Context, id string) error
+	GetTuningCheckpoint(ctx context.Context, id string) (*domain.TuningCheckpoint, error)
+}
+
 // ModelTrafficPurger is an optional Store capability to clear stale polluted rows
 // for a given model_ref (e.g. legacy non-LLM "unknown" billing poll rows).
 type ModelTrafficPurger interface {
@@ -82,6 +90,12 @@ type ModelTrafficPurger interface {
 // MetricsAdapter provides optional VictoriaMetrics/Prometheus supplementary evidence (e.g. proxy egress).
 type MetricsAdapter interface {
 	Evidence(ctx context.Context, entity domain.EntityRef, w domain.Window) (domain.MetricEvidence, error)
+}
+
+// StageTimingsAdapter is an optional capability (implemented by Prometheus/VictoriaMetrics or Demo adapters)
+// querying gateway request-lifecycle stage duration histograms (body_read, auth, parse, plan, queue_prepare, prior_attempts, etc.).
+type StageTimingsAdapter interface {
+	StageTimings(ctx context.Context, window string) (domain.StageTimingsBreakdown, error)
 }
 
 // LogsAdapter provides optional predefined-kind-only log evidence (never arbitrary LogQL).
@@ -180,6 +194,9 @@ type Store interface {
 
 	// Opportunity & cache-truth 5m buckets
 	OpportunityStore
+
+	// Operator tuning checkpoints
+	TuningStore
 
 	ReplaceUserErrors(ctx context.Context, bucketAt time.Time, entries []domain.UserErrorEntry) error
 	ListLatestUserErrors(ctx context.Context, limit int) ([]domain.UserErrorEntry, error)

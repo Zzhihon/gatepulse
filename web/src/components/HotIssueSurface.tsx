@@ -1,18 +1,27 @@
 import { useMemo, useState } from 'react';
 import {
+  ArrowRightLeft,
   CheckCircle2,
   ChevronRight,
+  ClipboardCheck,
   LayoutGrid,
   List,
   Sparkles,
   Table2,
+  TrendingDown,
 } from 'lucide-react';
 import type {
   CacheTruthModelRow,
+  ClientProtocolRow,
+  FailoverPairRow,
   OpportunityItem,
   OpportunityTaxType,
   OpportunityWindow,
   Phenomenon,
+  ProviderCrossModelRow,
+  StageTimingsBreakdown,
+  TuningListResponse,
+  TuningWindow,
 } from '../types/api';
 import {
   cleanProviderDisplay,
@@ -26,26 +35,43 @@ import {
   formatOpportunityTrigger,
   formatPct,
   formatTokensShort,
+  formatUSD,
   impactDomainLabel,
   isRawUUID,
   opportunityTaxInfo,
   prevalenceInfo,
 } from '../utils/format';
+import { TrafficClientsPanel } from './TrafficClientsPanel';
+import { TuningCheckpointsPanel } from './TuningCheckpointsPanel';
 
 export type SurfaceTab = 'focus' | 'faults' | 'opportunities' | 'resolved';
 export type OppSubFilter = 'all' | OpportunityTaxType;
+export type OppCompanionView = 'ranking' | 'cache_matrix' | 'traffic_clients' | 'tuning';
 
 interface HotIssueSurfaceProps {
   activeIssues: Phenomenon[];
   resolvedIssues: Phenomenon[];
   opportunities: OpportunityItem[];
   cacheMatrix: CacheTruthModelRow[];
+  clientProtocols: ClientProtocolRow[];
+  failoverPairs: FailoverPairRow[];
+  providerCrossModel: ProviderCrossModelRow[];
+  stageTimings?: StageTimingsBreakdown;
   opportunitiesSupported: boolean;
   opportunityWindow: OpportunityWindow;
   activeTab: SurfaceTab;
   oppSubFilter: OppSubFilter;
+  oppView: OppCompanionView;
+  tuningData: TuningListResponse | null;
+  tuningWindow: TuningWindow;
+  tuningLoading: boolean;
+  tuningError: string;
   onTabChange: (tab: SurfaceTab) => void;
   onOppSubFilterChange: (sub: OppSubFilter) => void;
+  onOppViewChange: (view: OppCompanionView) => void;
+  onTuningWindowChange: (win: TuningWindow) => void;
+  onDeleteTuning: (id: string) => Promise<void>;
+  onRetryTuning: () => void;
   onSelectIssue: (issue: Phenomenon) => void;
   onSelectOpportunity: (item: OpportunityItem) => void;
   onOpenPlatformTrend: () => void;
@@ -72,18 +98,30 @@ export function HotIssueSurface({
   resolvedIssues,
   opportunities,
   cacheMatrix,
+  clientProtocols,
+  failoverPairs,
+  providerCrossModel,
+  stageTimings,
   opportunitiesSupported,
   opportunityWindow,
   activeTab,
   oppSubFilter,
+  oppView,
+  tuningData,
+  tuningWindow,
+  tuningLoading,
+  tuningError,
   onTabChange,
   onOppSubFilterChange,
+  onOppViewChange,
+  onTuningWindowChange,
+  onDeleteTuning,
+  onRetryTuning,
   onSelectIssue,
   onSelectOpportunity,
   onOpenPlatformTrend,
 }: HotIssueSurfaceProps) {
   const [viewMode, setViewMode] = useState<SurfaceMode>('leaderboard');
-  const [showCacheMatrix, setShowCacheMatrix] = useState<boolean>(false);
 
   const highSignalIssues = useMemo(
     () => activeIssues.filter((it) => HIGH_SIGNAL_LEVELS.has(it.prevalence_level ?? '')),
@@ -111,8 +149,13 @@ export function HotIssueSurface({
 
   const filteredOpportunities = useMemo(() => {
     if (oppSubFilter === 'all') return opportunities;
+    if (oppSubFilter === 'wait') {
+      return opportunities.filter((o) => o.tax_type === 'wait' || o.kind === 'midstream_retry');
+    }
     return opportunities.filter((o) => o.tax_type === oppSubFilter);
   }, [opportunities, oppSubFilter]);
+
+  const tuningCount = tuningData?.items?.length ?? 0;
 
   const isFallbackIsolated =
     activeTab === 'focus' &&
@@ -266,6 +309,22 @@ export function HotIssueSurface({
             <span className={`badge badge-${trigger.cls} opp-trigger-pill mono`}>
               {trigger.label}
             </span>
+            {item.margin_inverted && (
+              <span
+                className="badge badge-crit opp-trigger-pill"
+                title="平台保底补贴高于用户实付或占比超过 50%"
+              >
+                毛利倒挂
+              </span>
+            )}
+            {item.kind === 'cache_truth' && item.benchmark_low_sample && (
+              <span
+                className="badge badge-warn opp-trigger-pill opp-sample-pill"
+                title="同模型最优基准样本量偏少，对比仅供参考"
+              >
+                样本偏少
+              </span>
+            )}
           </div>
           <div className="opp-sub" title={preview}>
             {preview}
@@ -273,8 +332,12 @@ export function HotIssueSurface({
         </div>
 
         <div className="opp-bill-col">
-          <div className={`opp-bill-primary mono ${bill.primaryCls}`}>{bill.primary}</div>
-          <div className="opp-bill-sub mono">{bill.sub}</div>
+          <div className={`opp-bill-primary mono ${bill.primaryCls}`} title={bill.primary}>
+            {bill.primary}
+          </div>
+          <div className="opp-bill-sub mono" title={bill.sub}>
+            {bill.sub}
+          </div>
         </div>
 
         <div className="opp-right-col">
@@ -369,164 +432,92 @@ export function HotIssueSurface({
         </div>
       </div>
 
-      {/* Sub-Filter Bar + Key Cache Comparison Matrix Toggle for Opportunities Tab */}
+      {/* Companion View Toggle Bar + Sub-Filter Chips for Opportunities Tab */}
       {activeTab === 'opportunities' && (
         <div className="opp-subbar">
-          <div className="opp-chip-group" role="tablist" aria-label="效能优化分类">
+          <div className="opp-view-bar" role="tablist" aria-label="效能优化子视图">
             <button
               type="button"
               role="tab"
-              aria-selected={oppSubFilter === 'all'}
-              className={`opp-chip ${oppSubFilter === 'all' ? 'active' : ''}`}
-              onClick={() => onOppSubFilterChange('all')}
+              aria-selected={oppView === 'ranking'}
+              className={`opp-view-chip ${oppView === 'ranking' ? 'active' : ''}`}
+              onClick={() => onOppViewChange('ranking')}
             >
-              全部优化 <span className="mono">{oppCounts.all}</span>
+              <TrendingDown size={12} />
+              <span>优化排行</span>
             </button>
             <button
               type="button"
               role="tab"
-              aria-selected={oppSubFilter === 'cache'}
-              className={`opp-chip tone-jade ${oppSubFilter === 'cache' ? 'active' : ''}`}
-              onClick={() => onOppSubFilterChange('cache')}
-            >
-              缓存真伪与撕裂 <span className="mono">{oppCounts.cache}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={oppSubFilter === 'wait'}
-              className={`opp-chip tone-amber ${oppSubFilter === 'wait' ? 'active' : ''}`}
-              onClick={() => onOppSubFilterChange('wait')}
-            >
-              串行空等税 <span className="mono">{oppCounts.wait}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={oppSubFilter === 'cost'}
-              className={`opp-chip tone-cobalt ${oppSubFilter === 'cost' ? 'active' : ''}`}
-              onClick={() => onOppSubFilterChange('cost')}
-            >
-              对冲沉没成本 <span className="mono">{oppCounts.cost}</span>
-            </button>
-          </div>
-
-          {cacheMatrix.length > 0 && (
-            <button
-              type="button"
-              className={`btn btn-sm opp-matrix-toggle ${showCacheMatrix ? 'is-open' : ''}`}
-              onClick={() => setShowCacheMatrix((v) => !v)}
-              aria-expanded={showCacheMatrix}
+              aria-selected={oppView === 'cache_matrix'}
+              className={`opp-view-chip ${oppView === 'cache_matrix' ? 'active' : ''}`}
+              onClick={() => onOppViewChange('cache_matrix')}
             >
               <Table2 size={12} />
-              <span>密钥缓存对照表 ({cacheMatrix.length})</span>
+              <span>密钥缓存对照 ({cacheMatrix.length})</span>
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={oppView === 'traffic_clients'}
+              className={`opp-view-chip ${oppView === 'traffic_clients' ? 'active' : ''}`}
+              onClick={() => onOppViewChange('traffic_clients')}
+            >
+              <ArrowRightLeft size={12} />
+              <span>切流与客户端</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={oppView === 'tuning'}
+              className={`opp-view-chip ${oppView === 'tuning' ? 'active' : ''}`}
+              onClick={() => onOppViewChange('tuning')}
+            >
+              <ClipboardCheck size={12} />
+              <span>调优验效 ({tuningCount})</span>
+            </button>
+          </div>
+
+          {oppView === 'ranking' && (
+            <div className="opp-chip-group" role="tablist" aria-label="效能优化分类">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={oppSubFilter === 'all'}
+                className={`opp-chip ${oppSubFilter === 'all' ? 'active' : ''}`}
+                onClick={() => onOppSubFilterChange('all')}
+              >
+                全部优化 <span className="mono">{oppCounts.all}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={oppSubFilter === 'cache'}
+                className={`opp-chip tone-jade ${oppSubFilter === 'cache' ? 'active' : ''}`}
+                onClick={() => onOppSubFilterChange('cache')}
+              >
+                缓存真伪与撕裂 <span className="mono">{oppCounts.cache}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={oppSubFilter === 'wait'}
+                className={`opp-chip tone-amber ${oppSubFilter === 'wait' ? 'active' : ''}`}
+                onClick={() => onOppSubFilterChange('wait')}
+              >
+                串行空等税 <span className="mono">{oppCounts.wait}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={oppSubFilter === 'cost'}
+                className={`opp-chip tone-cobalt ${oppSubFilter === 'cost' ? 'active' : ''}`}
+                onClick={() => onOppSubFilterChange('cost')}
+              >
+                对冲沉没成本 <span className="mono">{oppCounts.cost}</span>
+              </button>
+            </div>
           )}
-        </div>
-      )}
-
-      {/* Toggleable Per-Model Key Cache Comparison Table */}
-      {activeTab === 'opportunities' && showCacheMatrix && cacheMatrix.length > 0 && (
-        <div className="cache-matrix-panel">
-          <div className="cache-matrix-head">
-            <span className="cache-matrix-title">同模型密钥缓存真伪对照（近 {opportunityWindow}）</span>
-            <span className="text-muted">横向对比同一模型下最优 vs 偏低密钥，一眼区分假低缓渠道</span>
-          </div>
-          <div className="cache-matrix-list">
-            {cacheMatrix.map((row) => {
-              const sortedKeys = [...(row.keys ?? [])].sort(
-                (a, b) => b.cache_hit_ratio - a.cache_hit_ratio,
-              );
-              const bestKey = sortedKeys[0];
-              const worstKey = sortedKeys[sortedKeys.length - 1];
-              const bestPct = Math.max(0, Math.min(100, row.best_cache_hit_ratio * 100));
-
-              return (
-                <div key={row.model_ref} className="cache-matrix-model">
-                  <div className="cache-matrix-model-head">
-                    <div className="cache-matrix-model-left">
-                      <span className="mono cache-matrix-model-name">{row.model_ref}</span>
-                      <span
-                        className={`badge ${row.spread_pp >= 15 ? 'badge-crit' : row.spread_pp >= 6 ? 'badge-warn' : 'badge-ok'} mono`}
-                      >
-                        差值 {row.spread_pp.toFixed(1)}pp
-                      </span>
-                      {bestKey && worstKey && sortedKeys.length > 1 && (
-                        <span className="cache-matrix-vs mono text-muted">
-                          {shortKeyLabel(bestKey.provider_name, bestKey.provider_ref, bestKey.key_name, bestKey.key_ref)}{' '}
-                          <strong className="text-ok">{formatPct(bestKey.cache_hit_ratio, 1)}</strong>
-                          {' vs '}
-                          {shortKeyLabel(worstKey.provider_name, worstKey.provider_ref, worstKey.key_name, worstKey.key_ref)}{' '}
-                          <strong className={row.spread_pp >= 12 ? 'text-crit' : 'text-warn'}>
-                            {formatPct(worstKey.cache_hit_ratio, 1)}
-                          </strong>
-                        </span>
-                      )}
-                    </div>
-                    <span className="mono text-muted cache-matrix-gap">
-                      总缺口 {formatTokensShort(row.total_gap_tokens)} tok
-                    </span>
-                  </div>
-
-                  <div className="cache-matrix-keys">
-                    {sortedKeys.map((k, kIdx) => {
-                      const pct = Math.max(0, Math.min(100, k.cache_hit_ratio * 100));
-                      const isBest = kIdx === 0 || k.delta_from_best_pp <= 0.5;
-                      const barCls =
-                        k.delta_from_best_pp >= 18
-                          ? 'crit'
-                          : k.delta_from_best_pp >= 7
-                            ? 'warn'
-                            : 'ok';
-                      const matchedOpp = findMatchingOpportunity(row.model_ref, k.provider_ref, k.key_ref);
-                      const label = shortKeyLabel(k.provider_name, k.provider_ref, k.key_name, k.key_ref);
-
-                      const content = (
-                        <>
-                          <span className="cm-key-name" title={label}>
-                            {label}
-                            {isBest && <span className="badge badge-ok cm-best-pill">最优</span>}
-                          </span>
-                          <div className="cm-bar-track" title={`命中 ${formatPct(k.cache_hit_ratio, 1)} · 同模型最优 ${formatPct(row.best_cache_hit_ratio, 1)}`}>
-                            <div className={`cm-bar-fill ${barCls}`} style={{ width: `${Math.max(3, pct).toFixed(1)}%` }} />
-                            {bestPct > 5 && (
-                              <span className="cm-best-marker" style={{ left: `${bestPct.toFixed(1)}%` }} />
-                            )}
-                          </div>
-                          <span className={`cm-ratio mono ${barCls === 'crit' ? 'text-crit' : barCls === 'warn' ? 'text-warn' : 'text-ok'}`}>
-                            {formatPct(k.cache_hit_ratio, 1)}
-                          </span>
-                          <span className="cm-delta mono text-muted">
-                            {isBest ? '基准' : `-${k.delta_from_best_pp.toFixed(1)}pp`}
-                          </span>
-                          <span className="cm-meta mono text-muted">
-                            {k.requests.toLocaleString()}次 · 缺{formatTokensShort(k.cache_gap_tokens)}
-                            {k.failover_requests > 0 ? ` · 切${k.failover_requests}` : ''}
-                          </span>
-                        </>
-                      );
-
-                      return matchedOpp ? (
-                        <button
-                          key={`${k.provider_ref}-${k.key_ref}-${kIdx}`}
-                          type="button"
-                          className="cm-key-row is-clickable"
-                          onClick={() => onSelectOpportunity(matchedOpp)}
-                          title="点击进入该密钥的缓存真伪趋势与瀑布"
-                        >
-                          {content}
-                        </button>
-                      ) : (
-                        <div key={`${k.provider_ref}-${k.key_ref}-${kIdx}`} className="cm-key-row">
-                          {content}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
         </div>
       )}
 
@@ -548,7 +539,19 @@ export function HotIssueSurface({
 
       {/* ===================== BODY BY ACTIVE TAB ===================== */}
       {activeTab === 'opportunities' ? (
-        !opportunitiesSupported ? (
+        oppView === 'tuning' ? (
+          <div className="surface-body-scroll is-expanded">
+            <TuningCheckpointsPanel
+              data={tuningData}
+              window={tuningWindow}
+              loading={tuningLoading}
+              error={tuningError}
+              onWindowChange={onTuningWindowChange}
+              onDelete={onDeleteTuning}
+              onRetry={onRetryTuning}
+            />
+          </div>
+        ) : !opportunitiesSupported ? (
           <div className="calm-empty">
             <div className="calm-empty-icon">
               <Sparkles size={20} />
@@ -556,9 +559,198 @@ export function HotIssueSurface({
             <div>
               <div className="calm-empty-title">当前数据源尚未启用效能机会采集</div>
               <div className="calm-empty-sub">
-                安装只读函数 `pulse_read.opportunity_5m_v1` 后，将自动识别密钥假低缓、串行空等税与对冲沉没成本。
+                安装只读函数 `pulse_read.opportunity_5m_v2` 后，将自动识别密钥假低缓、保底补贴倒挂、切流损耗与串行空等税。
               </div>
             </div>
+          </div>
+        ) : oppView === 'cache_matrix' ? (
+          cacheMatrix.length === 0 ? (
+            <div className="calm-empty">
+              <div className="calm-empty-icon">
+                <Table2 size={20} />
+              </div>
+              <div>
+                <div className="calm-empty-title">近 {opportunityWindow} 暂无密钥缓存对照样本</div>
+                <div className="calm-empty-sub">
+                  当同一模型存在足够缓存理论 Token 样本时，将在此横向展示上游实测缓存、保底缓存与平台补贴。
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="surface-body-scroll is-expanded">
+              <div className="cache-matrix-panel is-standalone">
+                <div className="cache-matrix-head">
+                  <span className="cache-matrix-title">同模型密钥缓存真伪与保底补贴对照（近 {opportunityWindow}）</span>
+                  <span className="text-muted">实测上游缓存 vs 用户保底缓存，一眼识别假低缓与毛利倒挂密钥</span>
+                </div>
+                <div className="cache-matrix-list">
+                  {cacheMatrix.map((row) => {
+                    const sortedKeys = [...(row.keys ?? [])].sort(
+                      (a, b) => b.cache_hit_ratio - a.cache_hit_ratio,
+                    );
+                    const bestPct = Math.max(0, Math.min(100, row.best_cache_hit_ratio * 100));
+                    const bestSamples = row.best_sample_count ?? 0;
+                    const rowSubsidy = row.total_subsidy_usd ?? 0;
+
+                    return (
+                      <div key={row.model_ref} className="cache-matrix-model">
+                        <div className="cache-matrix-model-head">
+                          <div className="cache-matrix-model-left">
+                            <span className="mono cache-matrix-model-name">{row.model_ref}</span>
+                            <span
+                              className={`badge ${row.spread_pp >= 15 ? 'badge-crit' : row.spread_pp >= 6 ? 'badge-warn' : 'badge-ok'} mono`}
+                            >
+                              差值 {row.spread_pp.toFixed(1)}pp
+                            </span>
+                            <span className="cache-matrix-vs mono text-muted">
+                              最优 <strong className="text-ok">{formatPct(row.best_cache_hit_ratio, 1)}</strong>
+                              {bestSamples > 0 ? ` · ${bestSamples.toLocaleString()} 次` : ''}
+                            </span>
+                            {row.benchmark_low_sample && (
+                              <span
+                                className="badge badge-warn cm-best-pill"
+                                title="该模型最优基准样本量偏少，对比仅供参考"
+                              >
+                                样本偏少
+                              </span>
+                            )}
+                          </div>
+                          <div className="cache-matrix-model-right mono">
+                            {rowSubsidy > 0 && (
+                              <span className="badge badge-warn cm-subsidy-head">
+                                补贴 {formatUSD(rowSubsidy)}
+                              </span>
+                            )}
+                            <span className="text-muted cache-matrix-gap">
+                              总缺口 {formatTokensShort(row.total_gap_tokens)} tok
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="cache-matrix-keys">
+                          {sortedKeys.map((k, kIdx) => {
+                            const pct = Math.max(0, Math.min(100, k.cache_hit_ratio * 100));
+                            const billedRatio = k.user_billed_cache_ratio ?? 0;
+                            const billedPct = Math.max(0, Math.min(100, billedRatio * 100));
+                            const hasGuarantee =
+                              (k.guarantee_applied_requests ?? 0) > 0 || (k.platform_subsidy_usd ?? 0) > 0;
+                            const isBest = kIdx === 0 || k.delta_from_best_pp <= 0.5;
+                            const barCls =
+                              k.margin_inverted || k.delta_from_best_pp >= 18
+                                ? 'crit'
+                                : k.delta_from_best_pp >= 7
+                                  ? 'warn'
+                                  : 'ok';
+                            const matchedOpp = findMatchingOpportunity(row.model_ref, k.provider_ref, k.key_ref);
+                            const label = shortKeyLabel(k.provider_name, k.provider_ref, k.key_name, k.key_ref);
+                            const keySubsidy = k.platform_subsidy_usd ?? 0;
+
+                            const content = (
+                              <>
+                                <div className="cm-key-top">
+                                  <span className="cm-key-name" title={label}>
+                                    <span className="cm-key-label-text">{label}</span>
+                                    {isBest && <span className="badge badge-ok cm-best-pill">最优</span>}
+                                    {k.margin_inverted && (
+                                      <span
+                                        className="badge badge-crit cm-best-pill"
+                                        title="缓存保底补贴高于用户实付或占比超过 50%"
+                                      >
+                                        毛利倒挂
+                                      </span>
+                                    )}
+                                  </span>
+
+                                  <div
+                                    className="cm-bar-track"
+                                    title={`实测 ${formatPct(k.cache_hit_ratio, 1)}${hasGuarantee && billedRatio > 0 ? ` · 保底 ${formatPct(billedRatio, 1)}` : ''} · 同模型最优 ${formatPct(row.best_cache_hit_ratio, 1)}`}
+                                  >
+                                    {hasGuarantee && billedPct > pct && (
+                                      <div
+                                        className="cm-bar-guarantee"
+                                        style={{ width: `${billedPct.toFixed(1)}%` }}
+                                      />
+                                    )}
+                                    <div
+                                      className={`cm-bar-fill ${barCls}`}
+                                      style={{ width: `${Math.max(3, pct).toFixed(1)}%` }}
+                                    />
+                                    {bestPct > 5 && (
+                                      <span className="cm-best-marker" style={{ left: `${bestPct.toFixed(1)}%` }} />
+                                    )}
+                                  </div>
+
+                                  <div className="cm-key-ratios mono">
+                                    <span
+                                      className={`cm-ratio ${barCls === 'crit' ? 'text-crit' : barCls === 'warn' ? 'text-warn' : 'text-ok'}`}
+                                    >
+                                      实测 {formatPct(k.cache_hit_ratio, 1)}
+                                    </span>
+                                    {hasGuarantee && billedRatio > 0 && (
+                                      <span className="cm-billed text-cobalt">
+                                        · 保底 {formatPct(billedRatio, 1)}
+                                      </span>
+                                    )}
+                                    <span className="cm-delta text-muted">
+                                      {isBest ? '基准' : `-${k.delta_from_best_pp.toFixed(1)}pp`}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="cm-key-foot mono">
+                                  <span className="text-muted">
+                                    {k.requests.toLocaleString()} 次 · 缺口 {formatTokensShort(k.cache_gap_tokens)} tok
+                                    {k.failover_requests > 0 ? ` · 切流 ${k.failover_requests}` : ''}
+                                    {k.avg_ttft_ms > 0 ? ` · TTFT ${formatLatencyMs(k.avg_ttft_ms)}` : ''}
+                                  </span>
+                                  {(hasGuarantee || keySubsidy > 0) && (
+                                    <span className={k.margin_inverted ? 'text-crit' : 'text-warn'}>
+                                      平台补贴 {formatUSD(keySubsidy)}
+                                      {(k.supplier_cost_usd ?? 0) > 0 && (k.user_paid_usd ?? 0) > 0
+                                        ? `（上游 ${formatUSD(k.supplier_cost_usd ?? 0)} / 实收 ${formatUSD(k.user_paid_usd ?? 0)}）`
+                                        : ''}
+                                    </span>
+                                  )}
+                                </div>
+                              </>
+                            );
+
+                            return matchedOpp ? (
+                              <button
+                                key={`${k.provider_ref}-${k.key_ref}-${kIdx}`}
+                                type="button"
+                                className={`cm-key-card is-clickable ${k.margin_inverted ? 'is-inverted' : ''}`}
+                                onClick={() => onSelectOpportunity(matchedOpp)}
+                                title="点击进入该密钥的缓存真伪趋势与瀑布"
+                              >
+                                {content}
+                              </button>
+                            ) : (
+                              <div
+                                key={`${k.provider_ref}-${k.key_ref}-${kIdx}`}
+                                className={`cm-key-card ${k.margin_inverted ? 'is-inverted' : ''}`}
+                              >
+                                {content}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )
+        ) : oppView === 'traffic_clients' ? (
+          <div className="surface-body-scroll is-expanded">
+            <TrafficClientsPanel
+              window={opportunityWindow}
+              failoverPairs={failoverPairs}
+              clientProtocols={clientProtocols}
+              providerCrossModel={providerCrossModel}
+              stageTimings={stageTimings}
+            />
           </div>
         ) : filteredOpportunities.length === 0 ? (
           <div className="calm-empty">

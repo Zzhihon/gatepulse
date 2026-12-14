@@ -316,3 +316,161 @@ func TestSQLiteOpportunityBucketsUpsertQueryLatestAndPrune(t *testing.T) {
 		t.Fatalf("expected only curSlot after prune, got %+v", allAfterPrune)
 	}
 }
+
+func TestSQLiteV3ToV4LiveMigrationZeroDataLossAndTuningCRUD(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-v3.db")
+
+	// Simulate an existing live v3 PVC SQLite database:
+	// opportunity_5m has ONLY the 24 v1 columns (NO user_billed_cache_tokens / guarantee_applied_requests / user_paid_cost_units)
+	// and NO tuning_annotations table!
+	rawDB, err := sql.Open("sqlite", buildDSN(dbPath, false, false))
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	v3DDL := `
+	CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+	INSERT INTO schema_migrations(version, applied_at) VALUES (1, 1700000000), (2, 1700000000), (3, 1700000000);
+	CREATE TABLE opportunity_5m (
+		source_id TEXT NOT NULL,
+		ts INTEGER NOT NULL,
+		kind TEXT NOT NULL,
+		model_ref TEXT NOT NULL,
+		provider_ref TEXT NOT NULL,
+		provider_name TEXT NOT NULL DEFAULT '',
+		key_ref TEXT NOT NULL,
+		key_name TEXT NOT NULL DEFAULT '',
+		trigger_code TEXT NOT NULL,
+		requests INTEGER NOT NULL DEFAULT 0,
+		attempts INTEGER NOT NULL DEFAULT 0,
+		affected_users INTEGER NOT NULL DEFAULT 0,
+		failover_requests INTEGER NOT NULL DEFAULT 0,
+		severe_tear_requests INTEGER NOT NULL DEFAULT 0,
+		wasted_wait_ms INTEGER NOT NULL DEFAULT 0,
+		max_wait_ms INTEGER NOT NULL DEFAULT 0,
+		sum_ttft_ms INTEGER NOT NULL DEFAULT 0,
+		theoretical_cache_tokens INTEGER NOT NULL DEFAULT 0,
+		actual_cache_tokens INTEGER NOT NULL DEFAULT 0,
+		cache_gap_tokens INTEGER NOT NULL DEFAULT 0,
+		failover_gap_tokens INTEGER NOT NULL DEFAULT 0,
+		sunk_cost_units TEXT NOT NULL DEFAULT '0',
+		platform_cost_units TEXT NOT NULL DEFAULT '0',
+		delivered_cost_units TEXT NOT NULL DEFAULT '0',
+		PRIMARY KEY (source_id, ts, kind, model_ref, provider_ref, key_ref, trigger_code)
+	);
+	INSERT INTO opportunity_5m (
+		source_id, ts, kind, model_ref, provider_ref, provider_name, key_ref, key_name, trigger_code,
+		requests, attempts, theoretical_cache_tokens, actual_cache_tokens, cache_gap_tokens, delivered_cost_units
+	) VALUES (
+		'cchp-prod', 1765700400, 'cache_truth', 'gpt-5.4', 'prov-mdkj', 'mdkj', 'k-old', 'mdkj-old', 'CACHE_AUDIT',
+		45, 45, 5000000, 4600000, 400000, '38000000000'
+	);
+	`
+	if _, err := rawDB.Exec(v3DDL); err != nil {
+		t.Fatalf("seed v3 schema: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Re-open with Store.Open (triggers idempotent v3 -> v4 additive migration)
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open v3 DB failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Re-running Migrate must stay idempotent
+	ctx := context.Background()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate failed: %v", err)
+	}
+
+	// Verify existing live v3 row survived with ZERO data loss and defaults on new v2 cols
+	oldTS := time.Unix(1765700400, 0).UTC()
+	legacyRows, err := st.ListOpportunityBuckets5m(ctx, "cchp-prod", oldTS.Add(-5*time.Minute), oldTS.Add(5*time.Minute))
+	if err != nil || len(legacyRows) != 1 {
+		t.Fatalf("expected 1 preserved v3 row, got len=%d err=%v", len(legacyRows), err)
+	}
+	if legacyRows[0].Requests != 45 || legacyRows[0].ActualCacheTokens != 4_600_000 ||
+		legacyRows[0].UserBilledCacheTokens != 0 || legacyRows[0].GuaranteeAppliedRequests != 0 ||
+		legacyRows[0].UserPaidCostUnits != domain.ZeroUnits {
+		t.Fatalf("v3 row mismatch after v4 migration: %+v", legacyRows[0])
+	}
+
+	// Verify new v2 26-column round-trip & idempotent upsert
+	v2TS := time.Now().UTC().Truncate(5 * time.Minute)
+	v2Bucket := domain.OpportunityBucket{
+		SourceID:                 "cchp-prod",
+		BucketAt:                 v2TS,
+		Kind:                     domain.OpportunityKindCacheTruth,
+		ModelRef:                 "gpt-5.4",
+		ProviderRef:              "prov-cm",
+		ProviderName:             "聪明API",
+		KeyRef:                   "k-cm",
+		KeyName:                  "聪明·保底90缓",
+		TriggerCode:              "CACHE_AUDIT",
+		Requests:                 36,
+		Attempts:                 36,
+		TheoreticalCacheTokens:   2_400_000,
+		ActualCacheTokens:        1_183_200,
+		CacheGapTokens:           1_216_800,
+		PlatformCostUnits:        domain.Units("24000000000"),
+		DeliveredCostUnits:       domain.Units("44000000000"),
+		UserBilledCacheTokens:    2_181_600,
+		GuaranteeAppliedRequests: 29,
+		UserPaidCostUnits:        domain.Units("20000000000"),
+	}
+	if err := st.UpsertOpportunityBuckets5m(ctx, []domain.OpportunityBucket{v2Bucket}); err != nil {
+		t.Fatalf("UpsertOpportunityBuckets5m v2: %v", err)
+	}
+	gotV2, err := st.ListOpportunityBuckets5m(ctx, "cchp-prod", v2TS.Add(-5*time.Minute), v2TS.Add(5*time.Minute))
+	if err != nil || len(gotV2) != 1 {
+		t.Fatalf("ListOpportunityBuckets5m v2: len=%d err=%v", len(gotV2), err)
+	}
+	if gotV2[0].UserBilledCacheTokens != 2_181_600 || gotV2[0].GuaranteeAppliedRequests != 29 || gotV2[0].UserPaidCostUnits != domain.Units("20000000000") {
+		t.Fatalf("v2 columns round-trip mismatch: %+v", gotV2[0])
+	}
+
+	// Verify tuning_annotations CRUD
+	cp1 := domain.TuningCheckpoint{
+		ID:              "tune_a1",
+		SourceID:        "cchp-prod",
+		CreatedAt:       v2TS.Add(-2 * time.Hour),
+		AppliedAt:       v2TS.Add(-2 * time.Hour),
+		Actor:           "alice",
+		ScopeKind:       domain.TuningScopeKeyModel,
+		OpportunityKind: domain.OpportunityKindCacheTruth,
+		ModelRef:        "gpt-5.4",
+		ProviderRef:     "prov-cm",
+		ProviderName:    "聪明API",
+		KeyRef:          "k-cm",
+		KeyName:         "聪明·保底90缓",
+		TriggerCode:     "CACHE_AUDIT",
+		ActionLabel:     "下调低缓密钥权重",
+		Note:            "权重 100 -> 10",
+	}
+	cp2 := cp1
+	cp2.ID = "tune_b2"
+	cp2.AppliedAt = v2TS.Add(-30 * time.Minute)
+	cp2.ActionLabel = "收紧首字超时"
+
+	if err := st.CreateTuningCheckpoint(ctx, cp1); err != nil {
+		t.Fatalf("CreateTuningCheckpoint cp1: %v", err)
+	}
+	if err := st.CreateTuningCheckpoint(ctx, cp2); err != nil {
+		t.Fatalf("CreateTuningCheckpoint cp2: %v", err)
+	}
+	list, err := st.ListTuningCheckpoints(ctx, "cchp-prod", 10)
+	if err != nil || len(list) != 2 || list[0].ID != "tune_b2" || list[1].ID != "tune_a1" {
+		t.Fatalf("expected tuning checkpoints ordered by applied_at DESC, got %+v err=%v", list, err)
+	}
+	gotCP, err := st.GetTuningCheckpoint(ctx, "tune_a1")
+	if err != nil || gotCP == nil || gotCP.ActionLabel != "下调低缓密钥权重" || gotCP.Note != "权重 100 -> 10" {
+		t.Fatalf("GetTuningCheckpoint mismatch: %+v err=%v", gotCP, err)
+	}
+	if err := st.DeleteTuningCheckpoint(ctx, "tune_a1"); err != nil {
+		t.Fatalf("DeleteTuningCheckpoint: %v", err)
+	}
+	deletedCP, err := st.GetTuningCheckpoint(ctx, "tune_a1")
+	if err != nil || deletedCP != nil {
+		t.Fatalf("expected nil after delete, got %+v err=%v", deletedCP, err)
+	}
+}

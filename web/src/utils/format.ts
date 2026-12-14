@@ -5,6 +5,8 @@ import type {
   OpportunityItem,
   OpportunityTaxType,
   Phenomenon,
+  TuningScopeKind,
+  TuningVerdict,
 } from '../types/api';
 
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
@@ -355,6 +357,12 @@ export function formatOpportunityTrigger(item: OpportunityItem): { label: string
       cls: 'cobalt',
     };
   }
+  if (item.kind === 'midstream_retry') {
+    return {
+      label: item.trigger_code === 'midstream_backup_failed' ? '流中重试失败' : '流中重试',
+      cls: item.trigger_code === 'midstream_backup_failed' ? 'crit' : 'warn',
+    };
+  }
   return {
     label: item.trigger_label || item.trigger_code || '串行重试',
     cls: 'warn',
@@ -363,15 +371,36 @@ export function formatOpportunityTrigger(item: OpportunityItem): { label: string
 
 export function formatOpportunityBillCompact(item: OpportunityItem): { primary: string; sub: string; primaryCls: string } {
   if (item.kind === 'cache_truth') {
-    const primaryCls = item.cache_gap_pp >= 18 || item.cache_hit_ratio < 0.55 ? 'text-crit' : 'text-warn';
+    const hasGuarantee =
+      (item.guarantee_applied_requests ?? 0) > 0 || (item.platform_subsidy_usd ?? 0) > 0;
+    const hasUserBilled = hasGuarantee && (item.user_billed_cache_ratio ?? 0) > 0;
+    const primaryCls =
+      item.margin_inverted || item.cache_gap_pp >= 18 || item.cache_hit_ratio < 0.55
+        ? 'text-crit'
+        : 'text-warn';
     const hasBest = item.model_best_cache_ratio > 0;
-    const primary = hasBest
-      ? `实测 ${formatPct(item.cache_hit_ratio, 1)} vs ${formatPct(item.model_best_cache_ratio, 1)}`
-      : `实测缓存 ${formatPct(item.cache_hit_ratio, 1)}`;
+    const primary = hasUserBilled
+      ? `实测 ${formatPct(item.cache_hit_ratio, 1)} · 保底 ${formatPct(item.user_billed_cache_ratio ?? 0, 1)}`
+      : hasBest
+        ? `实测 ${formatPct(item.cache_hit_ratio, 1)} vs ${formatPct(item.model_best_cache_ratio, 1)}`
+        : `实测缓存 ${formatPct(item.cache_hit_ratio, 1)}`;
     const subParts: string[] = [];
-    if (item.cache_gap_tokens > 0) subParts.push(`缺口 ${formatTokensShort(item.cache_gap_tokens)}`);
-    if (item.severe_tear_requests > 0) subParts.push(`撕裂 ${item.severe_tear_requests} 次`);
-    else if (item.failover_requests > 0) subParts.push(`切流 ${item.failover_requests} 次`);
+    if ((item.platform_subsidy_usd ?? 0) > 0) {
+      subParts.push(`补贴 ${formatUSD(item.platform_subsidy_usd ?? 0)}`);
+    } else if (item.cache_gap_tokens > 0) {
+      subParts.push(`缺口 ${formatTokensShort(item.cache_gap_tokens)}`);
+    }
+    if (hasBest && (item.model_best_sample_count ?? 0) > 0) {
+      subParts.push(
+        `最优 ${formatPct(item.model_best_cache_ratio, 1)} · ${(item.model_best_sample_count ?? 0).toLocaleString()} 次`,
+      );
+    } else if ((item.platform_subsidy_usd ?? 0) > 0 && item.cache_gap_tokens > 0) {
+      subParts.push(`缺口 ${formatTokensShort(item.cache_gap_tokens)}`);
+    } else if (item.severe_tear_requests > 0) {
+      subParts.push(`撕裂 ${item.severe_tear_requests} 次`);
+    } else if (item.failover_requests > 0) {
+      subParts.push(`切流 ${item.failover_requests} 次`);
+    }
     return { primary, sub: subParts.join(' · ') || `${item.requests.toLocaleString()} 次样本`, primaryCls };
   }
   if (item.kind === 'hedge_sunk_cost') {
@@ -383,6 +412,21 @@ export function formatOpportunityBillCompact(item: OpportunityItem): { primary: 
         : `关联 ${item.requests.toLocaleString()} 次请求`;
     return { primary, sub, primaryCls };
   }
+  if (item.kind === 'midstream_retry') {
+    const primaryCls =
+      item.trigger_code === 'midstream_backup_failed' || item.severity === 'high'
+        ? 'text-crit'
+        : 'text-warn';
+    const primary =
+      item.wasted_wait_ms > 0
+        ? `重试空等 ${formatWaitDuration(item.wasted_wait_ms)} · ${item.attempts.toLocaleString()} 次`
+        : `流中重试 ${item.attempts.toLocaleString()} 次`;
+    const subParts: string[] = [];
+    if (item.avg_wait_ms > 0) subParts.push(`均 ${formatWaitDuration(item.avg_wait_ms)}`);
+    if (item.max_wait_ms > 0) subParts.push(`峰 ${formatWaitDuration(item.max_wait_ms)}`);
+    subParts.push(`${item.requests.toLocaleString()} 次请求`);
+    return { primary, sub: subParts.join(' · '), primaryCls };
+  }
   // wait kinds: timeout_switch, rejected_pingpong, serial_retry_wait
   const primaryCls = item.wasted_wait_ms >= 1_800_000 || item.severity === 'high' ? 'text-crit' : 'text-warn';
   const primary = `白等 ${formatWaitDuration(item.wasted_wait_ms)} · ${item.requests.toLocaleString()} 次`;
@@ -391,6 +435,79 @@ export function formatOpportunityBillCompact(item: OpportunityItem): { primary: 
   if (item.max_wait_ms > 0) subParts.push(`峰 ${formatWaitDuration(item.max_wait_ms)}`);
   if (item.sunk_cost_usd > 0.01) subParts.push(`沉没 ${formatUSD(item.sunk_cost_usd)}`);
   return { primary, sub: subParts.join(' · '), primaryCls };
+}
+
+export function formatOpportunityKindLabel(kind?: string): string {
+  switch (kind) {
+    case 'cache_truth':
+      return '假低缓 / 缓存撕裂';
+    case 'timeout_switch':
+      return '慢超时切流';
+    case 'rejected_pingpong':
+      return '400/404 乒乓重试';
+    case 'serial_retry_wait':
+      return '串行重试空等';
+    case 'hedge_sunk_cost':
+      return '对冲沉没成本';
+    case 'midstream_retry':
+      return '流中重试';
+    default:
+      return kind || '效能损耗';
+  }
+}
+
+export function tuningVerdictInfo(verdict?: TuningVerdict | string): {
+  label: string;
+  cls: 'ok' | 'crit' | 'neutral' | 'cobalt';
+} {
+  switch (verdict) {
+    case 'improved':
+      return { label: '已见效', cls: 'ok' };
+    case 'regressed':
+      return { label: '效果回退', cls: 'crit' };
+    case 'neutral':
+      return { label: '持平', cls: 'neutral' };
+    case 'collecting':
+    default:
+      return { label: '采集中', cls: 'cobalt' };
+  }
+}
+
+export function tuningScopeLabel(scope?: TuningScopeKind | string): string {
+  switch (scope) {
+    case 'key_model':
+      return '模型×密钥';
+    case 'provider_model':
+      return '模型×渠道';
+    case 'provider':
+      return '渠道级';
+    case 'model':
+      return '模型级';
+    case 'global':
+      return '全局策略';
+    default:
+      return scope || '定向调优';
+  }
+}
+
+export function formatSignedPct(val: number, digits = 1): string {
+  if (!Number.isFinite(val)) return '0.0%';
+  const sign = val > 0 ? '+' : '';
+  return `${sign}${val.toFixed(digits)}%`;
+}
+
+export function formatSignedPPValue(pp: number, digits = 1): string {
+  if (!Number.isFinite(pp)) return '0.0pp';
+  const sign = pp > 0 ? '+' : '';
+  return `${sign}${pp.toFixed(digits)}pp`;
+}
+
+export function formatDateTimeShort(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 export function abbreviateId(id?: string, head = 10, tail = 4): string {

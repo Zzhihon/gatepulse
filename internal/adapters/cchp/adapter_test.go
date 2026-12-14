@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/Zzhihon/gatepulse/internal/domain"
 )
 
 type fakeSupplyRows struct {
@@ -543,5 +545,119 @@ func TestCollectOpportunitySessionSamples23Columns(t *testing.T) {
 	if s.WastedWaitMs != 12700 || s.CacheGapTokens != 184200 || s.SunkCostUSD != 0.185 ||
 		s.KeyName != "ChatGPT【不降智特惠】" || s.AttemptTotal != 2 || s.CostCredits != "0.42" {
 		t.Fatalf("unexpected opportunity session sample: %+v", s)
+	}
+}
+
+func TestCollectOpportunityBucketsV226Columns(t *testing.T) {
+	ts := time.Date(2026, 12, 15, 0, 15, 0, 0, time.UTC)
+	rows := &fakeSupplyRows{
+		rows: [][]any{
+			// cache_truth with v2 guarantee subsidy & user paid columns
+			{
+				ts, "cache_truth", "gpt-5.4", "prov-cm", "聪明API",
+				"k-cm", "聪明·保底90缓", "CACHE_AUDIT",
+				int64(36), int64(36), int64(11), int64(2), int64(5),
+				int64(0), int64(0), int64(168480),
+				int64(2400000), int64(1183200), int64(1216800), int64(100000),
+				"0", "24000000000", "44000000000",
+				int64(2181600), int64(29), "20000000000",
+			},
+			// midstream_retry with NULLs on cache/cost cols
+			{
+				ts, "midstream_retry", "claude-sonnet-4-6", "prov-hjm", "哈基米",
+				"k-hjm", "hjm-stream", "midstream_retry",
+				int64(3), int64(4), int64(2), nil, nil,
+				int64(48000), int64(18000), nil,
+				nil, nil, nil, nil,
+				nil, nil, nil,
+				nil, nil, nil,
+			},
+		},
+	}
+
+	got, err := collectOpportunityBucketsV2("cchp-prod", rows)
+	if err != nil {
+		t.Fatalf("collectOpportunityBucketsV2: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 v2 buckets, got %d", len(got))
+	}
+	if got[0].UserBilledCacheTokens != 2181600 || got[0].GuaranteeAppliedRequests != 29 ||
+		got[0].UserPaidCostUnits != domain.Units("20000000000") || got[0].PlatformCostUnits != domain.Units("24000000000") {
+		t.Fatalf("unexpected v2 cache_truth bucket: %+v", got[0])
+	}
+	if got[1].Kind != domain.OpportunityKindMidstreamRetry || got[1].Attempts != 4 ||
+		got[1].UserPaidCostUnits != domain.ZeroUnits {
+		t.Fatalf("unexpected v2 midstream_retry bucket: %+v", got[1])
+	}
+}
+
+func TestOpportunity5mV2FallbackToV1OnUndefinedFunction(t *testing.T) {
+	a := &Adapter{id: "cchp-prod"}
+	if !a.OpportunityV2Capable() {
+		t.Fatalf("expected fresh adapter to be v2-capable")
+	}
+
+	// 1. SQLSTATE 42883 on v2 seamlessly falls back to v1 and marks v2 disabled temporarily
+	v1Called := 0
+	out, err := a.opportunity5mWithFallback(
+		func() ([]domain.OpportunityBucket, error) {
+			return nil, fmt.Errorf("query opportunity_5m_v2: %w", &pgconn.PgError{Code: "42883", Message: "function pulse_read.opportunity_5m_v2 does not exist"})
+		},
+		func() ([]domain.OpportunityBucket, error) {
+			v1Called++
+			return []domain.OpportunityBucket{{Kind: domain.OpportunityKindCacheTruth, ModelRef: "gpt-5.4"}}, nil
+		},
+	)
+	if err != nil || v1Called != 1 || len(out) != 1 {
+		t.Fatalf("expected seamless fallback to v1 on 42883, got len=%d v1Called=%d err=%v", len(out), v1Called, err)
+	}
+	if a.OpportunityV2Capable() {
+		t.Fatalf("expected v2 backoff enabled after 42883")
+	}
+
+	// 2. Subsequent call skips v2 during backoff and directly uses v1
+	v2Called := 0
+	_, err = a.opportunity5mWithFallback(
+		func() ([]domain.OpportunityBucket, error) {
+			v2Called++
+			return nil, nil
+		},
+		func() ([]domain.OpportunityBucket, error) {
+			v1Called++
+			return []domain.OpportunityBucket{{Kind: domain.OpportunityKindCacheTruth}}, nil
+		},
+	)
+	if err != nil || v2Called != 0 || v1Called != 2 {
+		t.Fatalf("expected v2 skipped during backoff, got v2=%d v1=%d err=%v", v2Called, v1Called, err)
+	}
+
+	// 3. Statement timeout (57014) on v2 MUST NOT trigger v1 fallback or disable v2
+	b := &Adapter{id: "cchp-timeout"}
+	_, err = b.opportunity5mWithFallback(
+		func() ([]domain.OpportunityBucket, error) {
+			return nil, &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}
+		},
+		func() ([]domain.OpportunityBucket, error) {
+			t.Fatalf("v1 must NOT be called on 57014 statement timeout")
+			return nil, nil
+		},
+	)
+	if err == nil || !b.OpportunityV2Capable() {
+		t.Fatalf("expected timeout error propagated and v2 still capable, err=%v capable=%v", err, b.OpportunityV2Capable())
+	}
+
+	// 4. SQLSTATE 42501 (permission denied) also falls back cleanly to v1
+	c := &Adapter{id: "cchp-perm"}
+	out, err = c.opportunity5mWithFallback(
+		func() ([]domain.OpportunityBucket, error) {
+			return nil, &pgconn.PgError{Code: "42501", Message: "permission denied for function opportunity_5m_v2"}
+		},
+		func() ([]domain.OpportunityBucket, error) {
+			return []domain.OpportunityBucket{{Kind: domain.OpportunityKindTimeoutSwitch}}, nil
+		},
+	)
+	if err != nil || len(out) != 1 || c.OpportunityV2Capable() {
+		t.Fatalf("expected 42501 fallback to v1, got len=%d err=%v capable=%v", len(out), err, c.OpportunityV2Capable())
 	}
 }

@@ -24,6 +24,7 @@ type Store struct {
 var (
 	_ ports.Store            = (*Store)(nil)
 	_ ports.OpportunityStore = (*Store)(nil)
+	_ ports.TuningStore      = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL and runs embedded idempotent migrations.
@@ -173,10 +174,32 @@ CREATE TABLE IF NOT EXISTS opportunity_5m (
 	sunk_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
 	platform_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
 	delivered_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
+	user_billed_cache_tokens BIGINT NOT NULL DEFAULT 0,
+	guarantee_applied_requests BIGINT NOT NULL DEFAULT 0,
+	user_paid_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0,
 	PRIMARY KEY (source_id, ts, kind, model_ref, provider_ref, key_ref, trigger_code)
 );
 CREATE INDEX IF NOT EXISTS idx_pg_opportunity_5m_ts ON opportunity_5m(ts);
 CREATE INDEX IF NOT EXISTS idx_pg_opportunity_5m_source_ts ON opportunity_5m(source_id, ts);
+
+CREATE TABLE IF NOT EXISTS tuning_annotations (
+	id TEXT PRIMARY KEY,
+	source_id TEXT NOT NULL,
+	created_at BIGINT NOT NULL,
+	applied_at BIGINT NOT NULL,
+	actor TEXT NOT NULL DEFAULT '',
+	scope_kind TEXT NOT NULL,
+	opportunity_kind TEXT NOT NULL DEFAULT '',
+	model_ref TEXT NOT NULL DEFAULT '',
+	provider_ref TEXT NOT NULL DEFAULT '',
+	provider_name TEXT NOT NULL DEFAULT '',
+	key_ref TEXT NOT NULL DEFAULT '',
+	key_name TEXT NOT NULL DEFAULT '',
+	trigger_code TEXT NOT NULL DEFAULT '',
+	action_label TEXT NOT NULL,
+	note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_pg_tuning_annotations_source_applied ON tuning_annotations(source_id, applied_at DESC);
 
 CREATE TABLE IF NOT EXISTS user_error_buckets (
 	ts BIGINT NOT NULL,
@@ -355,8 +378,22 @@ ALTER TABLE telemetry_5m ADD COLUMN IF NOT EXISTS tps_count BIGINT NOT NULL DEFA
 	); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx,
+	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO schema_migrations(version, applied_at) VALUES (3, $1) ON CONFLICT DO NOTHING`,
+		time.Now().UTC().Unix(),
+	); err != nil {
+		return err
+	}
+	const pgOppAlterSQL = `
+ALTER TABLE opportunity_5m ADD COLUMN IF NOT EXISTS user_billed_cache_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE opportunity_5m ADD COLUMN IF NOT EXISTS guarantee_applied_requests BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE opportunity_5m ADD COLUMN IF NOT EXISTS user_paid_cost_units NUMERIC(38,0) NOT NULL DEFAULT 0;
+`
+	if _, err := s.db.ExecContext(ctx, pgOppAlterSQL); err != nil {
+		return fmt.Errorf("apply postgres additive opportunity migration: %w", err)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO schema_migrations(version, applied_at) VALUES (4, $1) ON CONFLICT DO NOTHING`,
 		time.Now().UTC().Unix(),
 	)
 	return err
@@ -555,14 +592,16 @@ func (s *Store) UpsertOpportunityBuckets5m(ctx context.Context, buckets []domain
 			requests, attempts, affected_users, failover_requests, severe_tear_requests,
 			wasted_wait_ms, max_wait_ms, sum_ttft_ms,
 			theoretical_cache_tokens, actual_cache_tokens, cache_gap_tokens, failover_gap_tokens,
-			sunk_cost_units, platform_cost_units, delivered_cost_units
+			sunk_cost_units, platform_cost_units, delivered_cost_units,
+			user_billed_cache_tokens, guarantee_applied_requests, user_paid_cost_units
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,
 			$7,$8,$9,
 			$10,$11,$12,$13,$14,
 			$15,$16,$17,
 			$18,$19,$20,$21,
-			$22,$23,$24
+			$22,$23,$24,
+			$25,$26,$27
 		)
 		ON CONFLICT (source_id, ts, kind, model_ref, provider_ref, key_ref, trigger_code) DO UPDATE SET
 			provider_name = EXCLUDED.provider_name,
@@ -581,7 +620,10 @@ func (s *Store) UpsertOpportunityBuckets5m(ctx context.Context, buckets []domain
 			failover_gap_tokens = EXCLUDED.failover_gap_tokens,
 			sunk_cost_units = EXCLUDED.sunk_cost_units,
 			platform_cost_units = EXCLUDED.platform_cost_units,
-			delivered_cost_units = EXCLUDED.delivered_cost_units
+			delivered_cost_units = EXCLUDED.delivered_cost_units,
+			user_billed_cache_tokens = EXCLUDED.user_billed_cache_tokens,
+			guarantee_applied_requests = EXCLUDED.guarantee_applied_requests,
+			user_paid_cost_units = EXCLUDED.user_paid_cost_units
 	`
 
 	for _, b := range buckets {
@@ -597,6 +639,10 @@ func (s *Store) UpsertOpportunityBuckets5m(ctx context.Context, buckets []domain
 		if delivU == "" {
 			delivU = "0"
 		}
+		userPaidU := string(b.UserPaidCostUnits)
+		if userPaidU == "" {
+			userPaidU = "0"
+		}
 		if _, err := tx.ExecContext(ctx, q,
 			b.SourceID, b.BucketAt.UTC().Unix(), b.Kind, b.ModelRef, b.ProviderRef, b.ProviderName,
 			b.KeyRef, b.KeyName, b.TriggerCode,
@@ -604,6 +650,7 @@ func (s *Store) UpsertOpportunityBuckets5m(ctx context.Context, buckets []domain
 			b.WastedWaitMs, b.MaxWaitMs, b.SumTTFTMs,
 			b.TheoreticalCacheTokens, b.ActualCacheTokens, b.CacheGapTokens, b.FailoverGapTokens,
 			sunkU, platU, delivU,
+			b.UserBilledCacheTokens, b.GuaranteeAppliedRequests, userPaidU,
 		); err != nil {
 			return err
 		}
@@ -619,7 +666,8 @@ func (s *Store) ListOpportunityBuckets5m(ctx context.Context, sourceID string, f
 			requests, attempts, affected_users, failover_requests, severe_tear_requests,
 			wasted_wait_ms, max_wait_ms, sum_ttft_ms,
 			theoretical_cache_tokens, actual_cache_tokens, cache_gap_tokens, failover_gap_tokens,
-			sunk_cost_units::text, platform_cost_units::text, delivered_cost_units::text
+			sunk_cost_units::text, platform_cost_units::text, delivered_cost_units::text,
+			user_billed_cache_tokens, guarantee_applied_requests, user_paid_cost_units::text
 		FROM opportunity_5m
 		WHERE source_id = $1 AND ts >= $2 AND ts < $3
 		ORDER BY ts ASC
@@ -633,7 +681,7 @@ func (s *Store) ListOpportunityBuckets5m(ctx context.Context, sourceID string, f
 	for rows.Next() {
 		var b domain.OpportunityBucket
 		var ts int64
-		var sunkU, platU, delivU string
+		var sunkU, platU, delivU, userPaidU string
 		if err := rows.Scan(
 			&b.SourceID, &ts, &b.Kind, &b.ModelRef, &b.ProviderRef, &b.ProviderName,
 			&b.KeyRef, &b.KeyName, &b.TriggerCode,
@@ -641,6 +689,7 @@ func (s *Store) ListOpportunityBuckets5m(ctx context.Context, sourceID string, f
 			&b.WastedWaitMs, &b.MaxWaitMs, &b.SumTTFTMs,
 			&b.TheoreticalCacheTokens, &b.ActualCacheTokens, &b.CacheGapTokens, &b.FailoverGapTokens,
 			&sunkU, &platU, &delivU,
+			&b.UserBilledCacheTokens, &b.GuaranteeAppliedRequests, &userPaidU,
 		); err != nil {
 			return nil, err
 		}
@@ -648,6 +697,7 @@ func (s *Store) ListOpportunityBuckets5m(ctx context.Context, sourceID string, f
 		b.SunkCostUnits, _ = domain.ParseUnits(sunkU)
 		b.PlatformCostUnits, _ = domain.ParseUnits(platU)
 		b.DeliveredCostUnits, _ = domain.ParseUnits(delivU)
+		b.UserPaidCostUnits, _ = domain.ParseUnits(userPaidU)
 		out = append(out, b)
 	}
 	return out, rows.Err()
@@ -662,6 +712,101 @@ func (s *Store) LatestOpportunityBucketAt(ctx context.Context, sourceID string) 
 		return time.Time{}, nil
 	}
 	return time.Unix(latestTS.Int64, 0).UTC(), nil
+}
+
+func (s *Store) CreateTuningCheckpoint(ctx context.Context, cp domain.TuningCheckpoint) error {
+	createdAt := cp.CreatedAt.UTC()
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	appliedAt := cp.AppliedAt.UTC()
+	if appliedAt.IsZero() {
+		appliedAt = createdAt
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO tuning_annotations (
+			id, source_id, created_at, applied_at, actor,
+			scope_kind, opportunity_kind, model_ref, provider_ref, provider_name,
+			key_ref, key_name, trigger_code, action_label, note
+		) VALUES (
+			$1, $2, $3, $4, $5,
+			$6, $7, $8, $9, $10,
+			$11, $12, $13, $14, $15
+		)
+	`,
+		cp.ID, cp.SourceID, createdAt.Unix(), appliedAt.Unix(), cp.Actor,
+		cp.ScopeKind, cp.OpportunityKind, cp.ModelRef, cp.ProviderRef, cp.ProviderName,
+		cp.KeyRef, cp.KeyName, cp.TriggerCode, cp.ActionLabel, cp.Note,
+	)
+	return err
+}
+
+func (s *Store) ListTuningCheckpoints(ctx context.Context, sourceID string, limit int) ([]domain.TuningCheckpoint, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			id, source_id, created_at, applied_at, actor,
+			scope_kind, opportunity_kind, model_ref, provider_ref, provider_name,
+			key_ref, key_name, trigger_code, action_label, note
+		FROM tuning_annotations
+		WHERE source_id = $1
+		ORDER BY applied_at DESC, created_at DESC
+		LIMIT $2
+	`, sourceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]domain.TuningCheckpoint, 0)
+	for rows.Next() {
+		var cp domain.TuningCheckpoint
+		var createdTS, appliedTS int64
+		if err := rows.Scan(
+			&cp.ID, &cp.SourceID, &createdTS, &appliedTS, &cp.Actor,
+			&cp.ScopeKind, &cp.OpportunityKind, &cp.ModelRef, &cp.ProviderRef, &cp.ProviderName,
+			&cp.KeyRef, &cp.KeyName, &cp.TriggerCode, &cp.ActionLabel, &cp.Note,
+		); err != nil {
+			return nil, err
+		}
+		cp.CreatedAt = time.Unix(createdTS, 0).UTC()
+		cp.AppliedAt = time.Unix(appliedTS, 0).UTC()
+		out = append(out, cp)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetTuningCheckpoint(ctx context.Context, id string) (*domain.TuningCheckpoint, error) {
+	var cp domain.TuningCheckpoint
+	var createdTS, appliedTS int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+			id, source_id, created_at, applied_at, actor,
+			scope_kind, opportunity_kind, model_ref, provider_ref, provider_name,
+			key_ref, key_name, trigger_code, action_label, note
+		FROM tuning_annotations
+		WHERE id = $1
+	`, id).Scan(
+		&cp.ID, &cp.SourceID, &createdTS, &appliedTS, &cp.Actor,
+		&cp.ScopeKind, &cp.OpportunityKind, &cp.ModelRef, &cp.ProviderRef, &cp.ProviderName,
+		&cp.KeyRef, &cp.KeyName, &cp.TriggerCode, &cp.ActionLabel, &cp.Note,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cp.CreatedAt = time.Unix(createdTS, 0).UTC()
+	cp.AppliedAt = time.Unix(appliedTS, 0).UTC()
+	return &cp, nil
+}
+
+func (s *Store) DeleteTuningCheckpoint(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM tuning_annotations WHERE id = $1`, id)
+	return err
 }
 
 func (s *Store) ReplaceUserErrors(ctx context.Context, bucketAt time.Time, entries []domain.UserErrorEntry) error {

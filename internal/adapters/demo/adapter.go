@@ -16,6 +16,7 @@ var (
 	_ ports.OpportunityAdapter              = (*Adapter)(nil)
 	_ ports.RequestWaterfallAdapter         = (*Adapter)(nil)
 	_ ports.OpportunitySessionSampleAdapter = (*Adapter)(nil)
+	_ ports.StageTimingsAdapter             = (*Adapter)(nil)
 )
 
 // Adapter generates deterministic, realistic multi-scenario gateway telemetry so

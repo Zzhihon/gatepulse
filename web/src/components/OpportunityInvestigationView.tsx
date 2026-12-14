@@ -3,11 +3,13 @@ import {
   ArrowLeft,
   Check,
   ChevronRight,
+  ClipboardCheck,
   Copy,
   Scale,
   ShieldAlert,
   Sparkles,
   Wrench,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
@@ -20,6 +22,8 @@ import type {
   OpportunityWindow,
   ProviderHealthRow,
   SessionSort,
+  TuningCheckpointView,
+  TuningScopeKind,
 } from '../types/api';
 import {
   cleanProviderDisplay,
@@ -28,6 +32,7 @@ import {
   formatBucketWindow,
   formatLatencyMs,
   formatOpportunityBillCompact,
+  formatOpportunityKindLabel,
   formatOpportunityTitle,
   formatOpportunityTrigger,
   formatPct,
@@ -38,6 +43,7 @@ import {
   keyStateInfo,
   opportunitySeverityInfo,
   opportunityTaxInfo,
+  tuningScopeLabel,
 } from '../utils/format';
 import { OpportunityTrendChart } from './OpportunityTrendChart';
 import { SessionSamplesPanel } from './SessionSamplesPanel';
@@ -53,7 +59,44 @@ interface OpportunityInvestigationViewProps {
   refreshTick: number;
   onBack: () => void;
   onSwitchOpportunity: (item: OpportunityItem) => void;
+  onTuningCreated?: (cp: TuningCheckpointView) => void;
   onNotify: (msg: string) => void;
+}
+
+const TUNING_ACTION_PRESETS = [
+  '收紧首字超时',
+  '调整对冲等待',
+  '下线或降权低缓密钥',
+  '移除无效模型映射',
+  '调整保底或分组策略',
+] as const;
+
+function defaultTuningPreset(item: OpportunityItem): string {
+  switch (item.kind) {
+    case 'timeout_switch':
+      return '收紧首字超时';
+    case 'hedge_sunk_cost':
+      return '调整对冲等待';
+    case 'cache_truth':
+      return item.margin_inverted ? '调整保底或分组策略' : '下线或降权低缓密钥';
+    case 'rejected_pingpong':
+      return '移除无效模型映射';
+    case 'midstream_retry':
+      return '下线或降权低缓密钥';
+    default:
+      return '收紧首字超时';
+  }
+}
+
+function inferTuningScope(item: OpportunityItem): TuningScopeKind {
+  const hasModel = Boolean(item.model_ref && item.model_ref !== '_all');
+  const hasProv = Boolean(item.provider_ref && item.provider_ref !== '_all');
+  const hasKey = Boolean(item.key_ref && item.key_ref !== '_all');
+  if (hasModel && hasKey) return 'key_model';
+  if (hasModel && hasProv) return 'provider_model';
+  if (hasProv) return 'provider';
+  if (hasModel) return 'model';
+  return 'global';
 }
 
 const OPP_RANGE_MS: Record<OpportunityTrendRange, number> = {
@@ -91,6 +134,7 @@ export function OpportunityInvestigationView({
   refreshTick,
   onBack,
   onSwitchOpportunity,
+  onTuningCreated,
   onNotify,
 }: OpportunityInvestigationViewProps) {
   const [range, setRange] = useState<OpportunityTrendRange>(() =>
@@ -102,13 +146,25 @@ export function OpportunityInvestigationView({
   const [settledKey, setSettledKey] = useState<string>('');
   const [selectedSliceIdx, setSelectedSliceIdx] = useState<number | null>(null);
   const [copiedPrescription, setCopiedPrescription] = useState<boolean>(false);
+  const [tuningOpen, setTuningOpen] = useState<boolean>(false);
+  const [tuningAction, setTuningAction] = useState<string>(() => defaultTuningPreset(opportunity));
+  const [tuningNote, setTuningNote] = useState<string>('');
+  const [tuningSubmitting, setTuningSubmitting] = useState<boolean>(false);
+  const [tuningError, setTuningError] = useState<string>('');
 
   const trendRequestKey = `${opportunity.id}|${opportunity.kind}|${opportunity.model_ref}|${opportunity.provider_ref}|${opportunity.key_ref}|${opportunity.trigger_code}|${range}|${refreshTick}`;
 
   useEffect(() => {
     setSelectedSliceIdx(null);
-    setCopiedPrescription(false);
   }, [opportunity.id, range]);
+
+  useEffect(() => {
+    setCopiedPrescription(false);
+    setTuningOpen(false);
+    setTuningAction(defaultTuningPreset(opportunity));
+    setTuningNote('');
+    setTuningError('');
+  }, [opportunity.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -278,6 +334,42 @@ export function OpportunityInvestigationView({
     }
   };
 
+  const tuningScope = inferTuningScope(opportunity);
+  const hasGuarantee = (opportunity.guarantee_applied_requests ?? 0) > 0;
+
+  const handleSubmitTuning = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const actionLabel = tuningAction.trim();
+    if (!actionLabel) {
+      setTuningError('请选择或填写调优动作');
+      return;
+    }
+    setTuningSubmitting(true);
+    setTuningError('');
+    try {
+      const created = await api.createTuning({
+        scope_kind: tuningScope,
+        opportunity_kind: opportunity.kind,
+        model_ref: opportunity.model_ref,
+        provider_ref: opportunity.provider_ref,
+        provider_name: cleanProviderDisplay(opportunity.provider_name, opportunity.provider_ref),
+        key_ref: opportunity.key_ref,
+        key_name: opportunity.key_name,
+        trigger_code: opportunity.trigger_code,
+        action_label: actionLabel,
+        note: tuningNote.trim(),
+      });
+      onTuningCreated?.(created);
+      setTuningOpen(false);
+      setTuningNote('');
+      onNotify('已记录调优基线，将在 24h / 7d 自动对比前后效果');
+    } catch (err) {
+      setTuningError(err instanceof Error ? err.message : '记录调优基线失败');
+    } finally {
+      setTuningSubmitting(false);
+    }
+  };
+
   return (
     <div className="trend-page">
       {/* Top Back + Opportunity Quick Switcher */}
@@ -317,6 +409,16 @@ export function OpportunityInvestigationView({
             <span className={`badge badge-${tax.badgeCls}`}>{tax.label}</span>
             <span className={`badge badge-${sev.cls}`}>{sev.label}</span>
             <span className={`badge badge-${trigger.cls} mono`}>{trigger.label}</span>
+            {opportunity.margin_inverted && (
+              <span className="badge badge-crit" title="缓存保底补贴高于用户实付或占比超过 50%">
+                毛利倒挂
+              </span>
+            )}
+            {opportunity.kind === 'cache_truth' && opportunity.benchmark_low_sample && (
+              <span className="badge badge-warn" title="同模型最优基准样本量偏少，对比仅供参考">
+                基准样本偏少
+              </span>
+            )}
             <span className="badge badge-neutral mono">近 {opportunityWindow}</span>
           </div>
           <h1 className="trend-hero-title">{title}</h1>
@@ -326,50 +428,116 @@ export function OpportunityInvestigationView({
         {/* 4-Card Opportunity Summary Strip */}
         <div className="trend-summary-grid">
           {opportunity.kind === 'cache_truth' ? (
-            <>
-              <div className="summary-tile">
-                <div className="summary-label">实测缓存 vs 同模型最优</div>
-                <div className="summary-val mono text-warn">
-                  {formatPct(opportunity.cache_hit_ratio, 1)}
-                  <span className="text-muted"> vs </span>
-                  <span className="text-ok">{formatPct(opportunity.model_best_cache_ratio, 1)}</span>
+            hasGuarantee ? (
+              <>
+                <div className="summary-tile">
+                  <div className="summary-label">上游实测 vs 保底用户缓存</div>
+                  <div className="summary-val mono text-warn">
+                    {formatPct(opportunity.cache_hit_ratio, 1)}
+                    <span className="text-muted"> vs </span>
+                    <span className="text-cobalt">
+                      {formatPct(opportunity.user_billed_cache_ratio ?? 0, 1)}
+                    </span>
+                  </div>
+                  <div className="summary-sub mono" title={opportunity.model_best_key_label}>
+                    同模型最优 {formatPct(opportunity.model_best_cache_ratio, 1)}
+                    {(opportunity.model_best_sample_count ?? 0) > 0
+                      ? ` · ${(opportunity.model_best_sample_count ?? 0).toLocaleString()} 次`
+                      : ''}
+                    {opportunity.cache_gap_pp > 0 ? ` (-${opportunity.cache_gap_pp.toFixed(1)}pp)` : ''}
+                  </div>
                 </div>
-                <div className="summary-sub mono" title={opportunity.model_best_key_label}>
-                  最优通道 {opportunity.model_best_key_label || '同模型最优'}
-                </div>
-              </div>
 
-              <div className="summary-tile">
-                <div className="summary-label">缓存缺口 Token</div>
-                <div className="summary-val mono text-crit">
-                  {formatTokensShort(opportunity.cache_gap_tokens)}
+                <div className="summary-tile">
+                  <div className="summary-label">
+                    平台保底补贴
+                    {opportunity.margin_inverted && (
+                      <span className="badge badge-crit cm-best-pill" style={{ marginLeft: 5 }}>
+                        毛利倒挂
+                      </span>
+                    )}
+                  </div>
+                  <div className={`summary-val mono ${opportunity.margin_inverted ? 'text-crit' : 'text-warn'}`}>
+                    {formatUSD(opportunity.platform_subsidy_usd ?? 0)}
+                  </div>
+                  <div className="summary-sub mono">
+                    保底 {(opportunity.guarantee_applied_requests ?? 0).toLocaleString()} 次 (
+                    {formatPct(opportunity.guarantee_applied_ratio ?? 0, 0)}) · 实收{' '}
+                    {formatUSD(opportunity.user_paid_usd ?? 0)}
+                  </div>
                 </div>
-                <div className="summary-sub mono">
-                  切流缺口 {formatTokensShort(opportunity.failover_gap_tokens)} · 理论{' '}
-                  {formatTokensShort(opportunity.theoretical_cache_tokens)}
-                </div>
-              </div>
 
-              <div className="summary-tile">
-                <div className="summary-label">受影响请求与严重撕裂</div>
-                <div className="summary-val mono">
-                  {opportunity.requests.toLocaleString()} 次 · {opportunity.affected_users} 人
+                <div className="summary-tile">
+                  <div className="summary-label">缓存缺口 Token</div>
+                  <div className="summary-val mono text-crit">
+                    {formatTokensShort(opportunity.cache_gap_tokens)}
+                  </div>
+                  <div className="summary-sub mono">
+                    上游费 {formatUSD(opportunity.supplier_cost_usd ?? 0)} · 切流缺{' '}
+                    {formatTokensShort(opportunity.failover_gap_tokens)}
+                  </div>
                 </div>
-                <div className="summary-sub mono">
-                  严重撕裂 {opportunity.severe_tear_requests} 次 · 切流 {opportunity.failover_requests} 次
-                </div>
-              </div>
 
-              <div className="summary-tile">
-                <div className="summary-label">低缓落差与平均首字</div>
-                <div className="summary-val mono text-crit">
-                  -{opportunity.cache_gap_pp.toFixed(1)}pp
+                <div className="summary-tile">
+                  <div className="summary-label">受影响请求与平均首字</div>
+                  <div className="summary-val mono">
+                    {opportunity.requests.toLocaleString()} 次 · {opportunity.affected_users} 人
+                  </div>
+                  <div className="summary-sub mono">
+                    撕裂 {opportunity.severe_tear_requests} 次 · TTFT{' '}
+                    {formatLatencyMs(opportunity.avg_ttft_ms)}
+                  </div>
                 </div>
-                <div className="summary-sub mono">
-                  平均 TTFT {formatLatencyMs(opportunity.avg_ttft_ms)}
+              </>
+            ) : (
+              <>
+                <div className="summary-tile">
+                  <div className="summary-label">实测缓存 vs 同模型最优</div>
+                  <div className="summary-val mono text-warn">
+                    {formatPct(opportunity.cache_hit_ratio, 1)}
+                    <span className="text-muted"> vs </span>
+                    <span className="text-ok">{formatPct(opportunity.model_best_cache_ratio, 1)}</span>
+                  </div>
+                  <div className="summary-sub mono" title={opportunity.model_best_key_label}>
+                    最优 {opportunity.model_best_key_label || '同模型最优'}
+                    {(opportunity.model_best_sample_count ?? 0) > 0
+                      ? ` · ${(opportunity.model_best_sample_count ?? 0).toLocaleString()} 次`
+                      : ''}
+                  </div>
                 </div>
-              </div>
-            </>
+
+                <div className="summary-tile">
+                  <div className="summary-label">缓存缺口 Token</div>
+                  <div className="summary-val mono text-crit">
+                    {formatTokensShort(opportunity.cache_gap_tokens)}
+                  </div>
+                  <div className="summary-sub mono">
+                    切流缺口 {formatTokensShort(opportunity.failover_gap_tokens)} · 理论{' '}
+                    {formatTokensShort(opportunity.theoretical_cache_tokens)}
+                  </div>
+                </div>
+
+                <div className="summary-tile">
+                  <div className="summary-label">受影响请求与严重撕裂</div>
+                  <div className="summary-val mono">
+                    {opportunity.requests.toLocaleString()} 次 · {opportunity.affected_users} 人
+                  </div>
+                  <div className="summary-sub mono">
+                    严重撕裂 {opportunity.severe_tear_requests} 次 · 切流 {opportunity.failover_requests} 次
+                  </div>
+                </div>
+
+                <div className="summary-tile">
+                  <div className="summary-label">低缓落差与平均首字</div>
+                  <div className="summary-val mono text-crit">
+                    -{opportunity.cache_gap_pp.toFixed(1)}pp
+                  </div>
+                  <div className="summary-sub mono">
+                    平均 TTFT {formatLatencyMs(opportunity.avg_ttft_ms)}
+                  </div>
+                </div>
+              </>
+            )
           ) : opportunity.kind === 'hedge_sunk_cost' ? (
             <>
               <div className="summary-tile">
@@ -433,12 +601,16 @@ export function OpportunityInvestigationView({
               </div>
 
               <div className="summary-tile">
-                <div className="summary-label">200-OK 受损请求</div>
+                <div className="summary-label">
+                  {opportunity.kind === 'midstream_retry' ? '流中重试波及请求' : '200-OK 受损请求'}
+                </div>
                 <div className="summary-val mono">
                   {opportunity.requests.toLocaleString()} 次 · {opportunity.affected_users} 人
                 </div>
                 <div className="summary-sub mono">
-                  前置失败 {opportunity.attempts.toLocaleString()} 次
+                  {opportunity.kind === 'midstream_retry'
+                    ? `流中重试 ${opportunity.attempts.toLocaleString()} 次`
+                    : `前置失败 ${opportunity.attempts.toLocaleString()} 次`}
                 </div>
               </div>
 
@@ -597,18 +769,110 @@ export function OpportunityInvestigationView({
             </div>
 
             <div className="trend-side-foot">
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={() => void handleCopyPrescription()}
-              >
-                {copiedPrescription ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copiedPrescription ? '已复制处方' : '复制优化处方'}</span>
-              </button>
+              <div className="trend-side-foot-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void handleCopyPrescription()}
+                >
+                  {copiedPrescription ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{copiedPrescription ? '已复制处方' : '复制优化处方'}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm btn-tuning-toggle ${tuningOpen ? 'is-open' : ''}`}
+                  onClick={() => {
+                    setTuningOpen((v) => !v);
+                    setTuningError('');
+                  }}
+                  aria-expanded={tuningOpen}
+                >
+                  <ClipboardCheck size={13} />
+                  <span>标记已调优</span>
+                </button>
+              </div>
               <span className="mono text-muted" style={{ fontSize: 11 }}>
-                只读量化研判 · 调参前核对右侧对照表
+                只读量化研判 · 调参后可记录对比基线
               </span>
             </div>
+
+            {tuningOpen && (
+              <form className="tuning-inline-form" onSubmit={(e) => void handleSubmitTuning(e)}>
+                <div className="tuning-form-head">
+                  <span className="tuning-form-title">标记已调优 · 记录对比基线</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-icon tuning-form-close"
+                    onClick={() => setTuningOpen(false)}
+                    aria-label="收起调优表单"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+
+                <div className="tuning-form-scope mono">
+                  <span className="badge badge-neutral mg-mini-pill">
+                    {tuningScopeLabel(tuningScope)}
+                  </span>
+                  <span className="badge badge-neutral mg-mini-pill">
+                    {formatOpportunityKindLabel(opportunity.kind)}
+                  </span>
+                  <span className="tuning-form-target" title={title}>
+                    {title}
+                  </span>
+                </div>
+
+                <div className="tuning-preset-wrap" role="group" aria-label="快捷调优动作预设">
+                  {TUNING_ACTION_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={`tuning-preset-pill ${tuningAction === preset ? 'active' : ''}`}
+                      onClick={() => setTuningAction(preset)}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="tuning-form-fields">
+                  <input
+                    type="text"
+                    className="tuning-form-input"
+                    value={tuningNote}
+                    onChange={(e) => setTuningNote(e.target.value)}
+                    placeholder="备注调参详情（选填，例如：首字超时 30s → 12s / 权重 100 → 20）"
+                    maxLength={240}
+                  />
+                </div>
+
+                {tuningError && <div className="tuning-form-err">{tuningError}</div>}
+
+                <div className="tuning-form-foot">
+                  <span className="text-muted tuning-form-hint">
+                    将在 24h / 7d 窗口自动对比调优前后空等、缓存与补贴
+                  </span>
+                  <div className="tuning-form-btns">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={tuningSubmitting}
+                      onClick={() => setTuningOpen(false)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      className="btn btn-sm btn-primary"
+                      disabled={tuningSubmitting}
+                    >
+                      <Check size={12} />
+                      <span>{tuningSubmitting ? '记录中…' : '记录对比基线'}</span>
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
           </section>
 
           {/* Card 2: Same-Model Key Cache Truth Comparison (for cache_truth) OR Sibling Context */}
@@ -619,15 +883,28 @@ export function OpportunityInvestigationView({
                   <h2 className="panel-title">同模型各密钥缓存真伪对照</h2>
                   <span className="mono text-muted" style={{ fontSize: 11 }}>
                     {opportunity.model_ref}
+                    {(cacheMatrixRow?.best_sample_count ?? 0) > 0
+                      ? ` · 最优基准 ${(cacheMatrixRow?.best_sample_count ?? 0).toLocaleString()} 次`
+                      : ''}
                   </span>
                 </div>
-                {cacheMatrixRow && (
-                  <span
-                    className={`badge ${cacheMatrixRow.spread_pp >= 15 ? 'badge-crit' : 'badge-warn'} mono`}
-                  >
-                    差值 {cacheMatrixRow.spread_pp.toFixed(1)}pp
-                  </span>
-                )}
+                <div className="side-head-pills">
+                  {cacheMatrixRow?.benchmark_low_sample && (
+                    <span className="badge badge-warn cm-best-pill">样本偏少</span>
+                  )}
+                  {(cacheMatrixRow?.total_subsidy_usd ?? 0) > 0 && (
+                    <span className="badge badge-warn mono cm-best-pill">
+                      补贴 {formatUSD(cacheMatrixRow?.total_subsidy_usd ?? 0)}
+                    </span>
+                  )}
+                  {cacheMatrixRow && (
+                    <span
+                      className={`badge ${cacheMatrixRow.spread_pp >= 15 ? 'badge-crit' : 'badge-warn'} mono`}
+                    >
+                      差值 {cacheMatrixRow.spread_pp.toFixed(1)}pp
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="trend-side-body">
@@ -643,12 +920,16 @@ export function OpportunityInvestigationView({
                         k.key_ref === opportunity.key_ref;
                       const isBest = idx === 0 || k.delta_from_best_pp <= 0.5;
                       const barCls =
-                        k.delta_from_best_pp >= 18
+                        k.margin_inverted || k.delta_from_best_pp >= 18
                           ? 'crit'
                           : k.delta_from_best_pp >= 7
                             ? 'warn'
                             : 'ok';
                       const pct = Math.max(3, Math.min(100, k.cache_hit_ratio * 100));
+                      const billedRatio = k.user_billed_cache_ratio ?? 0;
+                      const billedPct = Math.max(0, Math.min(100, billedRatio * 100));
+                      const keyHasGuarantee =
+                        (k.guarantee_applied_requests ?? 0) > 0 || (k.platform_subsidy_usd ?? 0) > 0;
                       const bestPct = Math.max(
                         0,
                         Math.min(100, (cacheMatrixRow?.best_cache_hit_ratio ?? 0) * 100),
@@ -669,6 +950,9 @@ export function OpportunityInvestigationView({
                               {label}
                               {isCurrent ? '（当前）' : ''}
                               {isBest && <span className="badge badge-ok cm-best-pill">最优</span>}
+                              {k.margin_inverted && (
+                                <span className="badge badge-crit cm-best-pill">毛利倒挂</span>
+                              )}
                             </span>
                             <span className={`mono side-pivot-val text-${barCls}`}>
                               {formatPct(k.cache_hit_ratio, 1)}
@@ -684,6 +968,12 @@ export function OpportunityInvestigationView({
                             </span>
                           </div>
                           <div className="cm-bar-track side-cm-track">
+                            {keyHasGuarantee && billedPct > pct && (
+                              <div
+                                className="cm-bar-guarantee"
+                                style={{ width: `${billedPct.toFixed(1)}%` }}
+                              />
+                            )}
                             <div className={`cm-bar-fill ${barCls}`} style={{ width: `${pct.toFixed(1)}%` }} />
                             {bestPct > 5 && (
                               <span className="cm-best-marker" style={{ left: `${bestPct.toFixed(1)}%` }} />
@@ -698,6 +988,17 @@ export function OpportunityInvestigationView({
                               {k.avg_ttft_ms > 0 ? ` · TTFT ${formatLatencyMs(k.avg_ttft_ms)}` : ''}
                             </span>
                           </div>
+                          {keyHasGuarantee && (
+                            <div className="side-pivot-meta side-pivot-subsidy mono">
+                              <span className="text-cobalt">
+                                实测 {formatPct(k.cache_hit_ratio, 1)} · 保底{' '}
+                                {formatPct(billedRatio, 1)}
+                              </span>
+                              <span className={k.margin_inverted ? 'text-crit' : 'text-warn'}>
+                                平台补贴 {formatUSD(k.platform_subsidy_usd ?? 0)}
+                              </span>
+                            </div>
+                          )}
                         </>
                       );
 

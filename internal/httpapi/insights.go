@@ -32,6 +32,7 @@ type insightsResponse struct {
 	Supported         bool                            `json:"supported"`
 	Window            string                          `json:"window"`
 	GeneratedAt       time.Time                       `json:"generated_at"`
+	DataSource        string                          `json:"data_source,omitempty"`
 	FanoutTax         domain.FanoutTaxInsight         `json:"fanout_tax"`
 	CacheTearing      domain.CacheTearingInsight      `json:"cache_tearing"`
 	SilentDegradation domain.SilentDegradationInsight `json:"silent_degradation"`
@@ -233,15 +234,33 @@ func (s *Server) handleInsights(w http.ResponseWriter, r *http.Request, _ string
 	s.insightsMu.Unlock()
 
 	var (
-		ins       *domain.P0Insights
-		supported bool
-		err       error
+		ins        *domain.P0Insights
+		supported  bool
+		dataSource string
+		err        error
 	)
-	if s.runner != nil {
+
+	// Prefer 100% local calculation from stored v2 opportunity_5m buckets (0ms on production PG).
+	if s.store != nil {
+		if buckets, listErr := s.store.ListOpportunityBuckets5m(ctx, s.sourceID, now.Add(-dur), now.Add(5*time.Minute)); listErr == nil && len(buckets) > 0 {
+			s.enrichOpportunityBuckets(ctx, buckets)
+			if localIns, ok := domain.BuildLocalP0Insights(buckets, now, dur); ok && localIns != nil {
+				ins = localIns
+				supported = true
+				dataSource = "local_5m_buckets"
+			}
+		}
+	}
+
+	// Cleanly fall back to live pulse_read.p0_insights_v1 when local v2 buckets are not yet present.
+	if !supported && s.runner != nil {
 		ins, supported, err = s.runner.P0Insights(ctx, domain.Window{From: now.Add(-dur), To: now})
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
+		}
+		if supported {
+			dataSource = "live_pg"
 		}
 	}
 
@@ -275,6 +294,7 @@ func (s *Server) handleInsights(w http.ResponseWriter, r *http.Request, _ string
 		Supported:         supported,
 		Window:            winParam,
 		GeneratedAt:       now,
+		DataSource:        dataSource,
 		FanoutTax:         data.FanoutTax,
 		CacheTearing:      data.CacheTearing,
 		SilentDegradation: data.SilentDegradation,

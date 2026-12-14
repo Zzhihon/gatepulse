@@ -294,7 +294,8 @@ export type OpportunityKind =
   | 'timeout_switch'
   | 'rejected_pingpong'
   | 'serial_retry_wait'
-  | 'hedge_sunk_cost';
+  | 'hedge_sunk_cost'
+  | 'midstream_retry';
 export type OpportunityTaxType = 'wait' | 'cache' | 'cost';
 export type OpportunitySeverity = 'high' | 'medium' | 'low';
 
@@ -318,6 +319,10 @@ export interface OpportunitySummary {
   hedge_lost_attempts: number;
   delivered_primary_cost_usd: number;
   hedge_cost_share: number;
+  total_cache_subsidy_usd?: number;
+  margin_inverted_keys_count?: number;
+  midstream_retry_count?: number;
+  failover_pairs_count?: number;
 }
 
 export interface OpportunityItem {
@@ -356,6 +361,15 @@ export interface OpportunityItem {
   quantified_bill: string;
   prescription: string;
   tradeoff_note: string;
+  user_billed_cache_ratio?: number;
+  guarantee_applied_requests?: number;
+  guarantee_applied_ratio?: number;
+  platform_subsidy_usd?: number;
+  supplier_cost_usd?: number;
+  user_paid_usd?: number;
+  margin_inverted?: boolean;
+  model_best_sample_count?: number;
+  benchmark_low_sample?: boolean;
 }
 
 export interface CacheTruthKeyRow {
@@ -370,6 +384,13 @@ export interface CacheTruthKeyRow {
   severe_tear_requests: number;
   avg_ttft_ms: number;
   delta_from_best_pp: number;
+  user_billed_cache_ratio?: number;
+  guarantee_applied_requests?: number;
+  guarantee_applied_ratio?: number;
+  supplier_cost_usd?: number;
+  platform_subsidy_usd?: number;
+  user_paid_usd?: number;
+  margin_inverted?: boolean;
 }
 
 export interface CacheTruthModelRow {
@@ -378,7 +399,75 @@ export interface CacheTruthModelRow {
   worst_cache_hit_ratio: number;
   spread_pp: number;
   total_gap_tokens: number;
+  best_sample_count?: number;
+  benchmark_low_sample?: boolean;
+  total_subsidy_usd?: number;
   keys: CacheTruthKeyRow[];
+}
+
+export interface ClientProtocolRow {
+  client_id: string;
+  in_protocol: string;
+  out_protocol: string;
+  converted: boolean;
+  requests: number;
+  failed: number;
+  interrupted: number;
+  failure_ratio: number;
+  interrupted_ratio: number;
+  avg_ttft_ms: number;
+  avg_ttfb_ms: number;
+  cache_hit_ratio: number;
+  has_cache_data: boolean;
+  cache_gap_tokens: number;
+  severe_tear_requests: number;
+  user_paid_usd: number;
+}
+
+export interface FailoverPairRow {
+  model_ref: string;
+  from_provider: string;
+  to_provider: string;
+  pair_label: string;
+  primary_failure_class: string;
+  to_key_name: string;
+  requests: number;
+  affected_users: number;
+  wasted_wait_ms: number;
+  avg_wait_ms: number;
+  max_wait_ms: number;
+  cache_hit_ratio: number;
+  has_cache_data: boolean;
+  cache_gap_tokens: number;
+}
+
+export interface ProviderCrossModelRow {
+  provider_ref: string;
+  provider_name: string;
+  affected_models_count: number;
+  models: string[];
+  total_wasted_wait_ms: number;
+  total_cache_gap_tokens: number;
+  total_sunk_cost_usd: number;
+  total_subsidy_usd: number;
+  opportunity_count: number;
+  dominant_issue: string;
+}
+
+export type StageTimingGroup = 'client' | 'gateway' | 'upstream';
+
+export interface StageTimingEntry {
+  stage: string;
+  label: string;
+  group: StageTimingGroup;
+  p50_ms: number;
+  p95_ms: number;
+}
+
+export interface StageTimingsBreakdown {
+  available: boolean;
+  window: string;
+  stages: StageTimingEntry[];
 }
 
 export interface OpportunitiesResponse {
@@ -389,6 +478,73 @@ export interface OpportunitiesResponse {
   summary: OpportunitySummary;
   items: OpportunityItem[];
   cache_matrix: CacheTruthModelRow[];
+  client_protocols?: ClientProtocolRow[];
+  failover_pairs?: FailoverPairRow[];
+  provider_cross_model?: ProviderCrossModelRow[];
+  stage_timings?: StageTimingsBreakdown;
+}
+
+export type TuningWindow = '24h' | '7d';
+export type TuningScopeKind = 'key_model' | 'provider_model' | 'provider' | 'model' | 'global';
+export type TuningVerdict = 'improved' | 'regressed' | 'neutral' | 'collecting';
+
+export interface TuningMetricSnapshot {
+  requests_per_hr: number;
+  wasted_wait_ms_per_hr: number;
+  cache_hit_ratio: number;
+  has_cache_data: boolean;
+  cache_gap_tokens_per_hr: number;
+  sunk_cost_usd_per_hr: number;
+  subsidy_usd_per_hr: number;
+}
+
+export interface TuningImpactComparison {
+  verdict: TuningVerdict;
+  before_hours: number;
+  after_hours: number;
+  before: TuningMetricSnapshot;
+  after: TuningMetricSnapshot;
+  wait_delta_pct: number;
+  cache_delta_pp: number;
+  cost_delta_pct: number;
+  summary_text: string;
+}
+
+export interface TuningCheckpointView {
+  id: string;
+  created_at: string;
+  applied_at: string;
+  actor: string;
+  scope_kind: TuningScopeKind;
+  opportunity_kind: string;
+  model_ref: string;
+  provider_ref: string;
+  provider_name: string;
+  key_ref: string;
+  key_name: string;
+  trigger_code: string;
+  action_label: string;
+  note: string;
+  impact: TuningImpactComparison;
+}
+
+export interface TuningListResponse {
+  window: TuningWindow;
+  items: TuningCheckpointView[];
+}
+
+export interface CreateTuningPayload {
+  scope_kind: TuningScopeKind;
+  opportunity_kind: string;
+  model_ref?: string;
+  provider_ref?: string;
+  provider_name?: string;
+  key_ref?: string;
+  key_name?: string;
+  trigger_code?: string;
+  action_label: string;
+  note?: string;
+  applied_at?: string;
 }
 
 export interface OpportunityTrendPoint {
@@ -612,6 +768,7 @@ export interface P0InsightsResponse {
   supported: boolean;
   window: InsightsWindow;
   generated_at: string;
+  data_source?: 'local_5m_buckets' | 'live_pg';
   fanout_tax?: FanoutTaxInsight | null;
   cache_tearing?: CacheTearingInsight | null;
   silent_degradation?: SilentDegradationInsight | null;

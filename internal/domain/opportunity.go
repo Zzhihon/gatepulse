@@ -18,38 +18,46 @@ const (
 	OpportunityKindSerialRetryWait     = "serial_retry_wait"
 	OpportunityKindHedgeSunkCost       = "hedge_sunk_cost"
 	OpportunityKindDeliveredCostAnchor = "delivered_cost_anchor"
+	OpportunityKindMidstreamRetry      = "midstream_retry"
+	OpportunityKindClientProtocol      = "client_protocol"
+	OpportunityKindFailoverPair        = "failover_pair"
+	OpportunityKindVIP5m               = "vip_5m"
 )
 
-// OpportunityBucket matches the 23 columns returned by pulse_read.opportunity_5m_v1
-// (plus SourceID for multi-source local store scoping).
+// OpportunityBucket matches the 26 columns returned by pulse_read.opportunity_5m_v2
+// (cols 1-23 match opportunity_5m_v1; cols 24-26 are additive v2 fields; plus SourceID
+// for multi-source local store scoping).
 type OpportunityBucket struct {
-	SourceID               string    `json:"source_id,omitempty"`
-	BucketAt               time.Time `json:"bucket_at"`
-	Kind                   string    `json:"kind"`
-	ModelRef               string    `json:"model_ref"`
-	ProviderRef            string    `json:"provider_ref"`
-	ProviderName           string    `json:"provider_name"`
-	KeyRef                 string    `json:"key_ref"`
-	KeyName                string    `json:"key_name"`
-	TriggerCode            string    `json:"trigger_code"`
-	Requests               int64     `json:"requests"`
-	Attempts               int64     `json:"attempts"`
-	AffectedUsers          int64     `json:"affected_users"`
-	FailoverRequests       int64     `json:"failover_requests"`
-	SevereTearRequests     int64     `json:"severe_tear_requests"`
-	WastedWaitMs           int64     `json:"wasted_wait_ms"`
-	MaxWaitMs              int64     `json:"max_wait_ms"`
-	SumTTFTMs              int64     `json:"sum_ttft_ms"`
-	TheoreticalCacheTokens int64     `json:"theoretical_cache_tokens"`
-	ActualCacheTokens      int64     `json:"actual_cache_tokens"`
-	CacheGapTokens         int64     `json:"cache_gap_tokens"`
-	FailoverGapTokens      int64     `json:"failover_gap_tokens"`
-	SunkCostUnits          Units     `json:"sunk_cost_units"`
-	PlatformCostUnits      Units     `json:"platform_cost_units"`
-	DeliveredCostUnits     Units     `json:"delivered_cost_units"`
+	SourceID                 string    `json:"source_id,omitempty"`
+	BucketAt                 time.Time `json:"bucket_at"`
+	Kind                     string    `json:"kind"`
+	ModelRef                 string    `json:"model_ref"`
+	ProviderRef              string    `json:"provider_ref"`
+	ProviderName             string    `json:"provider_name"`
+	KeyRef                   string    `json:"key_ref"`
+	KeyName                  string    `json:"key_name"`
+	TriggerCode              string    `json:"trigger_code"`
+	Requests                 int64     `json:"requests"`
+	Attempts                 int64     `json:"attempts"`
+	AffectedUsers            int64     `json:"affected_users"`
+	FailoverRequests         int64     `json:"failover_requests"`
+	SevereTearRequests       int64     `json:"severe_tear_requests"`
+	WastedWaitMs             int64     `json:"wasted_wait_ms"`
+	MaxWaitMs                int64     `json:"max_wait_ms"`
+	SumTTFTMs                int64     `json:"sum_ttft_ms"`
+	TheoreticalCacheTokens   int64     `json:"theoretical_cache_tokens"`
+	ActualCacheTokens        int64     `json:"actual_cache_tokens"`
+	CacheGapTokens           int64     `json:"cache_gap_tokens"`
+	FailoverGapTokens        int64     `json:"failover_gap_tokens"`
+	SunkCostUnits            Units     `json:"sunk_cost_units"`
+	PlatformCostUnits        Units     `json:"platform_cost_units"`
+	DeliveredCostUnits       Units     `json:"delivered_cost_units"`
+	UserBilledCacheTokens    int64     `json:"user_billed_cache_tokens"`
+	GuaranteeAppliedRequests int64     `json:"guarantee_applied_requests"`
+	UserPaidCostUnits        Units     `json:"user_paid_cost_units"`
 }
 
-// OpportunitySummary aggregates the three top-level recoverable-ledger metrics across a window.
+// OpportunitySummary aggregates the top-level recoverable-ledger metrics across a window.
 type OpportunitySummary struct {
 	RecoverableWaitMs       int64   `json:"recoverable_wait_ms"`
 	Affected200Requests     int64   `json:"affected_200_requests"`
@@ -70,60 +78,80 @@ type OpportunitySummary struct {
 	HedgeLostAttempts       int64   `json:"hedge_lost_attempts"`
 	DeliveredPrimaryCostUSD float64 `json:"delivered_primary_cost_usd"`
 	HedgeCostShare          float64 `json:"hedge_cost_share"`
+	TotalCacheSubsidyUSD    float64 `json:"total_cache_subsidy_usd"`
+	MarginInvertedKeysCount int     `json:"margin_inverted_keys_count"`
+	MidstreamRetryCount     int64   `json:"midstream_retry_count"`
+	FailoverPairsCount      int     `json:"failover_pairs_count"`
 }
 
 // OpportunityItem represents one scored, actionable efficiency or cache-truth opportunity.
 type OpportunityItem struct {
-	ID                     string  `json:"id"`
-	Kind                   string  `json:"kind"`
-	TaxType                string  `json:"tax_type"` // wait | cache | cost
-	Severity               string  `json:"severity"` // high | medium | low
-	Score                  float64 `json:"score"`    // 0..100
-	ModelRef               string  `json:"model_ref"`
-	ProviderRef            string  `json:"provider_ref"`
-	ProviderName           string  `json:"provider_name"`
-	KeyRef                 string  `json:"key_ref"`
-	KeyName                string  `json:"key_name"`
-	TriggerCode            string  `json:"trigger_code"`
-	TriggerLabel           string  `json:"trigger_label"`
-	Requests               int64   `json:"requests"`
-	Attempts               int64   `json:"attempts"`
-	AffectedUsers          int64   `json:"affected_users"`
-	FailoverRequests       int64   `json:"failover_requests"`
-	SevereTearRequests     int64   `json:"severe_tear_requests"`
-	WastedWaitMs           int64   `json:"wasted_wait_ms"`
-	AvgWaitMs              int64   `json:"avg_wait_ms"`
-	MaxWaitMs              int64   `json:"max_wait_ms"`
-	AvgTTFTMs              int64   `json:"avg_ttft_ms"`
-	TheoreticalCacheTokens int64   `json:"theoretical_cache_tokens"`
-	ActualCacheTokens      int64   `json:"actual_cache_tokens"`
-	CacheGapTokens         int64   `json:"cache_gap_tokens"`
-	FailoverGapTokens      int64   `json:"failover_gap_tokens"`
-	CacheHitRatio          float64 `json:"cache_hit_ratio"`
-	ModelBestCacheRatio    float64 `json:"model_best_cache_ratio"`
-	ModelBestKeyLabel      string  `json:"model_best_key_label"`
-	CacheGapPP             float64 `json:"cache_gap_pp"`
-	SunkCostUSD            float64 `json:"sunk_cost_usd"`
-	PlatformCostUSD        float64 `json:"platform_cost_usd"`
-	Headline               string  `json:"headline"`
-	QuantifiedBill         string  `json:"quantified_bill"`
-	Prescription           string  `json:"prescription"`
-	TradeoffNote           string  `json:"tradeoff_note"`
+	ID                       string  `json:"id"`
+	Kind                     string  `json:"kind"`
+	TaxType                  string  `json:"tax_type"` // wait | cache | cost
+	Severity                 string  `json:"severity"` // high | medium | low
+	Score                    float64 `json:"score"`    // 0..100
+	ModelRef                 string  `json:"model_ref"`
+	ProviderRef              string  `json:"provider_ref"`
+	ProviderName             string  `json:"provider_name"`
+	KeyRef                   string  `json:"key_ref"`
+	KeyName                  string  `json:"key_name"`
+	TriggerCode              string  `json:"trigger_code"`
+	TriggerLabel             string  `json:"trigger_label"`
+	Requests                 int64   `json:"requests"`
+	Attempts                 int64   `json:"attempts"`
+	AffectedUsers            int64   `json:"affected_users"`
+	FailoverRequests         int64   `json:"failover_requests"`
+	SevereTearRequests       int64   `json:"severe_tear_requests"`
+	WastedWaitMs             int64   `json:"wasted_wait_ms"`
+	AvgWaitMs                int64   `json:"avg_wait_ms"`
+	MaxWaitMs                int64   `json:"max_wait_ms"`
+	AvgTTFTMs                int64   `json:"avg_ttft_ms"`
+	TheoreticalCacheTokens   int64   `json:"theoretical_cache_tokens"`
+	ActualCacheTokens        int64   `json:"actual_cache_tokens"`
+	CacheGapTokens           int64   `json:"cache_gap_tokens"`
+	FailoverGapTokens        int64   `json:"failover_gap_tokens"`
+	CacheHitRatio            float64 `json:"cache_hit_ratio"`
+	ModelBestCacheRatio      float64 `json:"model_best_cache_ratio"`
+	ModelBestKeyLabel        string  `json:"model_best_key_label"`
+	ModelBestSampleCount     int64   `json:"model_best_sample_count"`
+	BenchmarkLowSample       bool    `json:"benchmark_low_sample"`
+	CacheGapPP               float64 `json:"cache_gap_pp"`
+	UserBilledCacheRatio     float64 `json:"user_billed_cache_ratio"`
+	GuaranteeAppliedRequests int64   `json:"guarantee_applied_requests"`
+	GuaranteeAppliedRatio    float64 `json:"guarantee_applied_ratio"`
+	PlatformSubsidyUSD       float64 `json:"platform_subsidy_usd"`
+	SupplierCostUSD          float64 `json:"supplier_cost_usd"`
+	UserPaidUSD              float64 `json:"user_paid_usd"`
+	MarginInverted           bool    `json:"margin_inverted"`
+	SunkCostUSD              float64 `json:"sunk_cost_usd"`
+	PlatformCostUSD          float64 `json:"platform_cost_usd"`
+	Headline                 string  `json:"headline"`
+	QuantifiedBill           string  `json:"quantified_bill"`
+	Prescription             string  `json:"prescription"`
+	TradeoffNote             string  `json:"tradeoff_note"`
 }
 
 // CacheTruthKeyRow ranks one provider key's measured cache hit ratio against its model's best peer.
 type CacheTruthKeyRow struct {
-	ProviderRef        string  `json:"provider_ref"`
-	ProviderName       string  `json:"provider_name"`
-	KeyRef             string  `json:"key_ref"`
-	KeyName            string  `json:"key_name"`
-	Requests           int64   `json:"requests"`
-	CacheHitRatio      float64 `json:"cache_hit_ratio"`
-	CacheGapTokens     int64   `json:"cache_gap_tokens"`
-	FailoverRequests   int64   `json:"failover_requests"`
-	SevereTearRequests int64   `json:"severe_tear_requests"`
-	AvgTTFTMs          int64   `json:"avg_ttft_ms"`
-	DeltaFromBestPP    float64 `json:"delta_from_best_pp"`
+	ProviderRef              string  `json:"provider_ref"`
+	ProviderName             string  `json:"provider_name"`
+	KeyRef                   string  `json:"key_ref"`
+	KeyName                  string  `json:"key_name"`
+	Requests                 int64   `json:"requests"`
+	CacheHitRatio            float64 `json:"cache_hit_ratio"`
+	CacheGapTokens           int64   `json:"cache_gap_tokens"`
+	FailoverRequests         int64   `json:"failover_requests"`
+	SevereTearRequests       int64   `json:"severe_tear_requests"`
+	AvgTTFTMs                int64   `json:"avg_ttft_ms"`
+	DeltaFromBestPP          float64 `json:"delta_from_best_pp"`
+	UserBilledCacheRatio     float64 `json:"user_billed_cache_ratio"`
+	GuaranteeAppliedRequests int64   `json:"guarantee_applied_requests"`
+	GuaranteeAppliedRatio    float64 `json:"guarantee_applied_ratio"`
+	SupplierCostUSD          float64 `json:"supplier_cost_usd"`
+	PlatformSubsidyUSD       float64 `json:"platform_subsidy_usd"`
+	UserPaidUSD              float64 `json:"user_paid_usd"`
+	MarginInverted           bool    `json:"margin_inverted"`
 }
 
 // CacheTruthModelRow summarizes per-model peer cache spread across all active keys.
@@ -133,18 +161,116 @@ type CacheTruthModelRow struct {
 	WorstCacheHitRatio float64            `json:"worst_cache_hit_ratio"`
 	SpreadPP           float64            `json:"spread_pp"`
 	TotalGapTokens     int64              `json:"total_gap_tokens"`
+	BestSampleCount    int64              `json:"best_sample_count"`
+	BenchmarkLowSample bool               `json:"benchmark_low_sample"`
+	TotalSubsidyUSD    float64            `json:"total_subsidy_usd"`
 	Keys               []CacheTruthKeyRow `json:"keys"`
+}
+
+// ClientProtocolRow summarizes per-IDE-client and protocol-conversion health & cache behavior.
+type ClientProtocolRow struct {
+	ClientID           string  `json:"client_id"`
+	InProtocol         string  `json:"in_protocol"`
+	OutProtocol        string  `json:"out_protocol"`
+	Converted          bool    `json:"converted"`
+	Requests           int64   `json:"requests"`
+	Failed             int64   `json:"failed"`
+	Interrupted        int64   `json:"interrupted"`
+	FailureRatio       float64 `json:"failure_ratio"`
+	InterruptedRatio   float64 `json:"interrupted_ratio"`
+	AvgTTFTMs          int64   `json:"avg_ttft_ms"`
+	AvgTTFBMs          int64   `json:"avg_ttfb_ms"`
+	CacheHitRatio      float64 `json:"cache_hit_ratio"`
+	HasCacheData       bool    `json:"has_cache_data"`
+	CacheGapTokens     int64   `json:"cache_gap_tokens"`
+	SevereTearRequests int64   `json:"severe_tear_requests"`
+	UserPaidUSD        float64 `json:"user_paid_usd"`
+}
+
+// FailoverPairRow summarizes cross-provider failover paths (FromProvider -> ToProvider).
+type FailoverPairRow struct {
+	ModelRef            string  `json:"model_ref"`
+	FromProvider        string  `json:"from_provider"`
+	ToProvider          string  `json:"to_provider"`
+	PairLabel           string  `json:"pair_label"`
+	PrimaryFailureClass string  `json:"primary_failure_class"`
+	ToKeyName           string  `json:"to_key_name"`
+	Requests            int64   `json:"requests"`
+	AffectedUsers       int64   `json:"affected_users"`
+	WastedWaitMs        int64   `json:"wasted_wait_ms"`
+	AvgWaitMs           int64   `json:"avg_wait_ms"`
+	MaxWaitMs           int64   `json:"max_wait_ms"`
+	CacheHitRatio       float64 `json:"cache_hit_ratio"`
+	HasCacheData        bool    `json:"has_cache_data"`
+	CacheGapTokens      int64   `json:"cache_gap_tokens"`
+}
+
+// ProviderCrossModelRow highlights providers degraded across >= 2 distinct models in the window.
+type ProviderCrossModelRow struct {
+	ProviderRef         string   `json:"provider_ref"`
+	ProviderName        string   `json:"provider_name"`
+	AffectedModelsCount int      `json:"affected_models_count"`
+	Models              []string `json:"models"`
+	TotalWastedWaitMs   int64    `json:"total_wasted_wait_ms"`
+	TotalCacheGapTokens int64    `json:"total_cache_gap_tokens"`
+	TotalSunkCostUSD    float64  `json:"total_sunk_cost_usd"`
+	TotalSubsidyUSD     float64  `json:"total_subsidy_usd"`
+	OpportunityCount    int      `json:"opportunity_count"`
+	DominantIssue       string   `json:"dominant_issue"`
+}
+
+// StageTimingEntry describes one gateway request-lifecycle stage quantile measurement.
+type StageTimingEntry struct {
+	Stage string  `json:"stage"`
+	Label string  `json:"label"`
+	Group string  `json:"group"` // client | gateway | upstream
+	P50Ms float64 `json:"p50_ms"`
+	P95Ms float64 `json:"p95_ms"`
+}
+
+// StageTimingsBreakdown separates client upload latency, internal gateway overhead,
+// and upstream/prior-attempt latency sourced from Prometheus/VictoriaMetrics histograms.
+type StageTimingsBreakdown struct {
+	Available bool               `json:"available"`
+	Window    string             `json:"window"`
+	Stages    []StageTimingEntry `json:"stages"`
+}
+
+// StageTimingSpec defines the canonical stage key, display label, and group classification
+// for gateway stage duration histograms (`cchp_gateway_stage_duration_seconds_bucket`).
+type StageTimingSpec struct {
+	Stage string
+	Label string
+	Group string // client | gateway | upstream
+}
+
+// KnownStageTimingSpecs returns the ordered canonical gateway request-lifecycle stages.
+func KnownStageTimingSpecs() []StageTimingSpec {
+	return []StageTimingSpec{
+		{Stage: "auth", Label: "网关鉴权", Group: "gateway"},
+		{Stage: "body_read", Label: "客户端请求体上传", Group: "client"},
+		{Stage: "parse", Label: "请求解析", Group: "gateway"},
+		{Stage: "plan", Label: "路由规划", Group: "gateway"},
+		{Stage: "queue_prepare", Label: "排队与计费准备", Group: "gateway"},
+		{Stage: "prior_attempts", Label: "前置失败重试耗时", Group: "upstream"},
+		{Stage: "pre_upstream", Label: "发往上游前总耗时", Group: "gateway"},
+		{Stage: "first_byte_relay", Label: "上游首字节转发", Group: "upstream"},
+	}
 }
 
 // OpportunitiesResponse is the payload for GET /api/opportunities.
 type OpportunitiesResponse struct {
-	Supported           bool                 `json:"supported"`
-	Window              string               `json:"window"`
-	GeneratedAt         time.Time            `json:"generated_at"`
-	BucketCoverageHours float64              `json:"bucket_coverage_hours"`
-	Summary             OpportunitySummary   `json:"summary"`
-	Items               []OpportunityItem    `json:"items"`
-	CacheMatrix         []CacheTruthModelRow `json:"cache_matrix"`
+	Supported           bool                    `json:"supported"`
+	Window              string                  `json:"window"`
+	GeneratedAt         time.Time               `json:"generated_at"`
+	BucketCoverageHours float64                 `json:"bucket_coverage_hours"`
+	Summary             OpportunitySummary      `json:"summary"`
+	Items               []OpportunityItem       `json:"items"`
+	CacheMatrix         []CacheTruthModelRow    `json:"cache_matrix"`
+	ClientProtocols     []ClientProtocolRow     `json:"client_protocols"`
+	FailoverPairs       []FailoverPairRow       `json:"failover_pairs"`
+	ProviderCrossModel  []ProviderCrossModelRow `json:"provider_cross_model"`
+	StageTimings        StageTimingsBreakdown   `json:"stage_timings"`
 }
 
 // OpportunityTrendPoint is one time-bucketed observation returned by GET /api/opportunities/trend.
@@ -496,38 +622,82 @@ type oppAggKey struct {
 }
 
 type oppAgg struct {
-	kind                   string
-	modelRef               string
-	providerRef            string
-	providerName           string
-	keyRef                 string
-	keyName                string
-	triggerCode            string
-	requests               int64
-	attempts               int64
-	affectedUsers          int64
-	failoverRequests       int64
-	severeTearRequests     int64
-	wastedWaitMs           int64
-	maxWaitMs              int64
-	sumTTFTMs              int64
-	theoreticalCacheTokens int64
-	actualCacheTokens      int64
-	cacheGapTokens         int64
-	failoverGapTokens      int64
-	sunkCostUnits          Units
-	platformCostUnits      Units
-	deliveredCostUnits     Units
+	kind                     string
+	modelRef                 string
+	providerRef              string
+	providerName             string
+	keyRef                   string
+	keyName                  string
+	triggerCode              string
+	requests                 int64
+	attempts                 int64
+	affectedUsers            int64
+	failoverRequests         int64
+	severeTearRequests       int64
+	wastedWaitMs             int64
+	maxWaitMs                int64
+	sumTTFTMs                int64
+	theoreticalCacheTokens   int64
+	actualCacheTokens        int64
+	cacheGapTokens           int64
+	failoverGapTokens        int64
+	sunkCostUnits            Units
+	platformCostUnits        Units
+	deliveredCostUnits       Units
+	userBilledCacheTokens    int64
+	guaranteeAppliedRequests int64
+	userPaidCostUnits        Units
 }
 
 type cachePeerBench struct {
-	bestRatio float64
-	bestLabel string
-	hasPeer   bool
+	bestRatio       float64
+	bestLabel       string
+	bestSampleCount int64
+	lowSample       bool
+	hasPeer         bool
+}
+
+func isNonOpportunityMetaKind(kind string) bool {
+	switch kind {
+	case OpportunityKindDeliveredCostAnchor,
+		OpportunityKindClientProtocol,
+		OpportunityKindFailoverPair,
+		OpportunityKindVIP5m:
+		return true
+	default:
+		return false
+	}
+}
+
+func cachePeerSampleFloor(windowLabel string) int64 {
+	switch strings.TrimSpace(windowLabel) {
+	case "1h":
+		return 10
+	case "6h":
+		return 15
+	case "24h", "7d":
+		return 50
+	default:
+		return 50
+	}
+}
+
+func isMarginInverted(platformSubsidyUSD, userPaidUSD float64) bool {
+	return platformSubsidyUSD > 0.05 && (platformSubsidyUSD > userPaidUSD || (userPaidUSD > 0 && platformSubsidyUSD/userPaidUSD >= 0.50))
+}
+
+func splitArrowPair(raw, sep string) (string, string) {
+	parts := strings.SplitN(strings.TrimSpace(raw), sep, 2)
+	if len(parts) == 2 {
+		return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	}
+	v := strings.TrimSpace(raw)
+	return v, v
 }
 
 // BuildOpportunities aggregates 5-minute OpportunityBuckets into a scored executive
-// ledger summary, peer-benchmarked cache matrix, and boss-facing Chinese narrative items.
+// ledger summary, peer-benchmarked cache matrix, companion multi-granularity views,
+// and boss-facing Chinese narrative items.
 func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter string, now time.Time) OpportunitiesResponse {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -539,6 +709,52 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 
 	distinctSlots := make(map[int64]struct{})
 	groups := make(map[oppAggKey]*oppAgg)
+
+	type cpKey struct {
+		clientID  string
+		protoPair string
+		convKey   string
+	}
+	type cpAgg struct {
+		clientID    string
+		inProto     string
+		outProto    string
+		converted   bool
+		requests    int64
+		failed      int64
+		interrupted int64
+		sumTTFTMs   int64
+		sumTTFBMs   int64
+		theoCache   int64
+		actualCache int64
+		cacheGap    int64
+		severeTear  int64
+		userPaid    Units
+	}
+	cpGroups := make(map[cpKey]*cpAgg)
+
+	type fpKey struct {
+		modelRef string
+		provPair string
+		failCls  string
+	}
+	type fpAgg struct {
+		modelRef      string
+		fromProv      string
+		toProv        string
+		pairLabel     string
+		failClass     string
+		toKeyName     string
+		toKeyMaxReqs  int64
+		requests      int64
+		affectedUsers int64
+		wastedWaitMs  int64
+		maxWaitMs     int64
+		theoCache     int64
+		actualCache   int64
+		cacheGap      int64
+	}
+	fpGroups := make(map[fpKey]*fpAgg)
 
 	var (
 		anchorWastedWaitMs     int64
@@ -553,11 +769,13 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 		timeoutReqs            int64
 		pingpongWaitMs         int64
 		pingpongAttempts       int64
+		midstreamRetryCount    int64
 		totCacheGap            int64
 		totFailoverGap         int64
 		totTheoCache           int64
 		totActualCache         int64
 		totSevereTear          int64
+		totCacheSubsidyUnits   = ZeroUnits
 		totHedgeLostAttempts   int64
 		totHedgeSunkUnits      = ZeroUnits
 		totHedgePlatformUnits  = ZeroUnits
@@ -579,6 +797,95 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 			continue
 		}
 
+		if b.Kind == OpportunityKindClientProtocol {
+			clientID := strings.TrimSpace(b.ModelRef)
+			if clientID == "" {
+				clientID = "unknown"
+			}
+			inP, outP := splitArrowPair(b.ProviderRef, "->")
+			convKey := strings.ToLower(strings.TrimSpace(b.KeyRef))
+			converted := convKey == "converted" || (convKey == "" && inP != "" && outP != "" && inP != outP)
+			if convKey == "" {
+				if converted {
+					convKey = "converted"
+				} else {
+					convKey = "native"
+				}
+			}
+			ck := cpKey{clientID: clientID, protoPair: inP + "->" + outP, convKey: convKey}
+			acc := cpGroups[ck]
+			if acc == nil {
+				acc = &cpAgg{
+					clientID:  clientID,
+					inProto:   inP,
+					outProto:  outP,
+					converted: converted,
+					userPaid:  ZeroUnits,
+				}
+				cpGroups[ck] = acc
+			}
+			acc.requests += maxInt640(b.Requests)
+			acc.failed += maxInt640(b.Attempts)
+			acc.interrupted += maxInt640(b.FailoverRequests)
+			acc.sumTTFBMs += maxInt640(b.WastedWaitMs)
+			acc.sumTTFTMs += maxInt640(b.SumTTFTMs)
+			acc.theoCache += maxInt640(b.TheoreticalCacheTokens)
+			acc.actualCache += maxInt640(b.ActualCacheTokens)
+			acc.cacheGap += maxInt640(b.CacheGapTokens)
+			acc.severeTear += maxInt640(b.SevereTearRequests)
+			acc.userPaid = AddUnits(acc.userPaid, b.UserPaidCostUnits)
+			continue
+		}
+
+		if b.Kind == OpportunityKindFailoverPair {
+			failCls := strings.TrimSpace(b.KeyRef)
+			if failCls == "" {
+				failCls = "FAILED"
+			}
+			fk := fpKey{modelRef: b.ModelRef, provPair: b.ProviderRef, failCls: failCls}
+			acc := fpGroups[fk]
+			if acc == nil {
+				fromRef, toRef := splitArrowPair(b.ProviderRef, "->")
+				fromName, toName := fromRef, toRef
+				if strings.Contains(b.ProviderName, "→") {
+					fromName, toName = splitArrowPair(b.ProviderName, "→")
+				} else if strings.Contains(b.ProviderName, "->") {
+					fromName, toName = splitArrowPair(b.ProviderName, "->")
+				}
+				fromLabel := fallbackLabel(fromName, fromRef)
+				toLabel := fallbackLabel(toName, toRef)
+				pairLabel := fromLabel + " → " + toLabel
+				acc = &fpAgg{
+					modelRef:  b.ModelRef,
+					fromProv:  fromLabel,
+					toProv:    toLabel,
+					pairLabel: pairLabel,
+					failClass: failCls,
+				}
+				fpGroups[fk] = acc
+			}
+			if kn := strings.TrimSpace(b.KeyName); kn != "" && (acc.toKeyName == "" || b.Requests > acc.toKeyMaxReqs) {
+				acc.toKeyName = kn
+				acc.toKeyMaxReqs = b.Requests
+			}
+			acc.requests += maxInt640(b.Requests)
+			if b.AffectedUsers > acc.affectedUsers {
+				acc.affectedUsers = b.AffectedUsers
+			}
+			acc.wastedWaitMs += maxInt640(b.WastedWaitMs)
+			if b.MaxWaitMs > acc.maxWaitMs {
+				acc.maxWaitMs = b.MaxWaitMs
+			}
+			acc.theoCache += maxInt640(b.TheoreticalCacheTokens)
+			acc.actualCache += maxInt640(b.ActualCacheTokens)
+			acc.cacheGap += maxInt640(b.CacheGapTokens)
+			continue
+		}
+
+		if b.Kind == OpportunityKindVIP5m {
+			continue
+		}
+
 		switch b.Kind {
 		case OpportunityKindCacheTruth:
 			totTheoCache += maxInt640(b.TheoreticalCacheTokens)
@@ -587,6 +894,7 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 			totFailoverGap += maxInt640(b.FailoverGapTokens)
 			totSevereTear += maxInt640(b.SevereTearRequests)
 			cacheDeliveredUnits = AddUnits(cacheDeliveredUnits, b.DeliveredCostUnits)
+			totCacheSubsidyUnits = AddUnits(totCacheSubsidyUnits, b.PlatformCostUnits)
 		case OpportunityKindTimeoutSwitch:
 			timeoutWaitMs += maxInt640(b.WastedWaitMs)
 			timeoutReqs += maxInt640(b.Requests)
@@ -604,6 +912,17 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 				maxWaitUsers = b.AffectedUsers
 			}
 		case OpportunityKindSerialRetryWait:
+			sumWaitMs += maxInt640(b.WastedWaitMs)
+			sumWaitReqs += maxInt640(b.Requests)
+			if b.AffectedUsers > maxWaitUsers {
+				maxWaitUsers = b.AffectedUsers
+			}
+		case OpportunityKindMidstreamRetry:
+			cnt := maxInt640(b.Attempts)
+			if cnt == 0 {
+				cnt = maxInt640(b.Requests)
+			}
+			midstreamRetryCount += cnt
 			sumWaitMs += maxInt640(b.WastedWaitMs)
 			sumWaitReqs += maxInt640(b.Requests)
 			if b.AffectedUsers > maxWaitUsers {
@@ -641,6 +960,7 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 				sunkCostUnits:      ZeroUnits,
 				platformCostUnits:  ZeroUnits,
 				deliveredCostUnits: ZeroUnits,
+				userPaidCostUnits:  ZeroUnits,
 			}
 			groups[gk] = g
 		}
@@ -669,6 +989,9 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 		g.sunkCostUnits = AddUnits(g.sunkCostUnits, b.SunkCostUnits)
 		g.platformCostUnits = AddUnits(g.platformCostUnits, b.PlatformCostUnits)
 		g.deliveredCostUnits = AddUnits(g.deliveredCostUnits, b.DeliveredCostUnits)
+		g.userBilledCacheTokens += maxInt640(b.UserBilledCacheTokens)
+		g.guaranteeAppliedRequests += maxInt640(b.GuaranteeAppliedRequests)
+		g.userPaidCostUnits = AddUnits(g.userPaidCostUnits, b.UserPaidCostUnits)
 	}
 
 	// Build model-best cache peer benchmarks and CacheMatrix from cache_truth groups.
@@ -679,22 +1002,27 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 		}
 	}
 
+	minPeerSamples := cachePeerSampleFloor(windowLabel)
 	peerBench := make(map[string]cachePeerBench, len(cacheByModel))
 	cacheMatrix := make([]CacheTruthModelRow, 0, len(cacheByModel))
 	lowCacheKeysCount := 0
+	marginInvertedKeysCount := 0
 
 	for modelRef, list := range cacheByModel {
-		best := selectBestCachePeer(list)
+		best, lowSample := selectBestCachePeer(list, minPeerSamples)
 		bestRatio := calcOppCacheRatio(best.actualCacheTokens, best.theoreticalCacheTokens)
 		bestLabel := formatPeerKeyLabel(fallbackLabel(best.providerName, best.providerRef), fallbackLabel(best.keyName, best.keyRef))
 		peerBench[modelRef] = cachePeerBench{
-			bestRatio: bestRatio,
-			bestLabel: bestLabel,
-			hasPeer:   len(list) > 1,
+			bestRatio:       bestRatio,
+			bestLabel:       bestLabel,
+			bestSampleCount: best.requests,
+			lowSample:       lowSample,
+			hasPeer:         len(list) > 1,
 		}
 
 		worstRatio := bestRatio
 		var modelTotalGap int64
+		modelTotalSubsidyUnits := ZeroUnits
 		keyRows := make([]CacheTruthKeyRow, 0, len(list))
 		hasQualified := false
 		for _, g := range list {
@@ -706,6 +1034,20 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 
 		for _, g := range list {
 			ratio := calcOppCacheRatio(g.actualCacheTokens, g.theoreticalCacheTokens)
+			userBilledRatio := calcOppCacheRatio(g.userBilledCacheTokens, g.theoreticalCacheTokens)
+			guaranteeRatio := 0.0
+			if g.requests > 0 && g.guaranteeAppliedRequests > 0 {
+				guaranteeRatio = roundRatio4(math.Min(1.0, float64(g.guaranteeAppliedRequests)/float64(g.requests)))
+			}
+			supplierUSD := roundUSD6(UnitsToUSD(string(g.deliveredCostUnits)))
+			subsidyUSD := roundUSD6(UnitsToUSD(string(g.platformCostUnits)))
+			userPaidUSD := roundUSD6(UnitsToUSD(string(g.userPaidCostUnits)))
+			inverted := isMarginInverted(subsidyUSD, userPaidUSD)
+			if inverted {
+				marginInvertedKeysCount++
+			}
+			modelTotalSubsidyUnits = AddUnits(modelTotalSubsidyUnits, g.platformCostUnits)
+
 			deltaPP := round1(math.Max(0, (bestRatio-ratio)*100.0))
 			avgTTFT := int64(0)
 			if g.requests > 0 {
@@ -716,21 +1058,29 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 				worstRatio = ratio
 			}
 			if (len(list) > 1 && deltaPP >= 10.0 && g.requests >= 3) ||
-				(len(list) == 1 && ratio < 0.72 && g.cacheGapTokens >= 1_000_000 && g.requests >= 5) {
+				(len(list) == 1 && ratio < 0.72 && g.cacheGapTokens >= 1_000_000 && g.requests >= 5) ||
+				inverted {
 				lowCacheKeysCount++
 			}
 			keyRows = append(keyRows, CacheTruthKeyRow{
-				ProviderRef:        g.providerRef,
-				ProviderName:       fallbackLabel(g.providerName, g.providerRef),
-				KeyRef:             g.keyRef,
-				KeyName:            fallbackLabel(g.keyName, g.keyRef),
-				Requests:           g.requests,
-				CacheHitRatio:      ratio,
-				CacheGapTokens:     g.cacheGapTokens,
-				FailoverRequests:   g.failoverRequests,
-				SevereTearRequests: g.severeTearRequests,
-				AvgTTFTMs:          avgTTFT,
-				DeltaFromBestPP:    deltaPP,
+				ProviderRef:              g.providerRef,
+				ProviderName:             fallbackLabel(g.providerName, g.providerRef),
+				KeyRef:                   g.keyRef,
+				KeyName:                  fallbackLabel(g.keyName, g.keyRef),
+				Requests:                 g.requests,
+				CacheHitRatio:            ratio,
+				CacheGapTokens:           g.cacheGapTokens,
+				FailoverRequests:         g.failoverRequests,
+				SevereTearRequests:       g.severeTearRequests,
+				AvgTTFTMs:                avgTTFT,
+				DeltaFromBestPP:          deltaPP,
+				UserBilledCacheRatio:     userBilledRatio,
+				GuaranteeAppliedRequests: g.guaranteeAppliedRequests,
+				GuaranteeAppliedRatio:    guaranteeRatio,
+				SupplierCostUSD:          supplierUSD,
+				PlatformSubsidyUSD:       subsidyUSD,
+				UserPaidUSD:              userPaidUSD,
+				MarginInverted:           inverted,
 			})
 		}
 		sort.Slice(keyRows, func(i, j int) bool {
@@ -749,6 +1099,9 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 			WorstCacheHitRatio: worstRatio,
 			SpreadPP:           round1(math.Max(0, (bestRatio-worstRatio)*100.0)),
 			TotalGapTokens:     modelTotalGap,
+			BestSampleCount:    best.requests,
+			BenchmarkLowSample: lowSample,
+			TotalSubsidyUSD:    roundUSD6(UnitsToUSD(string(modelTotalSubsidyUnits))),
 			Keys:               keyRows,
 		})
 	}
@@ -762,33 +1115,102 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 		return cacheMatrix[i].ModelRef < cacheMatrix[j].ModelRef
 	})
 
-	// Build scored OpportunityItems across all groups.
+	// Build scored OpportunityItems across all groups (keep full slice for provider_cross_model).
+	allItems := make([]OpportunityItem, 0, len(groups))
 	items := make([]OpportunityItem, 0, len(groups))
 	for _, g := range groups {
 		item, ok := buildOpportunityItem(g, peerBench[g.modelRef])
 		if !ok {
 			continue
 		}
+		allItems = append(allItems, item)
 		if kindFilter != "" && item.Kind != kindFilter {
 			continue
 		}
 		items = append(items, item)
 	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].Score != items[j].Score {
-			return items[i].Score > items[j].Score
+	sortOpportunityItems(allItems)
+	sortOpportunityItems(items)
+
+	// Build companion views: client_protocols, failover_pairs, provider_cross_model.
+	clientProtocols := make([]ClientProtocolRow, 0, len(cpGroups))
+	for _, acc := range cpGroups {
+		if acc.requests <= 0 {
+			continue
 		}
-		if items[i].WastedWaitMs != items[j].WastedWaitMs {
-			return items[i].WastedWaitMs > items[j].WastedWaitMs
+		failRatio := roundRatio4(math.Min(1.0, float64(acc.failed)/float64(acc.requests)))
+		intrRatio := roundRatio4(math.Min(1.0, float64(acc.interrupted)/float64(acc.requests)))
+		clientProtocols = append(clientProtocols, ClientProtocolRow{
+			ClientID:           acc.clientID,
+			InProtocol:         acc.inProto,
+			OutProtocol:        acc.outProto,
+			Converted:          acc.converted,
+			Requests:           acc.requests,
+			Failed:             acc.failed,
+			Interrupted:        acc.interrupted,
+			FailureRatio:       failRatio,
+			InterruptedRatio:   intrRatio,
+			AvgTTFTMs:          acc.sumTTFTMs / acc.requests,
+			AvgTTFBMs:          acc.sumTTFBMs / acc.requests,
+			CacheHitRatio:      calcOppCacheRatio(acc.actualCache, acc.theoCache),
+			HasCacheData:       acc.theoCache > 0,
+			CacheGapTokens:     acc.cacheGap,
+			SevereTearRequests: acc.severeTear,
+			UserPaidUSD:        roundUSD6(UnitsToUSD(string(acc.userPaid))),
+		})
+	}
+	sort.Slice(clientProtocols, func(i, j int) bool {
+		if clientProtocols[i].Requests != clientProtocols[j].Requests {
+			return clientProtocols[i].Requests > clientProtocols[j].Requests
 		}
-		if items[i].CacheGapTokens != items[j].CacheGapTokens {
-			return items[i].CacheGapTokens > items[j].CacheGapTokens
+		if clientProtocols[i].ClientID != clientProtocols[j].ClientID {
+			return clientProtocols[i].ClientID < clientProtocols[j].ClientID
 		}
-		if items[i].SunkCostUSD != items[j].SunkCostUSD {
-			return items[i].SunkCostUSD > items[j].SunkCostUSD
+		if clientProtocols[i].InProtocol != clientProtocols[j].InProtocol {
+			return clientProtocols[i].InProtocol < clientProtocols[j].InProtocol
 		}
-		return items[i].ID < items[j].ID
+		return clientProtocols[i].OutProtocol < clientProtocols[j].OutProtocol
 	})
+
+	failoverPairs := make([]FailoverPairRow, 0, len(fpGroups))
+	for _, acc := range fpGroups {
+		if acc.requests <= 0 {
+			continue
+		}
+		failoverPairs = append(failoverPairs, FailoverPairRow{
+			ModelRef:            acc.modelRef,
+			FromProvider:        acc.fromProv,
+			ToProvider:          acc.toProv,
+			PairLabel:           acc.pairLabel,
+			PrimaryFailureClass: acc.failClass,
+			ToKeyName:           acc.toKeyName,
+			Requests:            acc.requests,
+			AffectedUsers:       acc.affectedUsers,
+			WastedWaitMs:        acc.wastedWaitMs,
+			AvgWaitMs:           acc.wastedWaitMs / acc.requests,
+			MaxWaitMs:           acc.maxWaitMs,
+			CacheHitRatio:       calcOppCacheRatio(acc.actualCache, acc.theoCache),
+			HasCacheData:        acc.theoCache > 0,
+			CacheGapTokens:      acc.cacheGap,
+		})
+	}
+	sort.Slice(failoverPairs, func(i, j int) bool {
+		if failoverPairs[i].WastedWaitMs != failoverPairs[j].WastedWaitMs {
+			return failoverPairs[i].WastedWaitMs > failoverPairs[j].WastedWaitMs
+		}
+		if failoverPairs[i].Requests != failoverPairs[j].Requests {
+			return failoverPairs[i].Requests > failoverPairs[j].Requests
+		}
+		if failoverPairs[i].ModelRef != failoverPairs[j].ModelRef {
+			return failoverPairs[i].ModelRef < failoverPairs[j].ModelRef
+		}
+		return failoverPairs[i].PairLabel < failoverPairs[j].PairLabel
+	})
+	if len(failoverPairs) > 25 {
+		failoverPairs = failoverPairs[:25]
+	}
+
+	providerCrossModel := buildProviderCrossModel(allItems)
 
 	// Assemble top-level OpportunitySummary (always full-window regardless of kindFilter).
 	recoverableWait := anchorWastedWaitMs
@@ -813,6 +1235,7 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 	hedgePlatformUSD := roundUSD6(UnitsToUSD(string(totHedgePlatformUnits)))
 	deliveredPrimaryUSD := roundUSD6(UnitsToUSD(string(deliveredAnchor)))
 	hedgeCostShare := roundRatio4(RatioUnits(totHedgeSunkUnits, deliveredAnchor))
+	totalCacheSubsidyUSD := roundUSD6(UnitsToUSD(string(totCacheSubsidyUnits)))
 
 	coverageHours := round2(float64(len(distinctSlots)) * 5.0 / 60.0)
 
@@ -841,16 +1264,167 @@ func BuildOpportunities(buckets []OpportunityBucket, windowLabel, kindFilter str
 			HedgeLostAttempts:       totHedgeLostAttempts,
 			DeliveredPrimaryCostUSD: deliveredPrimaryUSD,
 			HedgeCostShare:          hedgeCostShare,
+			TotalCacheSubsidyUSD:    totalCacheSubsidyUSD,
+			MarginInvertedKeysCount: marginInvertedKeysCount,
+			MidstreamRetryCount:     midstreamRetryCount,
+			FailoverPairsCount:      len(failoverPairs),
 		},
-		Items:       items,
-		CacheMatrix: cacheMatrix,
+		Items:              items,
+		CacheMatrix:        cacheMatrix,
+		ClientProtocols:    clientProtocols,
+		FailoverPairs:      failoverPairs,
+		ProviderCrossModel: providerCrossModel,
+		StageTimings: StageTimingsBreakdown{
+			Available: false,
+			Window:    windowLabel,
+			Stages:    []StageTimingEntry{},
+		},
 	}
 }
 
-func selectBestCachePeer(list []*oppAgg) *oppAgg {
+func sortOpportunityItems(items []OpportunityItem) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Score != items[j].Score {
+			return items[i].Score > items[j].Score
+		}
+		if items[i].WastedWaitMs != items[j].WastedWaitMs {
+			return items[i].WastedWaitMs > items[j].WastedWaitMs
+		}
+		if items[i].CacheGapTokens != items[j].CacheGapTokens {
+			return items[i].CacheGapTokens > items[j].CacheGapTokens
+		}
+		if items[i].SunkCostUSD != items[j].SunkCostUSD {
+			return items[i].SunkCostUSD > items[j].SunkCostUSD
+		}
+		return items[i].ID < items[j].ID
+	})
+}
+
+func buildProviderCrossModel(items []OpportunityItem) []ProviderCrossModelRow {
+	type provAgg struct {
+		providerRef     string
+		providerName    string
+		models          map[string]struct{}
+		wastedWaitMs    int64
+		cacheGapTokens  int64
+		sunkCostUSD     float64
+		subsidyUSD      float64
+		oppCount        int
+		topScore        float64
+		dominantIssue   string
+		hasMarginInvert bool
+	}
+	byProv := make(map[string]*provAgg)
+	for _, it := range items {
+		pref := strings.TrimSpace(it.ProviderRef)
+		if pref == "" || pref == "_all" || pref == "unassigned" {
+			continue
+		}
+		acc := byProv[pref]
+		if acc == nil {
+			acc = &provAgg{
+				providerRef:  pref,
+				providerName: fallbackLabel(it.ProviderName, pref),
+				models:       make(map[string]struct{}),
+			}
+			byProv[pref] = acc
+		}
+		if it.ModelRef != "" && it.ModelRef != "_all" {
+			acc.models[it.ModelRef] = struct{}{}
+		}
+		acc.wastedWaitMs += it.WastedWaitMs
+		acc.cacheGapTokens += it.CacheGapTokens
+		acc.sunkCostUSD += it.SunkCostUSD
+		acc.subsidyUSD += it.PlatformSubsidyUSD
+		acc.oppCount++
+		if it.MarginInverted {
+			acc.hasMarginInvert = true
+		}
+		if acc.dominantIssue == "" || it.Score > acc.topScore {
+			acc.topScore = it.Score
+			acc.dominantIssue = formatDominantIssueLabel(it)
+		}
+	}
+
+	out := make([]ProviderCrossModelRow, 0)
+	for _, acc := range byProv {
+		if len(acc.models) < 2 {
+			continue
+		}
+		models := make([]string, 0, len(acc.models))
+		for m := range acc.models {
+			models = append(models, m)
+		}
+		sort.Strings(models)
+		dom := acc.dominantIssue
+		if acc.hasMarginInvert && !strings.Contains(dom, "倒挂") {
+			dom = "低缓保底倒挂"
+		}
+		out = append(out, ProviderCrossModelRow{
+			ProviderRef:         acc.providerRef,
+			ProviderName:        acc.providerName,
+			AffectedModelsCount: len(models),
+			Models:              models,
+			TotalWastedWaitMs:   acc.wastedWaitMs,
+			TotalCacheGapTokens: acc.cacheGapTokens,
+			TotalSunkCostUSD:    roundUSD6(acc.sunkCostUSD),
+			TotalSubsidyUSD:     roundUSD6(acc.subsidyUSD),
+			OpportunityCount:    acc.oppCount,
+			DominantIssue:       dom,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].AffectedModelsCount != out[j].AffectedModelsCount {
+			return out[i].AffectedModelsCount > out[j].AffectedModelsCount
+		}
+		if out[i].OpportunityCount != out[j].OpportunityCount {
+			return out[i].OpportunityCount > out[j].OpportunityCount
+		}
+		if out[i].TotalWastedWaitMs != out[j].TotalWastedWaitMs {
+			return out[i].TotalWastedWaitMs > out[j].TotalWastedWaitMs
+		}
+		ci := out[i].TotalSubsidyUSD + out[i].TotalSunkCostUSD
+		cj := out[j].TotalSubsidyUSD + out[j].TotalSunkCostUSD
+		if ci != cj {
+			return ci > cj
+		}
+		return out[i].ProviderRef < out[j].ProviderRef
+	})
+	return out
+}
+
+func formatDominantIssueLabel(it OpportunityItem) string {
+	switch it.Kind {
+	case OpportunityKindCacheTruth:
+		if it.MarginInverted {
+			return "低缓保底倒挂"
+		}
+		return "低缓/失缓"
+	case OpportunityKindTimeoutSwitch:
+		return "超时切换"
+	case OpportunityKindRejectedPingpong:
+		if it.TriggerCode == "404_RESOURCE_NOT_FOUND" {
+			return "404 映射错误"
+		}
+		return "400 上游乒乓"
+	case OpportunityKindSerialRetryWait:
+		return "串行重试"
+	case OpportunityKindMidstreamRetry:
+		return "流中重试"
+	case OpportunityKindHedgeSunkCost:
+		return "对冲沉没"
+	default:
+		return it.TriggerLabel
+	}
+}
+
+func selectBestCachePeer(list []*oppAgg, minSamples int64) (*oppAgg, bool) {
+	if minSamples < 1 {
+		minSamples = 1
+	}
 	var bestQualified *oppAgg
-	var bestAny *oppAgg
-	better := func(cand, cur *oppAgg) bool {
+	var bestBySample *oppAgg
+	betterRatio := func(cand, cur *oppAgg) bool {
 		if cur == nil {
 			return true
 		}
@@ -867,20 +1441,37 @@ func selectBestCachePeer(list []*oppAgg) *oppAgg {
 		}
 		return cand.keyRef < cur.keyRef
 	}
-	for _, g := range list {
-		if better(g, bestAny) {
-			bestAny = g
+	betterSample := func(cand, cur *oppAgg) bool {
+		if cur == nil {
+			return true
 		}
-		if g.requests >= 5 && g.theoreticalCacheTokens >= 100_000 {
-			if better(g, bestQualified) {
+		if cand.requests != cur.requests {
+			return cand.requests > cur.requests
+		}
+		if cand.theoreticalCacheTokens != cur.theoreticalCacheTokens {
+			return cand.theoreticalCacheTokens > cur.theoreticalCacheTokens
+		}
+		rc := calcOppCacheRatio(cand.actualCacheTokens, cand.theoreticalCacheTokens)
+		rr := calcOppCacheRatio(cur.actualCacheTokens, cur.theoreticalCacheTokens)
+		if rc != rr {
+			return rc > rr
+		}
+		return cand.keyRef < cur.keyRef
+	}
+	for _, g := range list {
+		if betterSample(g, bestBySample) {
+			bestBySample = g
+		}
+		if g.requests >= minSamples {
+			if betterRatio(g, bestQualified) {
 				bestQualified = g
 			}
 		}
 	}
 	if bestQualified != nil {
-		return bestQualified
+		return bestQualified, false
 	}
-	return bestAny
+	return bestBySample, true
 }
 
 func buildOpportunityItem(g *oppAgg, bench cachePeerBench) (OpportunityItem, bool) {
@@ -929,12 +1520,21 @@ func buildOpportunityItem(g *oppAgg, bench cachePeerBench) (OpportunityItem, boo
 			return OpportunityItem{}, false
 		}
 		ratio := calcOppCacheRatio(g.actualCacheTokens, g.theoreticalCacheTokens)
+		userBilledRatio := calcOppCacheRatio(g.userBilledCacheTokens, g.theoreticalCacheTokens)
+		guaranteeRatio := 0.0
+		if g.requests > 0 && g.guaranteeAppliedRequests > 0 {
+			guaranteeRatio = roundRatio4(math.Min(1.0, float64(g.guaranteeAppliedRequests)/float64(g.requests)))
+		}
+		supplierUSD := roundUSD6(UnitsToUSD(string(g.deliveredCostUnits)))
+		subsidyUSD := roundUSD6(UnitsToUSD(string(g.platformCostUnits)))
+		userPaidUSD := roundUSD6(UnitsToUSD(string(g.userPaidCostUnits)))
+		inverted := isMarginInverted(subsidyUSD, userPaidUSD)
 		gapPP := round1(math.Max(0, (bench.bestRatio-ratio)*100.0))
 
 		isPeerLagging := bench.hasPeer && gapPP >= 8.0 && g.cacheGapTokens >= 200_000 && g.requests >= 3
 		isSevereTear := g.severeTearRequests >= 2 && g.cacheGapTokens >= 500_000
 		isStandaloneLow := !bench.hasPeer && ratio < 0.72 && g.cacheGapTokens >= 1_000_000 && g.requests >= 5
-		if !isPeerLagging && !isSevereTear && !isStandaloneLow {
+		if !isPeerLagging && !isSevereTear && !isStandaloneLow && !inverted {
 			return OpportunityItem{}, false
 		}
 
@@ -942,7 +1542,16 @@ func buildOpportunityItem(g *oppAgg, bench cachePeerBench) (OpportunityItem, boo
 		item.CacheHitRatio = ratio
 		item.ModelBestCacheRatio = bench.bestRatio
 		item.ModelBestKeyLabel = bench.bestLabel
+		item.ModelBestSampleCount = bench.bestSampleCount
+		item.BenchmarkLowSample = bench.lowSample
 		item.CacheGapPP = gapPP
+		item.UserBilledCacheRatio = userBilledRatio
+		item.GuaranteeAppliedRequests = g.guaranteeAppliedRequests
+		item.GuaranteeAppliedRatio = guaranteeRatio
+		item.PlatformSubsidyUSD = subsidyUSD
+		item.SupplierCostUSD = supplierUSD
+		item.UserPaidUSD = userPaidUSD
+		item.MarginInverted = inverted
 
 		failoverGapShare := 0.0
 		if g.cacheGapTokens > 0 {
@@ -958,8 +1567,24 @@ func buildOpportunityItem(g *oppAgg, bench cachePeerBench) (OpportunityItem, boo
 			math.Min(35.0, math.Log10(1.0+float64(g.cacheGapTokens)/100_000.0)*14.0) +
 			math.Min(15.0, float64(g.severeTearRequests)*0.5) +
 			math.Min(5.0, float64(g.affectedUsers)*0.5)
+		if inverted {
+			score += 12.0
+		} else if subsidyUSD >= 1.0 {
+			score += math.Min(8.0, math.Log10(1.0+subsidyUSD)*4.0)
+		}
 		item.Score = clampScore(score)
 		item.Severity = scoreSeverity(item.Score)
+
+		subsidySuffix := ""
+		if g.guaranteeAppliedRequests > 0 || subsidyUSD > 0.05 {
+			if inverted {
+				subsidySuffix = fmt.Sprintf("；缓存保底触发 %d 次（保底计费 %.1f%%），平台倒贴补贴 $%.2f 已高于/逼近用户实付 $%.2f【毛利倒挂】",
+					g.guaranteeAppliedRequests, userBilledRatio*100, subsidyUSD, userPaidUSD)
+			} else {
+				subsidySuffix = fmt.Sprintf("；缓存保底触发 %d 次（保底计费 %.1f%%），平台补贴 $%.2f",
+					g.guaranteeAppliedRequests, userBilledRatio*100, subsidyUSD)
+			}
+		}
 
 		if isFailoverTearing {
 			if gapPP >= 5.0 {
@@ -970,9 +1595,9 @@ func buildOpportunityItem(g *oppAgg, bench cachePeerBench) (OpportunityItem, boo
 			item.Headline = fmt.Sprintf("%s @ %s · %s：故障切换引发缓存撕裂（切换失缓占 %.0f%%）", g.modelRef, provName, keyName, failoverGapShare*100)
 			if bench.hasPeer && bench.bestLabel != "" {
 				item.QuantifiedBill = fmt.Sprintf(
-					"窗口内 %d 次长上下文交付中有 %d 次来自切换/重试，实测缓存 %.1f%%（同模型最优 %s 达 %.1f%%），总缺口 %s tokens，其中故障切换直接造成 %s tokens 失缓。",
+					"窗口内 %d 次长上下文交付中有 %d 次来自切换/重试，实测缓存 %.1f%%（同模型最优 %s 达 %.1f%%），总缺口 %s tokens，其中故障切换直接造成 %s tokens 失缓%s。",
 					g.requests, g.failoverRequests, ratio*100, bench.bestLabel, bench.bestRatio*100,
-					formatTokensCN(g.cacheGapTokens), formatTokensCN(g.failoverGapTokens),
+					formatTokensCN(g.cacheGapTokens), formatTokensCN(g.failoverGapTokens), subsidySuffix,
 				)
 				item.Prescription = fmt.Sprintf(
 					"先消除主路频繁切流根因（减少超时与 4xx 乒乓），稳定会话粘性后再核验 %s · %s 的真实缓存表现，并与同模型最优通道 %s 对照。",
@@ -980,32 +1605,40 @@ func buildOpportunityItem(g *oppAgg, bench cachePeerBench) (OpportunityItem, boo
 				)
 			} else {
 				item.QuantifiedBill = fmt.Sprintf(
-					"窗口内 %d 次长上下文交付中有 %d 次来自切换/重试，实测缓存 %.1f%%，总缺口 %s tokens（切换造成 %s tokens 失缓，严重撕裂 %d 次）。",
+					"窗口内 %d 次长上下文交付中有 %d 次来自切换/重试，实测缓存 %.1f%%，总缺口 %s tokens（切换造成 %s tokens 失缓，严重撕裂 %d 次）%s。",
 					g.requests, g.failoverRequests, ratio*100,
-					formatTokensCN(g.cacheGapTokens), formatTokensCN(g.failoverGapTokens), g.severeTearRequests,
+					formatTokensCN(g.cacheGapTokens), formatTokensCN(g.failoverGapTokens), g.severeTearRequests, subsidySuffix,
 				)
 				item.Prescription = fmt.Sprintf("先消除主路频繁切流根因，稳定会话粘性以保护 %s · %s 的长上下文缓存前缀。", provName, keyName)
 			}
 			item.TradeoffNote = "减少无效切换可显著保住大上下文前缀缓存，但主路出现真故障时单次等待时间可能拉长，需配合健康探测及时摘除异常通道。"
 		} else {
 			if bench.hasPeer && gapPP >= 5.0 {
-				item.TriggerLabel = fmt.Sprintf("低缓通道 -%.1fpp", gapPP)
+				if inverted {
+					item.TriggerLabel = fmt.Sprintf("毛利倒挂 -%.1fpp", gapPP)
+				} else {
+					item.TriggerLabel = fmt.Sprintf("低缓通道 -%.1fpp", gapPP)
+				}
 				item.Headline = fmt.Sprintf("%s @ %s · %s：该密钥实测缓存显著低于同模型最优通道（%.1f%% vs %.1f%%）", g.modelRef, provName, keyName, ratio*100, bench.bestRatio*100)
 				item.QuantifiedBill = fmt.Sprintf(
-					"窗口内 %d 次长上下文交付，实测缓存 %.1f%%（同模型最优 %s 达 %.1f%%，落后 %.1fpp），累计未命中缺口 %s tokens（严重撕裂 %d 次，均首字 %s）。",
+					"窗口内 %d 次长上下文交付，实测缓存 %.1f%%（同模型最优 %s 达 %.1f%%，落后 %.1fpp），累计未命中缺口 %s tokens（严重撕裂 %d 次，均首字 %s）%s。",
 					g.requests, ratio*100, bench.bestLabel, bench.bestRatio*100, gapPP,
-					formatTokensCN(g.cacheGapTokens), g.severeTearRequests, formatMsCN(avgTTFTMs),
+					formatTokensCN(g.cacheGapTokens), g.severeTearRequests, formatMsCN(avgTTFTMs), subsidySuffix,
 				)
 				item.Prescription = fmt.Sprintf(
 					"核查 %s · %s 上游是否透传 prompt cache 或协议转换是否改写前缀；若属上游渠道原生低缓，建议下调权重并将长上下文流量倾斜至最优通道 %s。",
 					provName, keyName, bench.bestLabel,
 				)
 			} else {
-				item.TriggerLabel = fmt.Sprintf("缓存偏低 %.1f%%", ratio*100)
+				if inverted {
+					item.TriggerLabel = fmt.Sprintf("保底倒挂 %.1f%%", ratio*100)
+				} else {
+					item.TriggerLabel = fmt.Sprintf("缓存偏低 %.1f%%", ratio*100)
+				}
 				item.Headline = fmt.Sprintf("%s @ %s · %s：该密钥实测缓存显著低于预期（%.1f%%）", g.modelRef, provName, keyName, ratio*100)
 				item.QuantifiedBill = fmt.Sprintf(
-					"窗口内 %d 次长上下文交付，实测缓存 %.1f%%，累计未命中缺口 %s tokens（严重撕裂 %d 次，均首字 %s）。",
-					g.requests, ratio*100, formatTokensCN(g.cacheGapTokens), g.severeTearRequests, formatMsCN(avgTTFTMs),
+					"窗口内 %d 次长上下文交付，实测缓存 %.1f%%，累计未命中缺口 %s tokens（严重撕裂 %d 次，均首字 %s）%s。",
+					g.requests, ratio*100, formatTokensCN(g.cacheGapTokens), g.severeTearRequests, formatMsCN(avgTTFTMs), subsidySuffix,
 				)
 				item.Prescription = fmt.Sprintf("核查 %s · %s 上游是否支持并正确透传 prompt cache，检查协议转换或系统提示词是否破坏前缀命中。", provName, keyName)
 			}
@@ -1107,6 +1740,32 @@ func buildOpportunityItem(g *oppAgg, bench cachePeerBench) (OpportunityItem, boo
 		item.TradeoffNote = "收紧 gateway.retry_policy 重试次数与退避可压缩长尾等待，但在全池抖动期间可能略微抬升终端报错率，需在可用率与尾延迟间权衡。"
 		return item, true
 
+	case OpportunityKindMidstreamRetry:
+		if g.attempts < 1 {
+			return OpportunityItem{}, false
+		}
+		item.TaxType = "wait"
+		if g.triggerCode == "midstream_backup_failed" {
+			item.TriggerLabel = "流中备路失败"
+		} else {
+			item.TriggerLabel = "流中重试"
+		}
+		waitMin := float64(g.wastedWaitMs) / 60_000.0
+		score := math.Min(45.0, math.Log10(1.0+waitMin*3.0)*28.0) +
+			math.Min(35.0, math.Log10(1.0+float64(g.attempts)*2.0)*20.0) +
+			math.Min(10.0, (float64(avgWaitMs)/20_000.0)*10.0) +
+			math.Min(10.0, float64(g.affectedUsers)*1.5)
+		item.Score = clampScore(score)
+		item.Severity = scoreSeverity(item.Score)
+		item.Headline = fmt.Sprintf("%s @ %s · %s：流式输出中途断连触发%s（%d 次，均耗 %s）", g.modelRef, provName, keyName, item.TriggerLabel, g.attempts, formatMsCN(avgWaitMs))
+		item.QuantifiedBill = fmt.Sprintf(
+			"窗口内 %d 次请求在流式响应中途发生 %s %d 次，累计浪费 %s（单次最长 %s，波及 %d 名用户）。",
+			g.requests, item.TriggerLabel, g.attempts, formatWaitCN(g.wastedWaitMs), formatMsCN(g.maxWaitMs), g.affectedUsers,
+		)
+		item.Prescription = "流中重试无网关调参旋钮，建议下调该密钥权重或联系上游核查长流断连"
+		item.TradeoffNote = "流中断连发生在首字已下发后，重连会导致输出中断或体验割裂；下调高断连密钥权重可压降长流中断率，同时需留意同分组健康密钥的并发余量。"
+		return item, true
+
 	case OpportunityKindHedgeSunkCost:
 		if sunkUSD < 0.05 && g.attempts < 5 {
 			return OpportunityItem{}, false
@@ -1184,7 +1843,7 @@ func BuildOpportunityTrend(
 	var minSlot, maxSlot time.Time
 
 	for _, b := range buckets {
-		if b.Kind == OpportunityKindDeliveredCostAnchor {
+		if isNonOpportunityMetaKind(b.Kind) {
 			continue
 		}
 		if kind != "" && b.Kind != kind {

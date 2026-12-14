@@ -39,6 +39,9 @@ type Server struct {
 	waterfallMu    sync.Mutex
 	waterfallCache map[string]cachedWaterfall
 	waterfallSem   chan struct{}
+
+	stageTimingsMu    sync.Mutex
+	stageTimingsCache map[string]cachedStageTimings
 }
 
 func New(
@@ -57,9 +60,10 @@ func New(
 		auth:          newAuthenticator(cfg.Auth),
 		webFS:         webFS,
 		sourceID:       sourceID,
-		insightsCache:  make(map[string]cachedP0Insights),
-		waterfallCache: make(map[string]cachedWaterfall),
-		waterfallSem:   make(chan struct{}, 2),
+		insightsCache:     make(map[string]cachedP0Insights),
+		waterfallCache:    make(map[string]cachedWaterfall),
+		waterfallSem:      make(chan struct{}, 2),
+		stageTimingsCache: make(map[string]cachedStageTimings),
 	}
 }
 
@@ -93,6 +97,9 @@ func (s *Server) Handler(publicHandler http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/insights", s.requireAuth(s.handleInsights))
 	mux.HandleFunc("GET /api/opportunities", s.requireAuth(s.handleOpportunities))
 	mux.HandleFunc("GET /api/opportunities/trend", s.requireAuth(s.handleOpportunityTrend))
+	mux.HandleFunc("GET /api/tuning", s.requireAuth(s.handleListTuning))
+	mux.HandleFunc("POST /api/tuning", s.requireAuth(s.handleCreateTuning))
+	mux.HandleFunc("DELETE /api/tuning/{id}", s.requireAuth(s.handleDeleteTuning))
 	mux.HandleFunc("GET /api/requests/{requestId}/attempts", s.requireAuth(s.handleRequestAttempts))
 	mux.HandleFunc("GET /api/backfill", s.requireAuth(s.handleGetBackfill))
 	mux.HandleFunc("POST /api/backfill", s.requireAuth(s.handleStartBackfill))

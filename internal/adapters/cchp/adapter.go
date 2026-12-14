@@ -33,15 +33,17 @@ var (
 // Adapter reads normalized telemetry from CCHP PostgreSQL strictly through the
 // whitelisted `pulse_read.*_v1` / `traffic_v2` SECURITY DEFINER function pack.
 type Adapter struct {
-	id                       string
-	pool                     *pgxpool.Pool
-	schema                   string
-	statementTimeout         time.Duration
-	detailURLTemplate        string
-	trafficV2Disabled        atomic.Bool
-	opportunity5mUnavailable atomic.Bool
-	requestAttemptsLogged    atomic.Bool
-	oppSessionsLogged        atomic.Bool
+	id                          string
+	pool                        *pgxpool.Pool
+	schema                      string
+	statementTimeout            time.Duration
+	detailURLTemplate           string
+	trafficV2Disabled           atomic.Bool
+	opportunity5mUnavailable    atomic.Bool
+	opportunityV2DisabledUntil  atomic.Int64
+	opportunityV2FallbackLogged atomic.Bool
+	requestAttemptsLogged       atomic.Bool
+	oppSessionsLogged           atomic.Bool
 }
 
 // New constructs a CCHP PostgreSQL adapter targeting the read replica (or standalone PG).
@@ -700,14 +702,83 @@ func collectP0Insights(rows supplyRowIterator) (*domain.P0Insights, error) {
 	return ins, nil
 }
 
-// OpportunityAvailable reports whether pulse_read.opportunity_5m_v1 has not returned an undefined-function error.
+// OpportunityAvailable reports whether pulse_read.opportunity_5m_v2 / v1 has not returned an undefined-function error.
 func (a *Adapter) OpportunityAvailable() bool {
 	return !a.opportunity5mUnavailable.Load()
 }
 
-// Opportunity5m fetches 5-minute opportunity & cache-truth buckets via pulse_read.opportunity_5m_v1.
-// Gracefully returns (nil, nil) on older databases where the function has not been installed yet.
+// OpportunityV2Capable reports whether the adapter can currently attempt pulse_read.opportunity_5m_v2.
+func (a *Adapter) OpportunityV2Capable() bool {
+	return time.Now().Unix() >= a.opportunityV2DisabledUntil.Load()
+}
+
+// Opportunity5m fetches 5-minute opportunity & cache-truth buckets, trying pulse_read.opportunity_5m_v2
+// (26 columns, 10 kinds) first and seamlessly falling back to opportunity_5m_v1 (23 columns, 6 kinds)
+// when v2 is not installed or lacks EXECUTE permission (SQLSTATE 42883 / 42501).
 func (a *Adapter) Opportunity5m(ctx context.Context, w domain.Window) ([]domain.OpportunityBucket, error) {
+	return a.opportunity5mWithFallback(
+		func() ([]domain.OpportunityBucket, error) { return a.opportunity5mV2(ctx, w) },
+		func() ([]domain.OpportunityBucket, error) { return a.opportunity5mV1(ctx, w) },
+	)
+}
+
+func (a *Adapter) opportunity5mWithFallback(
+	tryV2 func() ([]domain.OpportunityBucket, error),
+	tryV1 func() ([]domain.OpportunityBucket, error),
+) ([]domain.OpportunityBucket, error) {
+	if time.Now().Unix() >= a.opportunityV2DisabledUntil.Load() {
+		out, err := tryV2()
+		if err == nil {
+			a.opportunity5mUnavailable.Store(false)
+			a.opportunityV2DisabledUntil.Store(0)
+			return out, nil
+		}
+		if !isUndefinedFunctionErr(err) {
+			return nil, err
+		}
+		a.opportunityV2DisabledUntil.Store(time.Now().Add(5 * time.Minute).Unix())
+		if !a.opportunityV2FallbackLogged.Swap(true) {
+			slog.Info("cchp pulse_read.opportunity_5m_v2 unavailable; falling back to opportunity_5m_v1", "source_id", a.id)
+		}
+	}
+	return tryV1()
+}
+
+func (a *Adapter) opportunity5mV2(ctx context.Context, w domain.Window) ([]domain.OpportunityBucket, error) {
+	q := fmt.Sprintf(`
+		SELECT
+			bucket_at, kind, model_ref, provider_ref, provider_name,
+			key_ref, key_name, trigger_code,
+			requests, attempts, affected_users, failover_requests, severe_tear_requests,
+			wasted_wait_ms, max_wait_ms, sum_ttft_ms,
+			theoretical_cache_tokens, actual_cache_tokens, cache_gap_tokens, failover_gap_tokens,
+			sunk_cost_units::text, platform_cost_units::text, delivered_cost_units::text,
+			user_billed_cache_tokens, guarantee_applied_requests, user_paid_cost_units::text
+		FROM %s.opportunity_5m_v2($1, $2)
+	`, a.schema)
+
+	var out []domain.OpportunityBucket
+	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, q, w.From.UTC(), w.To.UTC())
+		if err != nil {
+			return fmt.Errorf("query opportunity_5m_v2: %w", err)
+		}
+		defer rows.Close()
+
+		parsed, err := collectOpportunityBucketsV2(a.id, rows)
+		if err != nil {
+			return err
+		}
+		out = parsed
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (a *Adapter) opportunity5mV1(ctx context.Context, w domain.Window) ([]domain.OpportunityBucket, error) {
 	q := fmt.Sprintf(`
 		SELECT
 			bucket_at, kind, model_ref, provider_ref, provider_name,
@@ -744,6 +815,70 @@ func (a *Adapter) Opportunity5m(ctx context.Context, w domain.Window) ([]domain.
 		return nil, err
 	}
 	a.opportunity5mUnavailable.Store(false)
+	return out, nil
+}
+
+func collectOpportunityBucketsV2(sourceID string, rows supplyRowIterator) ([]domain.OpportunityBucket, error) {
+	out := make([]domain.OpportunityBucket, 0)
+	for rows.Next() {
+		var bucketAt time.Time
+		var kind, modelRef, provRef, provName, keyRef, keyName, triggerCode sql.NullString
+		var reqs, attempts, users, failoverReqs, severeTear sql.NullInt64
+		var wastedMs, maxWaitMs, sumTTFTMs sql.NullInt64
+		var theoCache, actualCache, cacheGap, failoverGap sql.NullInt64
+		var sunkU, platU, delivU sql.NullString
+		var userBilledCache, guaranteeReqs sql.NullInt64
+		var userPaidU sql.NullString
+
+		if err := rows.Scan(
+			&bucketAt, &kind, &modelRef, &provRef, &provName,
+			&keyRef, &keyName, &triggerCode,
+			&reqs, &attempts, &users, &failoverReqs, &severeTear,
+			&wastedMs, &maxWaitMs, &sumTTFTMs,
+			&theoCache, &actualCache, &cacheGap, &failoverGap,
+			&sunkU, &platU, &delivU,
+			&userBilledCache, &guaranteeReqs, &userPaidU,
+		); err != nil {
+			return nil, fmt.Errorf("scan opportunity_5m_v2: %w", err)
+		}
+		sunkUnits, _ := domain.ParseUnits(nullStringVal(sunkU))
+		platUnits, _ := domain.ParseUnits(nullStringVal(platU))
+		delivUnits, _ := domain.ParseUnits(nullStringVal(delivU))
+		userPaidUnits, _ := domain.ParseUnits(nullStringVal(userPaidU))
+
+		out = append(out, domain.OpportunityBucket{
+			SourceID:                 sourceID,
+			BucketAt:                 bucketAt.UTC(),
+			Kind:                     nullStringVal(kind),
+			ModelRef:                 nullStringVal(modelRef),
+			ProviderRef:              nullStringVal(provRef),
+			ProviderName:             nullStringVal(provName),
+			KeyRef:                   nullStringVal(keyRef),
+			KeyName:                  nullStringVal(keyName),
+			TriggerCode:              nullStringVal(triggerCode),
+			Requests:                 reqs.Int64,
+			Attempts:                 attempts.Int64,
+			AffectedUsers:            users.Int64,
+			FailoverRequests:         failoverReqs.Int64,
+			SevereTearRequests:       severeTear.Int64,
+			WastedWaitMs:             wastedMs.Int64,
+			MaxWaitMs:                maxWaitMs.Int64,
+			SumTTFTMs:                sumTTFTMs.Int64,
+			TheoreticalCacheTokens:   theoCache.Int64,
+			ActualCacheTokens:        actualCache.Int64,
+			CacheGapTokens:           cacheGap.Int64,
+			FailoverGapTokens:        failoverGap.Int64,
+			SunkCostUnits:            sunkUnits,
+			PlatformCostUnits:        platUnits,
+			DeliveredCostUnits:       delivUnits,
+			UserBilledCacheTokens:    userBilledCache.Int64,
+			GuaranteeAppliedRequests: guaranteeReqs.Int64,
+			UserPaidCostUnits:        userPaidUnits,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -973,12 +1108,18 @@ func (a *Adapter) SampleOpportunitySessions(ctx context.Context, w domain.Window
 		FROM %s.sample_opportunity_sessions_v1($1, $2, $3, $4, $5, $6, $7, $8)
 	`, a.schema)
 
+	queryKind := strings.TrimSpace(kind)
+	if queryKind == domain.OpportunityKindMidstreamRetry {
+		// sample_opportunity_sessions_v1 (Function 11) validates the original 5 kinds only;
+		// broaden kind while keeping model/provider/key filters intact so drilldown still works.
+		queryKind = ""
+	}
 	var out []domain.SessionSample
 	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(
 			ctx, q,
 			w.From.UTC(), w.To.UTC(),
-			strings.TrimSpace(kind), strings.TrimSpace(model),
+			queryKind, strings.TrimSpace(model),
 			strings.TrimSpace(provider), strings.TrimSpace(key),
 			strings.TrimSpace(sortBy), limit,
 		)

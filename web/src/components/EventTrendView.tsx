@@ -16,6 +16,7 @@ import type {
   PeerProviderSummary,
   Phenomenon,
   ProviderHealthRow,
+  TuningCheckpointView,
 } from '../types/api';
 import {
   buildGroupNotice,
@@ -73,6 +74,7 @@ interface EventTrendViewProps {
   onBack: () => void;
   onSwitchIssue: (issue: Phenomenon) => void;
   onSwitchOpportunity?: (item: OpportunityItem) => void;
+  onTuningCreated?: (cp: TuningCheckpointView) => void;
   onPivotProvider: (providerRef: string, providerName: string, metric?: KlineMetric) => void;
   onPivotModel: (row: ModelHealthRow, preferredMetric?: KlineMetric) => void;
   onPivotModelByRef: (modelRef: string, preferredMetric?: KlineMetric) => void;
@@ -116,6 +118,7 @@ export function EventTrendView(props: EventTrendViewProps) {
         refreshTick={props.refreshTick}
         onBack={props.onBack}
         onSwitchOpportunity={props.onSwitchOpportunity ?? (() => undefined)}
+        onTuningCreated={props.onTuningCreated}
         onNotify={props.onNotify}
       />
     );

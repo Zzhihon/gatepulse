@@ -13,11 +13,15 @@ import type {
   OverviewResponse,
   Phenomenon,
   ProviderHealthRow,
+  TuningCheckpointView,
+  TuningListResponse,
+  TuningWindow,
 } from '../types/api';
 import { HealthStrip } from '../components/HealthStrip';
 import { RecoverableLedgerBar } from '../components/RecoverableLedgerBar';
 import {
   HotIssueSurface,
+  type OppCompanionView,
   type OppSubFilter,
   type SurfaceTab,
 } from '../components/HotIssueSurface';
@@ -61,9 +65,17 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
   const [oppError, setOppError] = useState('');
   const [oppReloadNonce, setOppReloadNonce] = useState(0);
 
-  // Unified HotIssueSurface tab & opportunity sub-filter
+  // Unified HotIssueSurface tab, companion view & opportunity sub-filter
   const [surfaceTab, setSurfaceTab] = useState<SurfaceTab>('focus');
   const [oppSubFilter, setOppSubFilter] = useState<OppSubFilter>('all');
+  const [oppView, setOppView] = useState<OppCompanionView>('ranking');
+
+  // Tuning checkpoints & before/after verification state
+  const [tuningWindow, setTuningWindow] = useState<TuningWindow>('24h');
+  const [tuningCache, setTuningCache] = useState<Partial<Record<TuningWindow, TuningListResponse>>>({});
+  const [tuningLoading, setTuningLoading] = useState<boolean>(false);
+  const [tuningError, setTuningError] = useState<string>('');
+  const [tuningReloadNonce, setTuningReloadNonce] = useState<number>(0);
 
   // Level 2 & Level 3 progressive disclosure state
   const [trendTarget, setTrendTarget] = useState<TrendTarget | null>(null);
@@ -170,6 +182,87 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
     () => (oppSupported ? oppData?.cache_matrix ?? [] : []),
     [oppData, oppSupported],
   );
+  const clientProtocols = useMemo(
+    () => (oppSupported ? oppData?.client_protocols ?? [] : []),
+    [oppData, oppSupported],
+  );
+  const failoverPairs = useMemo(
+    () => (oppSupported ? oppData?.failover_pairs ?? [] : []),
+    [oppData, oppSupported],
+  );
+  const providerCrossModel = useMemo(
+    () => (oppSupported ? oppData?.provider_cross_model ?? [] : []),
+    [oppData, oppSupported],
+  );
+  const stageTimings = oppSupported ? oppData?.stage_timings : undefined;
+
+  // Fetch tuning checkpoints for before/after impact verification
+  useEffect(() => {
+    let cancelled = false;
+    setTuningLoading(true);
+    setTuningError('');
+
+    api
+      .listTuning(tuningWindow)
+      .then((res) => {
+        if (cancelled) return;
+        setTuningCache((prev) => ({ ...prev, [tuningWindow]: res }));
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setTuningError(err instanceof Error ? err.message : '加载调优验效记录失败');
+      })
+      .finally(() => {
+        if (!cancelled) setTuningLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [tuningWindow, refreshTick, tuningReloadNonce]);
+
+  const tuningData = tuningCache[tuningWindow] ?? null;
+
+  const handleTuningCreated = useCallback((cp: TuningCheckpointView) => {
+    setTuningCache((prev) => {
+      const next = { ...prev };
+      for (const win of ['24h', '7d'] as TuningWindow[]) {
+        const cur = next[win];
+        if (cur) {
+          next[win] = {
+            ...cur,
+            items: [cp, ...cur.items.filter((x) => x.id !== cp.id)],
+          };
+        }
+      }
+      return next;
+    });
+    setTuningReloadNonce((n) => n + 1);
+  }, []);
+
+  const handleDeleteTuning = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteTuning(id);
+        setTuningCache((prev) => {
+          const next = { ...prev };
+          for (const win of ['24h', '7d'] as TuningWindow[]) {
+            const cur = next[win];
+            if (cur) {
+              next[win] = { ...cur, items: cur.items.filter((x) => x.id !== id) };
+            }
+          }
+          return next;
+        });
+        flash('已删除该条调优验效记录');
+        setTuningReloadNonce((n) => n + 1);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        flash(`删除失败：${msg}`);
+      }
+    },
+    [flash],
+  );
 
   // Unified ranked active issues (prefer backend ranked_issues, deduplicated fallback if legacy)
   const rankedIssues: Phenomenon[] = useMemo(() => {
@@ -223,6 +316,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
 
   const handleSelectLedgerTax = (tax: OpportunityTaxType) => {
     setSurfaceTab('opportunities');
+    setOppView('ranking');
     setOppSubFilter(tax);
     const el = document.getElementById('hot-issue-surface');
     if (el) {
@@ -510,12 +604,25 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
                   resolvedIssues={data.resolved_feed ?? []}
                   opportunities={oppItems}
                   cacheMatrix={cacheMatrix}
+                  clientProtocols={clientProtocols}
+                  failoverPairs={failoverPairs}
+                  providerCrossModel={providerCrossModel}
+                  stageTimings={stageTimings}
                   opportunitiesSupported={oppSupported}
                   opportunityWindow={oppWindow}
                   activeTab={surfaceTab}
                   oppSubFilter={oppSubFilter}
+                  oppView={oppView}
+                  tuningData={tuningData}
+                  tuningWindow={tuningWindow}
+                  tuningLoading={tuningLoading}
+                  tuningError={tuningError}
                   onTabChange={setSurfaceTab}
                   onOppSubFilterChange={setOppSubFilter}
+                  onOppViewChange={setOppView}
+                  onTuningWindowChange={setTuningWindow}
+                  onDeleteTuning={handleDeleteTuning}
+                  onRetryTuning={() => setTuningReloadNonce((n) => n + 1)}
                   onSelectIssue={openIssueTrend}
                   onSelectOpportunity={openOpportunityTrend}
                   onOpenPlatformTrend={() => openPlatformTrend('failure')}
@@ -561,6 +668,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
             onBack={closeTrend}
             onSwitchIssue={openIssueTrend}
             onSwitchOpportunity={openOpportunityTrend}
+            onTuningCreated={handleTuningCreated}
             onPivotProvider={openProviderByRef}
             onPivotModel={openModelTrend}
             onPivotModelByRef={openModelByRef}

@@ -1,4 +1,5 @@
 import type {
+  CreateTuningPayload,
   ExplanationResponse,
   InsightsWindow,
   KlineMetric,
@@ -15,6 +16,9 @@ import type {
   SessionMode,
   SessionSort,
   SessionsResponse,
+  TuningCheckpointView,
+  TuningListResponse,
+  TuningWindow,
 } from '../types/api';
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -127,4 +131,20 @@ export const api = {
       `/api/requests/${encodeURIComponent(requestId)}/attempts${suffix ? `?${suffix}` : ''}`,
     );
   },
+
+  listTuning: (window: TuningWindow = '24h') => {
+    const qs = new URLSearchParams({ window });
+    return apiFetch<TuningListResponse>(`/api/tuning?${qs.toString()}`);
+  },
+
+  createTuning: (payload: CreateTuningPayload) =>
+    apiFetch<TuningCheckpointView>('/api/tuning', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTuning: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/tuning/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 };

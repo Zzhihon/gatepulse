@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -12,6 +13,12 @@ import (
 
 	"github.com/Zzhihon/gatepulse/internal/config"
 	"github.com/Zzhihon/gatepulse/internal/domain"
+	"github.com/Zzhihon/gatepulse/internal/ports"
+)
+
+var (
+	_ ports.MetricsAdapter      = (*Adapter)(nil)
+	_ ports.StageTimingsAdapter = (*Adapter)(nil)
 )
 
 // Adapter queries optional VictoriaMetrics / Prometheus metrics for supplementary evidence
@@ -88,9 +95,118 @@ type promResponse struct {
 	Status string `json:"status"`
 	Data   struct {
 		Result []struct {
-			Value []any `json:"value"`
+			Metric map[string]string `json:"metric"`
+			Value  []any             `json:"value"`
 		} `json:"result"`
 	} `json:"data"`
+}
+
+// StageTimings queries optional VictoriaMetrics/Prometheus stage duration histograms
+// (`cchp_gateway_stage_duration_seconds_bucket`) to separate client upload (`body_read`),
+// gateway internal overhead (`auth`/`parse`/`plan`/`queue_prepare`/`pre_upstream`), and
+// upstream/prior-attempt latency (`prior_attempts`/`first_byte_relay`).
+// Returns Available=false cleanly on error or missing series.
+func (a *Adapter) StageTimings(ctx context.Context, window string) (domain.StageTimingsBreakdown, error) {
+	win := normalizePromRangeWindow(window)
+	empty := domain.StageTimingsBreakdown{
+		Available: false,
+		Window:    win,
+		Stages:    []domain.StageTimingEntry{},
+	}
+	if a == nil || a.baseURL == "" {
+		return empty, nil
+	}
+
+	p50Expr := fmt.Sprintf(`histogram_quantile(0.50, sum by (le, stage) (rate(cchp_gateway_stage_duration_seconds_bucket[%s])))`, win)
+	p95Expr := fmt.Sprintf(`histogram_quantile(0.95, sum by (le, stage) (rate(cchp_gateway_stage_duration_seconds_bucket[%s])))`, win)
+
+	p50Map, err50 := a.queryStageVector(ctx, p50Expr)
+	if err50 != nil {
+		return empty, nil
+	}
+	p95Map, err95 := a.queryStageVector(ctx, p95Expr)
+	if err95 != nil {
+		return empty, nil
+	}
+
+	specs := domain.KnownStageTimingSpecs()
+	stages := make([]domain.StageTimingEntry, 0, len(specs))
+	for _, spec := range specs {
+		v50, ok50 := p50Map[spec.Stage]
+		v95, ok95 := p95Map[spec.Stage]
+		if !ok50 && !ok95 {
+			continue
+		}
+		p50Ms := math.Round(math.Max(0, v50*1000.0)*10.0) / 10.0
+		p95Ms := math.Round(math.Max(0, v95*1000.0)*10.0) / 10.0
+		if p95Ms < p50Ms && ok50 && ok95 {
+			p95Ms = p50Ms
+		}
+		stages = append(stages, domain.StageTimingEntry{
+			Stage: spec.Stage,
+			Label: spec.Label,
+			Group: spec.Group,
+			P50Ms: p50Ms,
+			P95Ms: p95Ms,
+		})
+	}
+	if len(stages) == 0 {
+		return empty, nil
+	}
+	return domain.StageTimingsBreakdown{
+		Available: true,
+		Window:    win,
+		Stages:    stages,
+	}, nil
+}
+
+func normalizePromRangeWindow(window string) string {
+	switch strings.TrimSpace(window) {
+	case "1h", "6h", "24h", "7d":
+		return strings.TrimSpace(window)
+	default:
+		return "1h"
+	}
+}
+
+func (a *Adapter) queryStageVector(ctx context.Context, expr string) (map[string]float64, error) {
+	u := fmt.Sprintf("%s/api/v1/query?query=%s", a.baseURL, url.QueryEscape(expr))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("prometheus http %d", resp.StatusCode)
+	}
+	var pr promResponse
+	if err := json.NewDecoder(resp.Body).Decode(&pr); err != nil {
+		return nil, err
+	}
+	if pr.Status != "success" {
+		return nil, fmt.Errorf("prometheus status %q", pr.Status)
+	}
+	out := make(map[string]float64, len(pr.Data.Result))
+	for _, r := range pr.Data.Result {
+		stage := strings.TrimSpace(r.Metric["stage"])
+		if stage == "" || len(r.Value) < 2 {
+			continue
+		}
+		valStr, ok := r.Value[1].(string)
+		if !ok {
+			continue
+		}
+		v, err := strconv.ParseFloat(valStr, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			continue
+		}
+		out[stage] = v
+	}
+	return out, nil
 }
 
 func (a *Adapter) queryScalar(ctx context.Context, expr string) (float64, error) {

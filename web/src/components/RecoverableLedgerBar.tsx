@@ -52,11 +52,15 @@ export function RecoverableLedgerBar({
     waitMs >= 3_600_000 ? 'crit' : waitMs >= 300_000 ? 'warn' : 'ok';
 
   const lowKeys = summary?.low_cache_keys_count ?? 0;
+  const marginInverted = summary?.margin_inverted_keys_count ?? 0;
+  const subsidyUsd = summary?.total_cache_subsidy_usd ?? 0;
+  const hasSubsidyMetric = typeof summary?.total_cache_subsidy_usd === 'number';
+  const midstreamRetryCount = summary?.midstream_retry_count ?? 0;
   const cacheGap = summary?.cache_gap_tokens ?? 0;
   const cacheStatus: 'crit' | 'warn' | 'ok' =
-    lowKeys >= 2 || cacheGap >= 100_000_000
+    marginInverted > 0 || lowKeys >= 2 || cacheGap >= 100_000_000
       ? 'crit'
-      : lowKeys >= 1 || cacheGap >= 10_000_000
+      : lowKeys >= 1 || cacheGap >= 10_000_000 || subsidyUsd >= 5
         ? 'warn'
         : 'ok';
 
@@ -159,6 +163,11 @@ export function RecoverableLedgerBar({
               <span className="ledger-breakdown-chip" title={`400/404 乒乓重试 ${summary.pingpong_4xx_attempts} 次`}>
                 4xx 乒乓 {formatWaitDuration(summary.pingpong_4xx_wait_ms)}
               </span>
+              {midstreamRetryCount > 0 && (
+                <span className="ledger-breakdown-chip is-warn" title="流式响应中途断连触发的备路重试次数">
+                  流中重试 {midstreamRetryCount.toLocaleString()} 次
+                </span>
+              )}
             </div>
           </button>
 
@@ -176,9 +185,19 @@ export function RecoverableLedgerBar({
                 </span>
                 低缓与失缓缺口
               </span>
-              <span className={`badge badge-${lowKeys > 0 ? 'warn' : 'ok'} mono ledger-pill`}>
-                {lowKeys > 0 ? `${lowKeys} 把偏低密钥` : '各密钥缓存均衡'}
-              </span>
+              <div className="ledger-pill-group">
+                {marginInverted > 0 && (
+                  <span
+                    className="badge badge-crit mono ledger-pill-compact"
+                    title="缓存保底补贴高于用户实付或占比超过 50% 的毛利倒挂密钥数"
+                  >
+                    {marginInverted} 把毛利倒挂
+                  </span>
+                )}
+                <span className={`badge badge-${lowKeys > 0 ? 'warn' : 'ok'} mono ledger-pill-compact`}>
+                  {lowKeys > 0 ? `${lowKeys} 把偏低密钥` : '各密钥均衡'}
+                </span>
+              </div>
             </div>
 
             <div className="ledger-card-mid">
@@ -192,6 +211,14 @@ export function RecoverableLedgerBar({
             </div>
 
             <div className="ledger-card-foot mono">
+              {hasSubsidyMetric && (
+                <span
+                  className={`ledger-breakdown-chip ${marginInverted > 0 ? 'is-crit' : subsidyUsd > 0 ? 'is-warn' : ''}`}
+                  title="缓存保底策略产生的平台补贴支出"
+                >
+                  保底补贴 {formatUSD(subsidyUsd)}
+                </span>
+              )}
               <span className="ledger-breakdown-chip">
                 严重撕裂 {summary.severe_tear_requests.toLocaleString()} 次
               </span>

@@ -250,6 +250,12 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("GATEPULSE_GATEWAY_DETAIL_URL_TEMPLATE"); v != "" {
 		cfg.Gateway.DetailURLTemplate = v
 	}
+	if v := os.Getenv("GATEPULSE_METRICS_ENABLED"); v != "" {
+		cfg.Metrics.Enabled = strings.EqualFold(v, "true") || v == "1"
+	}
+	if v := os.Getenv("GATEPULSE_METRICS_URL"); v != "" {
+		cfg.Metrics.URL = v
+	}
 	if v := os.Getenv("GATEPULSE_ADMIN_USERNAME"); v != "" {
 		cfg.Auth.AdminUsername = v
 	}

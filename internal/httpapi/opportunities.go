@@ -14,10 +14,16 @@ const (
 	waterfallCacheMaxEntries = 256
 	waterfallMaxLookback     = 35 * 24 * time.Hour
 	waterfallMaxFutureSkew   = 5 * time.Minute
+	stageTimingsCacheTTL     = 60 * time.Second
 )
 
 type cachedWaterfall struct {
 	resp      domain.RequestWaterfallResponse
+	expiresAt time.Time
+}
+
+type cachedStageTimings struct {
+	resp      domain.StageTimingsBreakdown
 	expiresAt time.Time
 }
 
@@ -28,6 +34,7 @@ func isValidOpportunityKind(kind string) bool {
 		domain.OpportunityKindTimeoutSwitch,
 		domain.OpportunityKindRejectedPingpong,
 		domain.OpportunityKindSerialRetryWait,
+		domain.OpportunityKindMidstreamRetry,
 		domain.OpportunityKindHedgeSunkCost:
 		return true
 	default:
@@ -88,8 +95,48 @@ func (s *Server) handleOpportunities(w http.ResponseWriter, r *http.Request, _ s
 	for i := range resp.CacheMatrix {
 		resp.CacheMatrix[i].Keys = nonNilSlice(resp.CacheMatrix[i].Keys)
 	}
+	resp.ClientProtocols = nonNilSlice(resp.ClientProtocols)
+	resp.FailoverPairs = nonNilSlice(resp.FailoverPairs)
+	resp.ProviderCrossModel = nonNilSlice(resp.ProviderCrossModel)
+	resp.StageTimings = s.getStageTimings(ctx, winParam, now)
+	resp.StageTimings.Stages = nonNilSlice(resp.StageTimings.Stages)
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) getStageTimings(ctx context.Context, window string, now time.Time) domain.StageTimingsBreakdown {
+	s.stageTimingsMu.Lock()
+	if s.stageTimingsCache != nil {
+		if entry, ok := s.stageTimingsCache[window]; ok && now.Before(entry.expiresAt) {
+			cached := entry.resp
+			s.stageTimingsMu.Unlock()
+			return cached
+		}
+	}
+	s.stageTimingsMu.Unlock()
+
+	res := domain.StageTimingsBreakdown{
+		Available: false,
+		Window:    window,
+		Stages:    []domain.StageTimingEntry{},
+	}
+	if s.runner != nil {
+		res = s.runner.StageTimings(ctx, window)
+	}
+	if res.Stages == nil {
+		res.Stages = []domain.StageTimingEntry{}
+	}
+
+	s.stageTimingsMu.Lock()
+	if s.stageTimingsCache == nil {
+		s.stageTimingsCache = make(map[string]cachedStageTimings)
+	}
+	s.stageTimingsCache[window] = cachedStageTimings{
+		resp:      res,
+		expiresAt: time.Now().UTC().Add(stageTimingsCacheTTL),
+	}
+	s.stageTimingsMu.Unlock()
+	return res
 }
 
 // handleOpportunityTrend serves GET /api/opportunities/trend?kind=...&model=...&provider=...&key=...&trigger=...&range=6h|24h|7d
@@ -296,7 +343,21 @@ func (s *Server) enrichOpportunityBuckets(ctx context.Context, buckets []domain.
 		}
 	}
 	for i := range buckets {
-		if buckets[i].Kind == domain.OpportunityKindDeliveredCostAnchor {
+		switch buckets[i].Kind {
+		case domain.OpportunityKindDeliveredCostAnchor,
+			domain.OpportunityKindClientProtocol,
+			domain.OpportunityKindVIP5m:
+			continue
+		case domain.OpportunityKindFailoverPair:
+			if parts := strings.SplitN(buckets[i].ProviderRef, "->", 2); len(parts) == 2 {
+				fromRef, toRef := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+				fromName := resolveProviderName(fromRef, provNames)
+				toName := resolveProviderName(toRef, provNames)
+				if buckets[i].ProviderName == "" || buckets[i].ProviderName == buckets[i].ProviderRef ||
+					strings.Contains(buckets[i].ProviderName, fromRef) || strings.Contains(buckets[i].ProviderName, toRef) {
+					buckets[i].ProviderName = fromName + " → " + toName
+				}
+			}
 			continue
 		}
 		if buckets[i].ProviderRef != "" && (buckets[i].ProviderName == "" || buckets[i].ProviderName == buckets[i].ProviderRef) {

@@ -37,6 +37,7 @@ gateway:
   detail_url_template: ""
 
 # Optional enhancement for deployments with VictoriaMetrics / Prometheus
+# (provides proxy/direct evidence plus gateway stage timing quantiles: body_read vs gateway vs prior_attempts)
 metrics:
   enabled: false
   type: victoriametrics

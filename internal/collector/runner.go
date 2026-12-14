@@ -107,6 +107,26 @@ func (r *Runner) SeedDefaults(ctx context.Context) error {
 		})
 	}
 	r.warmupOpportunities24h(ctx, 0)
+	if cps, err := r.store.ListTuningCheckpoints(ctx, r.gateway.ID(), 1); err == nil && len(cps) == 0 {
+		appliedAt := time.Now().UTC().Add(-6 * time.Hour).Truncate(5 * time.Minute)
+		_ = r.store.CreateTuningCheckpoint(ctx, domain.TuningCheckpoint{
+			ID:              "tune_demo_mdkj404",
+			SourceID:        r.gateway.ID(),
+			CreatedAt:       appliedAt,
+			AppliedAt:       appliedAt,
+			Actor:           "demo-ops",
+			ScopeKind:       domain.TuningScopeKeyModel,
+			OpportunityKind: domain.OpportunityKindRejectedPingpong,
+			ModelRef:        "gpt-5.4",
+			ProviderRef:     "prov-mdkj",
+			ProviderName:    "mdkj",
+			KeyRef:          "key-mdkj-promo",
+			KeyName:         "ChatGPT【不降智特惠】",
+			TriggerCode:     "404_RESOURCE_NOT_FOUND",
+			ActionLabel:     "移除无效模型映射",
+			Note:            "已从特惠通道摘除不支持的 gpt-5.4 映射，自动对比前后 404 串行乒乓空等变化",
+		})
+	}
 	return nil
 }
 
@@ -202,6 +222,44 @@ type opportunityAvailability interface {
 	OpportunityAvailable() bool
 }
 
+type opportunityV2Capability interface {
+	OpportunityV2Capable() bool
+}
+
+// StageTimings queries optional gateway stage duration histograms (body_read vs gateway internal
+// overhead vs prior_attempts) from the configured MetricsAdapter (or GatewayAdapter in demo mode).
+func (r *Runner) StageTimings(ctx context.Context, window string) domain.StageTimingsBreakdown {
+	empty := domain.StageTimingsBreakdown{
+		Available: false,
+		Window:    window,
+		Stages:    []domain.StageTimingEntry{},
+	}
+	if r == nil {
+		return empty
+	}
+	if r.metrics != nil {
+		if st, ok := r.metrics.(ports.StageTimingsAdapter); ok {
+			if res, err := st.StageTimings(ctx, window); err == nil && res.Available {
+				if res.Stages == nil {
+					res.Stages = []domain.StageTimingEntry{}
+				}
+				return res
+			}
+		}
+	}
+	if r.gateway != nil {
+		if st, ok := r.gateway.(ports.StageTimingsAdapter); ok {
+			if res, err := st.StageTimings(ctx, window); err == nil && res.Available {
+				if res.Stages == nil {
+					res.Stages = []domain.StageTimingEntry{}
+				}
+				return res
+			}
+		}
+	}
+	return empty
+}
+
 // SupportsOpportunities reports whether the configured gateway adapter supports
 // opportunity & cache-truth 5m buckets.
 func (r *Runner) SupportsOpportunities() bool {
@@ -266,8 +324,9 @@ func (r *Runner) SampleOpportunitySessions(
 }
 
 // warmupOpportunities24h gently seeds trailing 24h of opportunity_5m buckets in 48 x 30m chunks
-// (each chunk stays ~150ms on production PG, well under the 2s statement_timeout) whenever
-// the local store currently holds fewer than 20h (< 240 distinct 5m slots) of data.
+// (each chunk stays <300ms on production PG, well under the 2s statement_timeout) whenever
+// the local store currently holds fewer than 20h (< 240 distinct 5m slots) of data, OR when
+// upgrading an existing 24h v1 store to v2 (lacking client_protocol / vip_5m rows).
 func (r *Runner) warmupOpportunities24h(ctx context.Context, chunkSpacing time.Duration) {
 	if r == nil || r.gateway == nil || r.store == nil {
 		return
@@ -285,14 +344,26 @@ func (r *Runner) warmupOpportunities24h(ctx context.Context, chunkSpacing time.D
 	start := end.Add(-24 * time.Hour)
 	srcID := r.gateway.ID()
 
+	v2UpgradeMode := false
 	existing, err := r.store.ListOpportunityBuckets5m(ctx, srcID, start, end.Add(5*time.Minute))
 	if err == nil {
 		slots := make(map[int64]struct{})
+		hasV2Kinds := false
 		for _, b := range existing {
 			slots[b.BucketAt.UTC().Truncate(5*time.Minute).Unix()] = struct{}{}
+			if b.Kind == domain.OpportunityKindClientProtocol || b.Kind == domain.OpportunityKindVIP5m {
+				hasV2Kinds = true
+			}
 		}
 		if len(slots) >= 240 { // >= 20h of 5m buckets already present
-			return
+			if hasV2Kinds {
+				return
+			}
+			v2Cap, ok := r.gateway.(opportunityV2Capability)
+			if !ok || !v2Cap.OpportunityV2Capable() {
+				return
+			}
+			v2UpgradeMode = true
 		}
 	}
 
@@ -312,14 +383,24 @@ func (r *Runner) warmupOpportunities24h(ctx context.Context, chunkSpacing time.D
 		buckets, err := oppAdapter.Opportunity5m(ctx, domain.Window{From: chFrom, To: chTo})
 		if err != nil {
 			r.logger.Warn("opportunity 24h warmup chunk failed", "from", chFrom, "to", chTo, "err", err)
+			if v2UpgradeMode && i == 0 {
+				return
+			}
 		} else if buckets == nil {
 			// Undefined function on older DB: stop warmup quietly without spamming errors.
 			return
-		} else if len(buckets) > 0 {
-			if upErr := r.store.UpsertOpportunityBuckets5m(ctx, buckets); upErr != nil {
-				r.logger.Warn("opportunity 24h warmup store upsert failed", "from", chFrom, "to", chTo, "err", upErr)
-			} else {
-				totalRows += len(buckets)
+		} else {
+			if len(buckets) > 0 {
+				if upErr := r.store.UpsertOpportunityBuckets5m(ctx, buckets); upErr != nil {
+					r.logger.Warn("opportunity 24h warmup store upsert failed", "from", chFrom, "to", chTo, "err", upErr)
+				} else {
+					totalRows += len(buckets)
+				}
+			}
+			if v2UpgradeMode && i == 0 && !containsOpportunityV2Kinds(buckets) {
+				// Probe chunk returned only v1 kinds (DB has not installed opportunity_5m_v2 yet):
+				// stop after 1 probe to avoid 47 redundant v1 queries.
+				return
 			}
 		}
 
@@ -332,9 +413,22 @@ func (r *Runner) warmupOpportunities24h(ctx context.Context, chunkSpacing time.D
 		}
 	}
 	if totalRows > 0 {
-		r.logger.Info("opportunity 24h warmup completed", "source_id", srcID, "rows", totalRows)
+		r.logger.Info("opportunity 24h warmup completed", "source_id", srcID, "rows", totalRows, "v2_upgrade", v2UpgradeMode)
 		r.broadcast("tick")
 	}
+}
+
+func containsOpportunityV2Kinds(buckets []domain.OpportunityBucket) bool {
+	for _, b := range buckets {
+		switch b.Kind {
+		case domain.OpportunityKindClientProtocol,
+			domain.OpportunityKindVIP5m,
+			domain.OpportunityKindFailoverPair,
+			domain.OpportunityKindMidstreamRetry:
+			return true
+		}
+	}
+	return false
 }
 
 // Run starts the blocking polling loop until ctx is cancelled.
