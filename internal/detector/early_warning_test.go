@@ -428,3 +428,62 @@ func TestGPTMeltdown20261215Replay(t *testing.T) {
 	}
 	_ = fmt.Sprintf("verified %s", curFam.ID)
 }
+
+func TestNoFalseAlarmOnZeroFailureLowTrafficOrBackupPausedKey(t *testing.T) {
+	now := time.Date(2026, 12, 15, 13, 13, 0, 0, time.UTC)
+	pausedAt := now.Add(-1 * time.Hour)
+	histSteady50s := []int64{0, 0, 0, 0, 0, 0, 0, 20, 75, 5} // steady ~50s thinking latency
+
+	supply := &domain.SupplySnapshot{
+		SourceID: "cchp-prod", CollectedAt: now,
+		Keys: []domain.SupplyKeyState{
+			// Provider 1: 1 healthy active key + 1 paused backup key
+			{ProviderRef: "prov-a", ProviderName: "A", ProviderEnabled: true, KeyRef: "ka-1", Status: "active"},
+			{ProviderRef: "prov-a", ProviderName: "A", ProviderEnabled: true, KeyRef: "ka-2", Status: "active", UpstreamBalancePausedAt: &pausedAt},
+			// Provider 2: 1 healthy active key + 1 disabled suppressed key
+			{ProviderRef: "prov-b", ProviderName: "B", ProviderEnabled: true, KeyRef: "kb-1", Status: "active"},
+			{ProviderRef: "prov-b", ProviderName: "B", ProviderEnabled: true, KeyRef: "kb-2", Status: "disabled", ActiveSuppressionReason: "quota_exhausted"},
+		},
+	}
+
+	var reqs []domain.TrafficBucket
+	var atts []domain.TrafficBucket
+	// 25m baseline with steady 50s thinking latency
+	for m := 30; m >= 6; m-- {
+		ts := now.Add(-time.Duration(m) * time.Minute)
+		reqs = append(reqs,
+			domain.TrafficBucket{SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainRequestModel, ModelRef: "gemini-3.1-pro", Eligible: 10, Succeeded: 10, TTFTHistogram: histSteady50s, LatencyHistogram: histSteady50s},
+			domain.TrafficBucket{SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainRequestModel, ModelRef: "claude-opus-4-6", Eligible: 10, Succeeded: 10, TTFTHistogram: histSteady50s, LatencyHistogram: histSteady50s},
+		)
+	}
+	// Current 5m: Gemini 8 reqs 0 failures, Claude 30 reqs 0 failures (steady 50s latency)
+	reqs = append(reqs,
+		domain.TrafficBucket{SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainRequestModel, ModelRef: "gemini-3.1-pro", Eligible: 8, Succeeded: 8, Failed: 0, TTFTHistogram: histSteady50s, LatencyHistogram: histSteady50s},
+		domain.TrafficBucket{SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainRequestModel, ModelRef: "claude-opus-4-6", Eligible: 30, Succeeded: 30, Failed: 0, TTFTHistogram: histSteady50s, LatencyHistogram: histSteady50s},
+	)
+	atts = append(atts,
+		domain.TrafficBucket{SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider, ModelRef: "gemini-3.1-pro", ProviderRef: "prov-a", Eligible: 4, Succeeded: 4, Failed: 0, TTFTHistogram: histSteady50s, LatencyHistogram: histSteady50s},
+		domain.TrafficBucket{SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider, ModelRef: "gemini-3.1-pro", ProviderRef: "prov-b", Eligible: 4, Succeeded: 4, Failed: 0, TTFTHistogram: histSteady50s, LatencyHistogram: histSteady50s},
+		domain.TrafficBucket{SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider, ModelRef: "claude-opus-4-6", ProviderRef: "prov-a", Eligible: 15, Succeeded: 15, Failed: 0, TTFTHistogram: histSteady50s, LatencyHistogram: histSteady50s},
+		domain.TrafficBucket{SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider, ModelRef: "claude-opus-4-6", ProviderRef: "prov-b", Eligible: 15, Succeeded: 15, Failed: 0, TTFTHistogram: histSteady50s, LatencyHistogram: histSteady50s},
+	)
+
+	out := Evaluate(EvalInput{
+		Now:           now,
+		SourceID:      "cchp-prod",
+		ReqModel1m:    reqs,
+		AttemptProv1m: atts,
+		Supply:        supply,
+	})
+
+	for _, f := range out.FamilyHealth {
+		if f.Status != "healthy" || f.DegradedProviders != 0 {
+			t.Fatalf("expected 0%%-failure family %s to stay healthy with 0 degraded providers, got %+v", f.Family, f)
+		}
+	}
+	for _, p := range out.Phenomena {
+		if p.EntityKind == "family" {
+			t.Fatalf("expected ZERO family phenomena for 0%%-failure traffic, got %+v", p)
+		}
+	}
+}

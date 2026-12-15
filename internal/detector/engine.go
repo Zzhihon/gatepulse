@@ -127,14 +127,10 @@ func Evaluate(in EvalInput) EvalOutput {
 		f := out.FamilyHealth[idx]
 		familyHealthByName[f.Family] = f
 
-		isFamilyOutage := (f.FailureRatio5m >= 0.20 && f.Failed5m >= 8) ||
+		isFamilyOutage := (f.Eligible5m >= 15 && f.FailureRatio5m >= 0.20 && f.Failed5m >= 8) ||
 			f.Exhausted5m >= 5 ||
-			(f.ActiveProviders >= 2 && f.DegradedProviders >= 2 && f.ElasticityRatio <= 0.40)
-		isFamilyPrecursor := !isFamilyOutage && (
-			(f.ActiveProviders >= 2 && f.DegradedProviders >= 1 && f.ElasticityRatio <= 0.60) ||
-				(f.Eligible5m >= 10 && f.P95TTFTMs >= 25000 && ((f.BaselineP95TTFTMs > 0 && f.TTFTSlopeRatio >= 2.2) || f.P95TTFTMs >= 45000)) ||
-				(f.FailureRatio5m >= 0.10 && f.Failed5m >= 5) ||
-				(f.CooldownTransitions3m >= 4 && f.ActiveProviders >= 2))
+			(f.Eligible5m >= 15 && f.ActiveProviders >= 2 && f.DegradedProviders >= 2 && f.ElasticityRatio <= 0.40 && (f.Failed5m >= 5 || f.Status == "outage"))
+		isFamilyPrecursor := !isFamilyOutage && f.Status == "precursor" && f.Eligible5m >= 15
 
 		if !isFamilyOutage && !isFamilyPrecursor {
 			continue
@@ -438,10 +434,16 @@ func Evaluate(in EvalInput) EvalOutput {
 		healthy := false
 		recoveryNote := ""
 		if active.EntityKind == "family" {
-			if fRow, ok := familyHealthByName[active.EntityRef]; ok && fRow.Eligible5m >= 10 {
-				hasSample = true
-				healthy = fRow.FailureRatio5m <= 0.08 && fRow.Exhausted5m < 3 && fRow.ElasticityRatio >= 0.70
-				recoveryNote = "失败率 ≤ 8% 且供给弹性 ≥ 70%"
+			if fRow, ok := familyHealthByName[active.EntityRef]; ok {
+				if fRow.Status == "healthy" && fRow.Failed5m == 0 && fRow.Exhausted5m == 0 {
+					hasSample = true
+					healthy = true
+					recoveryNote = "0 失败且供给恢复健康"
+				} else if fRow.Eligible5m >= 10 {
+					hasSample = true
+					healthy = fRow.FailureRatio5m <= 0.08 && fRow.Exhausted5m < 3 && fRow.ElasticityRatio >= 0.70
+					recoveryNote = "失败率 ≤ 8% 且供给弹性 ≥ 70%"
+				}
 			}
 		} else if active.EntityKind == "provider" && active.ModelRef != "" {
 			if cur := mpNow[mpKey{model: active.ModelRef, prov: active.ProviderRef}]; cur != nil && cur.eligible >= 10 {
@@ -538,27 +540,34 @@ func classifyProviderFault(
 	var ev []domain.EvidenceItem
 
 	// --- Priority A: Confirmed supply facts from CCHP DB ---
-	for _, k := range provKeys {
-		switch k.ActiveSuppressionReason {
-		case "quota_exhausted":
-			ev = append(ev, domain.EvidenceItem{Code: "db_suppression_quota", Title: "密钥已被标记 quota_exhausted 临时停用", Detail: fmt.Sprintf("密钥 %s 处于有效抑制期", k.KeyName), Passed: true, Points: 100})
-			return domain.CauseQuotaConfirmed, domain.ConfidenceConfirmed, 100, ev, true
-		case "balance_exhausted":
-			ev = append(ev, domain.EvidenceItem{Code: "db_suppression_balance", Title: "密钥已被标记 balance_exhausted 临时停用", Detail: fmt.Sprintf("密钥 %s 处于有效抑制期", k.KeyName), Passed: true, Points: 100})
-			return domain.CauseBalanceZero, domain.ConfidenceConfirmed, 100, ev, false
-		case "auth_failed":
-			ev = append(ev, domain.EvidenceItem{Code: "db_suppression_auth", Title: "密钥已被标记 auth_failed 临时停用", Detail: fmt.Sprintf("密钥 %s 鉴权抑制生效中", k.KeyName), Passed: true, Points: 100})
-			return domain.CauseAuthFailure, domain.ConfidenceConfirmed, 100, ev, false
-		}
-		if k.UpstreamBalancePausedAt != nil {
-			ev = append(ev, domain.EvidenceItem{Code: "db_balance_paused", Title: "上游余额低于阈值，网关已暂停调度", Detail: fmt.Sprintf("密钥 %s 于 %s 触发 upstream_balance_paused_at（余额 %s %s）", k.KeyName, k.UpstreamBalancePausedAt.Format("15:04"), k.BalanceAmount, k.BalanceUnit), Passed: true, Points: 95})
-			return domain.CauseBalancePaused, domain.ConfidenceConfirmed, 95, ev, false
-		}
-		// Fresh (<=15m), finite, status=="ok" balance <= 0
-		if k.BalanceStatus == "ok" && !k.BalanceUnlimited && k.BalanceCheckedAt != nil && now.Sub(*k.BalanceCheckedAt) <= 15*time.Minute {
-			if isZeroOrNegDecimal(k.BalanceAmount) {
-				ev = append(ev, domain.EvidenceItem{Code: "db_zero_balance", Title: "上游余额核实归零", Detail: fmt.Sprintf("密钥 %s 最新余额 %s %s（%s 核实）", k.KeyName, k.BalanceAmount, k.BalanceUnit, k.BalanceCheckedAt.Format("15:04")), Passed: true, Points: 95})
-				return domain.CauseBalanceZero, domain.ConfidenceConfirmed, 95, ev, false
+	// Ignore disabled/revoked keys, and never flag a multi-key provider as down when another active key is
+	// serving traffic cleanly (cur.failed < 3) unless ALL active keys are unavailable.
+	if allActiveKeysUnavailable(provKeys, now) || cur.failed >= 3 {
+		for _, k := range provKeys {
+			if k.Status != "" && k.Status != "active" {
+				continue
+			}
+			switch k.ActiveSuppressionReason {
+			case "quota_exhausted":
+				ev = append(ev, domain.EvidenceItem{Code: "db_suppression_quota", Title: "密钥已被标记 quota_exhausted 临时停用", Detail: fmt.Sprintf("密钥 %s 处于有效抑制期", k.KeyName), Passed: true, Points: 100})
+				return domain.CauseQuotaConfirmed, domain.ConfidenceConfirmed, 100, ev, true
+			case "balance_exhausted":
+				ev = append(ev, domain.EvidenceItem{Code: "db_suppression_balance", Title: "密钥已被标记 balance_exhausted 临时停用", Detail: fmt.Sprintf("密钥 %s 处于有效抑制期", k.KeyName), Passed: true, Points: 100})
+				return domain.CauseBalanceZero, domain.ConfidenceConfirmed, 100, ev, false
+			case "auth_failed":
+				ev = append(ev, domain.EvidenceItem{Code: "db_suppression_auth", Title: "密钥已被标记 auth_failed 临时停用", Detail: fmt.Sprintf("密钥 %s 鉴权抑制生效中", k.KeyName), Passed: true, Points: 100})
+				return domain.CauseAuthFailure, domain.ConfidenceConfirmed, 100, ev, false
+			}
+			if k.UpstreamBalancePausedAt != nil {
+				ev = append(ev, domain.EvidenceItem{Code: "db_balance_paused", Title: "上游余额低于阈值，网关已暂停调度", Detail: fmt.Sprintf("密钥 %s 于 %s 触发 upstream_balance_paused_at（余额 %s %s）", k.KeyName, k.UpstreamBalancePausedAt.Format("15:04"), k.BalanceAmount, k.BalanceUnit), Passed: true, Points: 95})
+				return domain.CauseBalancePaused, domain.ConfidenceConfirmed, 95, ev, false
+			}
+			// Fresh (<=15m), finite, status=="ok" balance <= 0
+			if k.BalanceStatus == "ok" && !k.BalanceUnlimited && k.BalanceCheckedAt != nil && now.Sub(*k.BalanceCheckedAt) <= 15*time.Minute {
+				if isZeroOrNegDecimal(k.BalanceAmount) {
+					ev = append(ev, domain.EvidenceItem{Code: "db_zero_balance", Title: "上游余额核实归零", Detail: fmt.Sprintf("密钥 %s 最新余额 %s %s（%s 核实）", k.KeyName, k.BalanceAmount, k.BalanceUnit, k.BalanceCheckedAt.Format("15:04")), Passed: true, Points: 95})
+					return domain.CauseBalanceZero, domain.ConfidenceConfirmed, 95, ev, false
+				}
 			}
 		}
 	}
@@ -569,16 +578,18 @@ func classifyProviderFault(
 	}
 
 	// Decoupled early latency-slope & stream-degradation precursor (triggers even when failureRatio < 15%).
+	// Requires real slope jump against baseline (so steady reasoning models with 40-50s TTFT never false-alarm).
 	checkLatencyPrecursor := func() (domain.CauseClass, domain.Confidence, int, []domain.EvidenceItem, bool) {
-		if cur.eligible < 10 {
+		if cur.eligible < 15 {
 			return "", "", 0, nil, false
 		}
 		p95TTFT := estimateTTFTorLatencyP95(cur)
 		baseP95 := estimateTTFTorLatencyP95(base)
 		streamRatio := float64(cur.interrupted+cur.emptyOutput) / float64(cur.eligible)
-		slopeHit := p95TTFT >= 25000 && baseP95 > 0 && float64(p95TTFT) >= float64(baseP95)*2.2
-		absHit := p95TTFT >= 45000
-		streamHit := streamRatio >= 0.15
+		slopeHit := p95TTFT >= 25000 && baseP95 > 0 && float64(p95TTFT) >= float64(baseP95)*2.5
+		// Only use absolute >=45s threshold when no baseline exists AND failures/timeouts/interrupts accompany it
+		absHit := baseP95 == 0 && p95TTFT >= 45000 && (cur.failed >= 2 || cur.timedOut >= 2 || cur.interrupted >= 2)
+		streamHit := cur.eligible >= 15 && (cur.interrupted+cur.emptyOutput) >= 3 && streamRatio >= 0.15
 		if !slopeHit && !absHit && !streamHit {
 			return "", "", 0, nil, false
 		}
@@ -1189,6 +1200,9 @@ func mergeHist(dst, src []int64) []int64 {
 
 func hasActiveSupplyCondition(keys []domain.SupplyKeyState, now time.Time) bool {
 	for _, k := range keys {
+		if k.Status != "" && k.Status != "active" {
+			continue
+		}
 		if k.ActiveSuppressionReason != "" || k.UpstreamBalancePausedAt != nil {
 			return true
 		}
@@ -1197,6 +1211,27 @@ func hasActiveSupplyCondition(keys []domain.SupplyKeyState, now time.Time) bool 
 		}
 	}
 	return false
+}
+
+// allActiveKeysUnavailable returns true only when a provider has active keys and EVERY active key is
+// suppressed, balance-paused, or confirmed zero-balance. Prevents a single paused backup key from
+// falsely marking an otherwise healthy multi-key provider as degraded.
+func allActiveKeysUnavailable(keys []domain.SupplyKeyState, now time.Time) bool {
+	activeCount := 0
+	unavailCount := 0
+	for _, k := range keys {
+		if k.Status != "" && k.Status != "active" {
+			continue
+		}
+		activeCount++
+		unavail := k.ActiveSuppressionReason != "" ||
+			k.UpstreamBalancePausedAt != nil ||
+			(k.BalanceStatus == "ok" && !k.BalanceUnlimited && k.BalanceCheckedAt != nil && now.Sub(*k.BalanceCheckedAt) <= 15*time.Minute && isZeroOrNegDecimal(k.BalanceAmount))
+		if unavail {
+			unavailCount++
+		}
+	}
+	return activeCount > 0 && unavailCount == activeCount
 }
 
 func isSilenced(rules []domain.SilenceRule, kind, ref, modelRef, provRef string, now time.Time) bool {
@@ -1459,6 +1494,7 @@ func computeFamilyHealthFromAgg(
 		}
 
 		var activeProv, healthyProv, degradedProv int
+		var degradedProvFailed int64
 		var cooldown3m int64
 		for provRef, pAgg := range fa.providers {
 			activeProv++
@@ -1466,13 +1502,17 @@ func computeFamilyHealthFromAgg(
 			ff := metrics.FastFaultsByProvider[provRef]
 			cooldown3m += cd
 			p95Prov := estimateTTFTorLatencyP95(pAgg)
-			isDegraded := (pAgg.eligible >= 5 && pAgg.failureRatio() >= 0.25) ||
-				(pAgg.eligible >= 10 && p95Prov >= 30000) ||
-				hasActiveSupplyCondition(keysByProvider[provRef], now) ||
-				cd >= 5 ||
-				(ff >= 10 && pAgg.failureRatio() >= 0.15)
+			// Only mark a provider degraded when real traffic is failing, actively cooling down with errors,
+			// or ALL active keys are unavailable (and it isn't actively succeeding 100% right now).
+			// Never let a single paused backup key or steady reasoning-model TTFT cause a 0%-failure false alarm.
+			isDegraded := (pAgg.eligible >= 5 && pAgg.failed >= 3 && pAgg.failureRatio() >= 0.25) ||
+				(allActiveKeysUnavailable(keysByProvider[provRef], now) && !(pAgg.eligible >= 3 && pAgg.failed == 0)) ||
+				(cd >= 5 && pAgg.failed >= 2) ||
+				(ff >= 10 && pAgg.failed >= 3 && pAgg.failureRatio() >= 0.15) ||
+				(pAgg.eligible >= 15 && pAgg.failed >= 2 && p95Prov >= 45000 && baseP95 > 0 && float64(p95Prov) >= float64(baseP95)*2.5)
 			if isDegraded {
 				degradedProv++
+				degradedProvFailed += pAgg.failed
 			} else {
 				healthyProv++
 			}
@@ -1482,14 +1522,15 @@ func computeFamilyHealthFromAgg(
 			elasticity = math.Round((float64(healthyProv)/float64(activeProv))*10000) / 10000
 		}
 
-		outageFail := failRatio >= 0.20 && failed >= 8
+		// Minimum family traffic gate: never trigger family-level outage/precursor on tiny 4-8 req noise with 0 failures.
+		outageFail := elig >= 15 && failRatio >= 0.20 && failed >= 8
 		outageExh := exhausted >= 5
-		outageElast := activeProv >= 2 && degradedProv >= 2 && elasticity <= 0.40
+		outageElast := elig >= 15 && activeProv >= 2 && degradedProv >= 2 && elasticity <= 0.40 && (failed >= 5 || degradedProvFailed >= 6)
 
-		preElast := activeProv >= 2 && degradedProv >= 1 && elasticity <= 0.60
-		preTTFT := elig >= 10 && p95TTFT >= 25000 && ((baseP95 > 0 && ttftSlope >= 2.2) || p95TTFT >= 45000)
-		preFail := failRatio >= 0.10 && failed >= 5
-		preCool := cooldown3m >= 4 && activeProv >= 2
+		preElast := elig >= 15 && activeProv >= 2 && degradedProv >= 1 && elasticity <= 0.60 && (failed >= 3 || degradedProvFailed >= 5 || cooldown3m >= 6)
+		preTTFT := elig >= 20 && p95TTFT >= 25000 && baseP95 > 0 && ttftSlope >= 2.5
+		preFail := elig >= 15 && failRatio >= 0.12 && failed >= 5
+		preCool := elig >= 15 && cooldown3m >= 6 && activeProv >= 2 && (failed >= 2 || degradedProvFailed >= 3)
 
 		reasons := make([]string, 0, 4)
 		if outageExh {
@@ -1506,11 +1547,7 @@ func computeFamilyHealthFromAgg(
 			reasons = append(reasons, fmt.Sprintf("供给弹性收窄至 %.0f%%（%d/%d 通道受损）", elasticity*100, degradedProv, activeProv))
 		}
 		if preTTFT {
-			if baseP95 > 0 && ttftSlope >= 2.2 {
-				reasons = append(reasons, fmt.Sprintf("首字 P95 TTFT 抬升至 %.1fs（基线 %.1fs 的 %.1f 倍）", float64(p95TTFT)/1000, float64(baseP95)/1000, ttftSlope))
-			} else {
-				reasons = append(reasons, fmt.Sprintf("首字 P95 TTFT 恶化至 %.1fs", float64(p95TTFT)/1000))
-			}
+			reasons = append(reasons, fmt.Sprintf("首字 P95 TTFT 抬升至 %.1fs（基线 %.1fs 的 %.1f 倍）", float64(p95TTFT)/1000, float64(baseP95)/1000, ttftSlope))
 		}
 		if preCool {
 			reasons = append(reasons, fmt.Sprintf("近 3m 触发 %d 次密钥冷却切换（VictoriaMetrics 先兆）", cooldown3m))
@@ -1518,7 +1555,7 @@ func computeFamilyHealthFromAgg(
 
 		status := "healthy"
 		switch {
-		case outageExh || outageElast || (failRatio >= 0.35 && failed >= 8):
+		case outageExh || outageElast || (elig >= 15 && failRatio >= 0.35 && failed >= 8):
 			status = "outage"
 		case outageFail:
 			status = "degraded"
@@ -1584,12 +1621,19 @@ func buildFamilyEvidence(f domain.FamilyHealthRow, isOutage bool) []domain.Evide
 		pts = 50
 	}
 	for i, reason := range f.PrecursorReasons {
+		code := fmt.Sprintf("family_signal_%d", i+1)
+		metricV := 0.0
+		if strings.Contains(reason, "TTFT") && f.TTFTSlopeRatio > 0 {
+			code = "family_ttft_slope"
+			metricV = f.TTFTSlopeRatio
+		}
 		items = append(items, domain.EvidenceItem{
-			Code:   fmt.Sprintf("family_signal_%d", i+1),
-			Title:  fmt.Sprintf("%s 全系供给信号", f.Family),
-			Detail: reason,
-			Passed: true,
-			Points: pts,
+			Code:    code,
+			Title:   fmt.Sprintf("%s 全系供给信号", f.Family),
+			Detail:  reason,
+			Passed:  true,
+			Points:  pts,
+			MetricV: metricV,
 		})
 	}
 	if len(items) == 0 {

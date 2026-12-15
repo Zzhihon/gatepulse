@@ -241,8 +241,18 @@ func TestTwoTierTelegramLifecycleAntiZombieAndFamilyDedup(t *testing.T) {
 		},
 	}
 	runner.RunOnce(ctx, t1737)
-	// Repeat 1 minute later (still Yellow): MUST NOT spam a duplicate Yellow message!
+	// Tick 1 is below 2-tick hold: must NOT push yet (filters 1-minute transient jitter)
+	tgMu.Lock()
+	if len(tgMessages) != 0 {
+		t.Fatalf("expected 2-tick anti-jitter hold to suppress 1-tick Yellow push, got %d: %v", len(tgMessages), tgMessages)
+	}
+	tgMu.Unlock()
+
+	// Sustained across ticks 2 & 3 (p95 >= 30s for 2 consecutive ticks): MUST fire exactly 1 Yellow message!
 	runner.RunOnce(ctx, t1737.Add(time.Minute))
+	runner.RunOnce(ctx, t1737.Add(2*time.Minute))
+	// Repeat 1 minute later (still Yellow): MUST NOT spam a duplicate Yellow message!
+	runner.RunOnce(ctx, t1737.Add(3*time.Minute))
 
 	tgMu.Lock()
 	if len(tgMessages) != 1 {
@@ -259,7 +269,7 @@ func TestTwoTierTelegramLifecycleAntiZombieAndFamilyDedup(t *testing.T) {
 
 	// --- Phase C (17:40 — only 3m later, inside 15m cooldown!): Escalation to Red (20002 exhausted=18) ---
 	// Escalation Yellow -> Red MUST bypass cooldown and suppress child gpt-5.4 / prov-cm / prov-routex pushes!
-	t1740 := t1736.Add(4 * time.Minute)
+	t1740 := t1736.Add(5 * time.Minute)
 	gw.traffic = func(w domain.Window) []domain.TrafficBucket {
 		ts := w.To.Add(-time.Minute)
 		return []domain.TrafficBucket{
@@ -402,4 +412,74 @@ func TestTwoTierTelegramLifecycleAntiZombieAndFamilyDedup(t *testing.T) {
 		t.Fatalf("expected confirmed child balance_exhausted to bypass family-first dedup, got %d messages: %v", len(tgMessages), tgMessages)
 	}
 	tgMu.Unlock()
+}
+
+// TestZeroFailureLowTrafficNoTelegramPush reproduces the 2026-12-15 21:10-21:13 live false alarms
+// (Gemini 0/4 & 0/8 with 60s thinking latency, Claude 0/14 with a paused backup key) and verifies
+// GatePulse emits ZERO Telegram notifications.
+func TestZeroFailureLowTrafficNoTelegramPush(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "no_fp.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var tgMu sync.Mutex
+	var tgMessages []string
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		tgMu.Lock()
+		tgMessages = append(tgMessages, payload.Text)
+		tgMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tgSrv.Close()
+
+	now := time.Date(2026, 12, 15, 13, 13, 0, 0, time.UTC)
+	pausedAt := now.Add(-2 * time.Hour)
+	histThinking60s := []int64{0, 0, 0, 0, 0, 0, 0, 10, 70, 20} // ~50-60s normal thinking latency
+
+	gw := &scriptedGateway{
+		id: "cchp-prod",
+		supply: domain.SupplySnapshot{
+			SourceID: "cchp-prod", CollectedAt: now,
+			Keys: []domain.SupplyKeyState{
+				// Each provider has 1 healthy active key + 1 paused backup key
+				{ProviderRef: "prov-g1", ProviderName: "gem-1", ProviderEnabled: true, KeyRef: "kg1-ok", Status: "active"},
+				{ProviderRef: "prov-g1", ProviderName: "gem-1", ProviderEnabled: true, KeyRef: "kg1-bak", Status: "active", UpstreamBalancePausedAt: &pausedAt},
+				{ProviderRef: "prov-g2", ProviderName: "gem-2", ProviderEnabled: true, KeyRef: "kg2-ok", Status: "active"},
+				{ProviderRef: "prov-g2", ProviderName: "gem-2", ProviderEnabled: true, KeyRef: "kg2-bak", Status: "disabled", ActiveSuppressionReason: "quota_exhausted"},
+			},
+		},
+		traffic: func(w domain.Window) []domain.TrafficBucket {
+			ts := w.To.Add(-time.Minute)
+			return []domain.TrafficBucket{
+				{SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainRequestModel, OrgRef: "all", ModelRef: "gemini-3.1-pro", ProviderRef: "all", Eligible: 4, Succeeded: 4, Failed: 0, TTFTHistogram: histThinking60s, LatencyHistogram: histThinking60s},
+				{SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider, OrgRef: "all", ModelRef: "gemini-3.1-pro", ProviderRef: "prov-g1", Eligible: 2, Succeeded: 2, Failed: 0, TTFTHistogram: histThinking60s, LatencyHistogram: histThinking60s},
+				{SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider, OrgRef: "all", ModelRef: "gemini-3.1-pro", ProviderRef: "prov-g2", Eligible: 2, Succeeded: 2, Failed: 0, TTFTHistogram: histThinking60s, LatencyHistogram: histThinking60s},
+			}
+		},
+	}
+
+	cfg := config.Default()
+	cfg.Gateway.Type = "cchp"
+	cfg.PublicStatus.Enabled = false
+	cfg.Notify.Telegram = config.TelegramConfig{Enabled: true, BotToken: "tok", ChatID: "-100", APIBase: tgSrv.URL}
+	disp := notify.NewDispatcher(st, notify.NewTelegramNotifier(cfg.Notify.Telegram))
+	runner := NewRunner(cfg, gw, nil, nil, st, nil, disp, nil)
+
+	for i := 0; i < 3; i++ {
+		runner.RunOnce(ctx, now.Add(time.Duration(i)*time.Minute))
+	}
+
+	tgMu.Lock()
+	defer tgMu.Unlock()
+	if len(tgMessages) != 0 {
+		t.Fatalf("expected ZERO Telegram alerts for 0%%-failure Gemini/backup-paused scenario, got %d: %v", len(tgMessages), tgMessages)
+	}
 }

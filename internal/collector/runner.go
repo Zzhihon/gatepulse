@@ -962,17 +962,33 @@ func (r *Runner) enqueuePushIfEligible(ctx context.Context, p domain.Phenomenon,
 		minUsers = 1
 	}
 
-	isRed := p.Cause == domain.CauseFamilyOutage ||
-		p.Cause == domain.CausePoolExhausted ||
-		p.Cause == domain.CauseModelSupply ||
+	hasConfirmedSlopeJump := false
+	for _, ev := range p.Evidence {
+		if (ev.Code == "family_ttft_slope" || ev.Code == "latency_ttft_slope") && ev.Passed && ev.MetricV >= 2.5 {
+			hasConfirmedSlopeJump = true
+			break
+		}
+	}
+
+	// Hard anti-false-positive guard for Red Critical pushes:
+	// - Family/model/pool-exhausted criticals MUST have >= 5 actual failed requests (never push Red at 0% failure!).
+	// - Generic degraded criticals MUST NOT be 100% failover-rescued and MUST have >= 8 failures.
+	isRed := (p.Cause == domain.CauseFamilyOutage && p.FailedRequests >= 5) ||
+		(p.Cause == domain.CausePoolExhausted && p.FailedRequests >= 5) ||
+		(p.Cause == domain.CauseModelSupply && p.FailedRequests >= 5) ||
 		p.Cause == domain.CauseProxyEgress ||
 		p.ConfirmedFact ||
-		(!p.FailoverRescue && p.Lifecycle == domain.LifecycleDegraded &&
+		(!p.FailoverRescue && p.Lifecycle == domain.LifecycleDegraded && p.FailedRequests >= 8 &&
 			((p.AffectedUsers >= int64(minUsers) && p.FailureRatio >= 0.30) ||
 				(p.FailedRequests >= 15 && p.FailureRatio >= 0.40)))
 
-	isYellow := !isRed && ((p.EntityKind == "family" && p.Cause == domain.CauseFamilyPrecursor) ||
-		(!p.FailoverRescue && p.Cause == domain.CauseLatencyDegradation && p.EligibleRequests >= 15 && p.P95TTFTMs >= 25000) ||
+	// Yellow Precursor anti-noise guard:
+	// - Never push a 0-failure Yellow alert unless a high-volume >=2.5x TTFT slope jump is verified against 30m baseline.
+	// - Require 2 consecutive abnormal ticks (2m hold) unless failures already spiked (>=10 failed & >=20% ratio).
+	yellowHoldOK := p.ConsecutiveAbnormal >= 2 || (p.FailedRequests >= 10 && p.FailureRatio >= 0.20)
+	yellowHasSignal := p.FailedRequests >= 3 || (p.EligibleRequests >= 20 && hasConfirmedSlopeJump)
+	isYellow := !isRed && yellowHoldOK && yellowHasSignal && ((p.EntityKind == "family" && p.Cause == domain.CauseFamilyPrecursor && p.EligibleRequests >= 15) ||
+		(!p.FailoverRescue && p.Cause == domain.CauseLatencyDegradation && p.EligibleRequests >= 20 && p.P95TTFTMs >= 25000 && hasConfirmedSlopeJump) ||
 		(p.Lifecycle == domain.LifecycleDegraded &&
 			((!p.FailoverRescue && (p.Cause == domain.CauseProviderOutage || p.Cause == domain.CauseAuthFailure || p.Cause == domain.CauseSuspectedQuota)) ||
 				(p.FailoverRescue && p.FailedRequests >= 20 && (p.Cause == domain.CauseSuspectedQuota || p.Cause == domain.CauseAuthFailure)))))
