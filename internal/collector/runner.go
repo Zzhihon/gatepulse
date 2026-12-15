@@ -1005,7 +1005,7 @@ func (r *Runner) enqueuePushIfEligible(ctx context.Context, p domain.Phenomenon,
 
 	isConfirmedSupplyYellow := isConfirmedAccountFact && (p.EligibleRequests >= 10 || p.FailedRequests >= 5)
 
-	isYellow := !isRed && (isFamilyYellow || isConfirmedSupplyYellow)
+	isYellow := r.cfg.Notify.PushPrecursors && !isRed && (isFamilyYellow || isConfirmedSupplyYellow)
 
 	if !isRed && !isYellow {
 		return

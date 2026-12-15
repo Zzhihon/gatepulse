@@ -113,6 +113,7 @@ type NotifyConfig struct {
 	CooldownMinutes  int             `yaml:"cooldown_minutes"`
 	MinAffectedUsers int             `yaml:"min_affected_users"`
 	MaxPushesPerHour int             `yaml:"max_pushes_per_hour"`
+	PushPrecursors   bool            `yaml:"push_precursors"`
 	Telegram         TelegramConfig  `yaml:"telegram"`
 	Webhook          WebhookConfig   `yaml:"webhook"`
 	SreNautix        SreNautixConfig `yaml:"srenautix"`
@@ -206,6 +207,7 @@ func Default() Config {
 			CooldownMinutes:  30,
 			MinAffectedUsers: 3,
 			MaxPushesPerHour: 4,
+			PushPrecursors:   false,
 			Telegram: TelegramConfig{
 				APIBase: "https://api.telegram.org",
 			},

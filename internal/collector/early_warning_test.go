@@ -172,6 +172,7 @@ func TestTwoTierTelegramLifecycleAntiZombieAndFamilyDedup(t *testing.T) {
 	cfg.Server.PublicBaseURL = "https://pulse.example.test"
 	cfg.Notify.CooldownMinutes = 15
 	cfg.Notify.MinAffectedUsers = 3
+	cfg.Notify.PushPrecursors = true
 	cfg.Notify.Telegram = config.TelegramConfig{
 		Enabled:  true,
 		BotToken: "test-bot-token",
@@ -445,6 +446,7 @@ func TestAntiOverloadPushGates(t *testing.T) {
 	cfg.Notify.CooldownMinutes = 30
 	cfg.Notify.MinAffectedUsers = 3
 	cfg.Notify.MaxPushesPerHour = 2
+	cfg.Notify.PushPrecursors = true
 	cfg.Notify.Telegram = config.TelegramConfig{Enabled: true, BotToken: "tok", ChatID: "-100", APIBase: tgSrv.URL}
 
 	disp := notify.NewDispatcher(st, notify.NewTelegramNotifier(cfg.Notify.Telegram))
@@ -515,6 +517,98 @@ func TestAntiOverloadPushGates(t *testing.T) {
 		t.Fatalf("expected Resolved notification to bypass hourly firing cap, got %d: %v", len(tgMessages), tgMessages)
 	}
 	tgMu.Unlock()
+}
+
+// TestDefaultPushPrecursorsDisabledOnlySendsRedAndResolved verifies that by default
+// (PushPrecursors=false), Yellow precursors (e.g. GLM 0%-fail P95 37.5s TTFT jump or
+// balance warnings) stay dashboard-only and NEVER buzz Telegram, while true Red
+// user-impacting outages still deliver Red + Resolved.
+func TestDefaultPushPrecursorsDisabledOnlySendsRedAndResolved(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "red_only.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var tgMu sync.Mutex
+	var tgMessages []string
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		tgMu.Lock()
+		tgMessages = append(tgMessages, payload.Text)
+		tgMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tgSrv.Close()
+
+	cfg := config.Default() // PushPrecursors defaults to false
+	if cfg.Notify.PushPrecursors {
+		t.Fatalf("expected Notify.PushPrecursors default to be false")
+	}
+	cfg.Gateway.Type = "cchp"
+	cfg.PublicStatus.Enabled = false
+	cfg.Notify.Telegram = config.TelegramConfig{Enabled: true, BotToken: "tok", ChatID: "-100", APIBase: tgSrv.URL}
+
+	disp := notify.NewDispatcher(st, notify.NewTelegramNotifier(cfg.Notify.Telegram))
+	runner := NewRunner(cfg, &scriptedGateway{id: "cchp-prod"}, nil, nil, st, nil, disp, nil)
+	now := time.Date(2026, 12, 15, 15, 39, 0, 0, time.UTC)
+
+	// 1. Yellow GLM TTFT spike (0% fail, 37.5s, 4.2x) -> MUST NOT push
+	runner.enqueuePushIfEligible(ctx, domain.Phenomenon{
+		ID: "py1", Fingerprint: "fpy1", EpisodeID: "epy1",
+		EntityKind: "family", EntityRef: "GLM", EntityDisplay: "GLM 全系", Family: "GLM",
+		Lifecycle: domain.LifecycleEmerging, Cause: domain.CauseFamilyPrecursor,
+		EligibleRequests: 30, FailedRequests: 0, FailureRatio: 0, P95TTFTMs: 37500,
+		Evidence: []domain.EvidenceItem{{Code: "family_ttft_slope", Passed: true, MetricV: 4.2}},
+		ConsecutiveAbnormal: 4, OpenedAt: now, UpdatedAt: now,
+	}, map[string]bool{}, now)
+
+	// 2. Yellow family failure precursor -> MUST NOT push
+	runner.enqueuePushIfEligible(ctx, domain.Phenomenon{
+		ID: "py2", Fingerprint: "fpy2", EpisodeID: "epy2",
+		EntityKind: "family", EntityRef: "GPT", EntityDisplay: "GPT 全系", Family: "GPT",
+		Lifecycle: domain.LifecycleEmerging, Cause: domain.CauseFamilyPrecursor,
+		EligibleRequests: 60, FailedRequests: 10, FailureRatio: 0.167, AffectedUsers: 3,
+		ConsecutiveAbnormal: 4, OpenedAt: now, UpdatedAt: now,
+	}, map[string]bool{}, now)
+
+	disp.FlushDue(ctx, now)
+	tgMu.Lock()
+	if len(tgMessages) != 0 {
+		t.Fatalf("expected ZERO Yellow Telegram pushes when PushPrecursors=false, got %d: %v", len(tgMessages), tgMessages)
+	}
+	tgMu.Unlock()
+
+	// 3. Real Red Critical family outage -> MUST push Red + Resolved
+	runner.enqueuePushIfEligible(ctx, domain.Phenomenon{
+		ID: "pr1", Fingerprint: "fpr1", EpisodeID: "epr1",
+		EntityKind: "family", EntityRef: "GPT", EntityDisplay: "GPT 全系", Family: "GPT",
+		Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseFamilyOutage,
+		EligibleRequests: 80, FailedRequests: 42, FailureRatio: 0.525, AffectedUsers: 5,
+		ConsecutiveAbnormal: 2, OpenedAt: now, UpdatedAt: now,
+		PublicDraft: "【服务状态同步】监测到 GPT 系列模型存在上游波动。",
+	}, map[string]bool{"GPT": true}, now)
+	disp.FlushDue(ctx, now)
+
+	resAt := now.Add(6 * time.Minute)
+	runner.enqueuePushIfEligible(ctx, domain.Phenomenon{
+		ID: "pr1", Fingerprint: "fpr1", EpisodeID: "epr1",
+		EntityKind: "family", EntityRef: "GPT", EntityDisplay: "GPT 全系", Family: "GPT",
+		Lifecycle: domain.LifecycleResolved, Cause: domain.CauseFamilyOutage,
+		OpenedAt: now, UpdatedAt: resAt, ResolvedAt: &resAt,
+	}, map[string]bool{}, resAt)
+	disp.FlushDue(ctx, resAt)
+
+	tgMu.Lock()
+	defer tgMu.Unlock()
+	if len(tgMessages) != 2 || !strings.Contains(tgMessages[0], "🔴") || !strings.Contains(tgMessages[1], "✅") {
+		t.Fatalf("expected exactly Red + Resolved pushes, got %d: %v", len(tgMessages), tgMessages)
+	}
 }
 
 // TestZeroFailureLowTrafficNoTelegramPush reproduces the 2026-12-15 21:10-21:13 live false alarms
