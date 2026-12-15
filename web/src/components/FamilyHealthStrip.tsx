@@ -5,6 +5,7 @@ import {
   formatClock,
   formatLatencyMs,
   formatPct,
+  formatRPM,
 } from '../utils/format';
 
 interface FamilyHealthStripProps {
@@ -53,8 +54,9 @@ function buildFamilyTooltip(row: FamilyHealthRow): string {
       `通道弹性：${row.healthy_providers}/${row.active_providers} 健康（弹性 ${formatPct(row.elasticity_ratio, 0)}，受损 ${row.degraded_providers}）`,
     );
   }
+  const rpm5m = row.rpm_5m ?? (row.eligible_5m > 0 ? row.eligible_5m / 5 : 0);
   lines.push(
-    `近 5m 请求：${row.eligible_5m.toLocaleString()} 次 · 失败 ${row.failed_5m.toLocaleString()}（${formatPct(row.failure_ratio_5m, 1)}）· 波及 ${row.affected_users_5m} 人`,
+    `近 5m 请求：${row.eligible_5m.toLocaleString()} 次（${formatRPM(rpm5m)}）· 失败 ${row.failed_5m.toLocaleString()}（${formatPct(row.failure_ratio_5m, 1)}）· 波及 ${row.affected_users_5m} 人`,
   );
   if (row.p95_ttft_ms > 0 || row.baseline_p95_ttft_ms > 0) {
     const slopeText = row.ttft_slope_ratio > 0 ? `，斜率 ${row.ttft_slope_ratio.toFixed(1)}×` : '';
@@ -147,6 +149,7 @@ export function FamilyHealthStrip({
               row.active_providers > 0 &&
               (row.healthy_providers < row.active_providers || row.degraded_providers > 0);
             const succRatio = Math.max(0, Math.min(1, 1 - row.failure_ratio_5m));
+            const rpm5m = row.rpm_5m ?? (row.eligible_5m > 0 ? row.eligible_5m / 5 : 0);
             const microBadge = isHealthy ? '' : formatFamilyMicroBadge(row);
 
             return (
@@ -197,6 +200,7 @@ export function FamilyHealthStrip({
                         {row.eligible_5m > 0 ? (
                           <>
                             <span className="text-ok">{formatPct(succRatio, 1)}</span>
+                            <span className="text-cobalt"> · {formatRPM(rpm5m)}</span>
                             {row.p95_ttft_ms > 0 && (
                               <span className="text-muted"> · {formatLatencyMs(row.p95_ttft_ms)}</span>
                             )}

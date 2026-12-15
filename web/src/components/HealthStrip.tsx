@@ -4,6 +4,8 @@ import {
   formatCredits,
   formatLatencyMs,
   formatPct,
+  formatRPM,
+  formatRPMValue,
   formatSignedPP,
   parseCredits,
 } from '../utils/format';
@@ -34,7 +36,7 @@ function MicroSparkline({ values, color, gradId, ignoreNonPositive = false }: Mi
   }
   if (indexed.length < 2) return null;
 
-  const W = 82;
+  const W = 70;
   const H = 28;
   const padX = 3;
   const padY = 4;
@@ -127,9 +129,9 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
         ? 'warn'
         : 'ok';
   const cacheBadge = !hasCacheData
-    ? '待开启 V2 采集'
+    ? '待 V2 采集'
     : cacheStatus === 'crit'
-      ? '偏低 · 推高成本'
+      ? '命中偏低'
       : cacheStatus === 'warn'
         ? '较基线走低'
         : '命中健康';
@@ -182,6 +184,23 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
     sparklines?.success_ratio && sparklines.success_ratio.filter((v) => typeof v === 'number' && Number.isFinite(v)).length >= 2,
   );
 
+  const rpm5m = health?.rpm_5m ?? (kpis.requests_5m > 0 ? Math.round((kpis.requests_5m / 5) * 10) / 10 : 0);
+  const rpmBase = health?.rpm_baseline ?? 0;
+  const rpmPeak = health?.rpm_peak_5m ?? rpm5m;
+  const rpmRatio = rpmBase > 0 ? (rpm5m - rpmBase) / rpmBase : 0;
+  const rpmStatus: 'ok' | 'warn' | 'crit' | 'neutral' =
+    rpm5m <= 0 ? 'neutral' : rpmBase >= 5 && rpmRatio >= 0.8 ? 'warn' : 'ok';
+  const rpmBadge =
+    rpm5m <= 0
+      ? '暂无流量'
+      : rpmBase > 0
+        ? `较基线 ${rpmRatio >= 0 ? '+' : ''}${Math.round(rpmRatio * 100)}%`
+        : `峰值 ${formatRPMValue(rpmPeak)}`;
+  const rpmSparkColor = rpmStatus === 'warn' ? 'var(--amber)' : 'var(--cobalt)';
+  const hasRpmSpark = Boolean(
+    sparklines?.rpm && sparklines.rpm.filter((v) => typeof v === 'number' && Number.isFinite(v)).length >= 2,
+  );
+
   const intrRatio = health?.interrupted_ratio ?? 0;
   const emptyRatio = health?.empty_output_ratio ?? 0;
   const streamIssueRatio = intrRatio + emptyRatio;
@@ -199,7 +218,7 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
   const costStatus: 'ok' | 'warn' | 'crit' =
     wasteShare >= 0.15 ? 'crit' : wasteShare >= 0.05 || wastedCredits >= 5 ? 'warn' : 'ok';
   const costBadge =
-    wastedCredits > 0 ? `无效损耗 ${formatCredits(health?.wasted_fail_credits_5m)} Cr` : '损耗极低';
+    wastedCredits > 0 ? `损耗 ${formatCredits(health?.wasted_fail_credits_5m)} Cr` : '损耗极低';
 
   return (
     <section className="health-strip" aria-label="核心经营与体验健康指标">
@@ -211,7 +230,7 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
         title="点击查看全站缓存命中率趋势"
       >
         <div className="vital-top">
-          <span className="vital-label">Prompt 缓存命中率</span>
+          <span className="vital-label">缓存命中率</span>
           <span className={`badge badge-${cacheStatus}`}>{cacheBadge}</span>
         </div>
         <div className="vital-mid">
@@ -278,8 +297,8 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
           </span>
           <span className="vital-note">
             {hasTTFT && (health?.p50_ttft_ms ?? 0) > 0
-              ? `P50 ${formatLatencyMs(health!.p50_ttft_ms)} · 耗时 ${formatLatencyMs(health!.p95_latency_ms)}`
-              : `${latLabel} · 近 5 分钟`}
+              ? `P50 ${formatLatencyMs(health!.p50_ttft_ms)} · 总 ${formatLatencyMs(health!.p95_latency_ms)}`
+              : `${latLabel} · 近 5m`}
           </span>
         </div>
       </button>
@@ -292,7 +311,7 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
         title={`30m 基线 ${formatPct(succBase, 1)}（较基线 ${formatSignedPP(succDelta, 1)}）· 点击查看全站趋势`}
       >
         <div className="vital-top">
-          <span className="vital-label">整体请求成功率</span>
+          <span className="vital-label">请求成功率</span>
           <span className={`badge badge-${succStatus}`}>{succBadge}</span>
         </div>
         <div className="vital-mid">
@@ -323,10 +342,47 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
         </div>
       </button>
 
-      {/* 4. Interrupted & Empty Output Rate */}
+      {/* 4. Live Request Rate (RPM) */}
+      <button
+        type="button"
+        className={`vital-card st-${rpmStatus === 'ok' ? 'cobalt' : rpmStatus} is-clickable`}
+        onClick={() => onOpenPlatformTrend('rpm')}
+        title={`近 5m 平均 ${formatRPM(rpm5m)} · 1m 峰值 ${formatRPM(rpmPeak)} · 30m 基线 ${formatRPM(rpmBase)} · 点击查看全站 RPM 趋势`}
+      >
+        <div className="vital-top">
+          <span className="vital-label">实时吞吐 RPM</span>
+          <span className={`badge badge-${rpmStatus === 'ok' ? 'cobalt' : rpmStatus}`}>{rpmBadge}</span>
+        </div>
+        <div className="vital-mid">
+          <span className={`vital-value ${rpmStatus === 'neutral' ? 'muted' : rpmStatus === 'warn' ? 'warn' : 'cobalt'}`}>
+            {formatRPMValue(rpm5m)} <span className="vital-unit">rpm</span>
+          </span>
+          <div className="vital-mid-right">
+            {hasRpmSpark ? (
+              <MicroSparkline
+                values={sparklines?.rpm}
+                color={rpmSparkColor}
+                gradId="microSparkRpm"
+              />
+            ) : (
+              <span className="vital-drill">
+                趋势 <ChevronRight size={13} />
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="vital-foot">
+          <span className="vital-delta mono text-muted">峰值 {formatRPM(rpmPeak)}</span>
+          <span className="vital-note">
+            {rpmBase > 0 ? `基线 ${formatRPMValue(rpmBase)}` : `5m ${kpis.requests_5m.toLocaleString()} 次`}
+          </span>
+        </div>
+      </button>
+
+      {/* 5. Interrupted & Empty Output Rate */}
       <div className={`vital-card st-${streamStatus}`}>
         <div className="vital-top">
-          <span className="vital-label">中途中断与空输出</span>
+          <span className="vital-label">中断与空输出</span>
           <span className={`badge badge-${streamStatus}`}>{streamBadge}</span>
         </div>
         <div className="vital-mid">
@@ -340,10 +396,10 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
         </div>
       </div>
 
-      {/* 5. Platform Cost & Wasted Failure Spend */}
+      {/* 6. Platform Cost & Wasted Failure Spend */}
       <div className={`vital-card st-${costStatus}`}>
         <div className="vital-top">
-          <span className="vital-label">平台成本与无效损耗</span>
+          <span className="vital-label">成本与损耗</span>
           <span className={`badge badge-${costStatus}`}>{costBadge}</span>
         </div>
         <div className="vital-mid">
@@ -368,7 +424,7 @@ export function HealthStrip({ health, kpis, onOpenPlatformTrend }: HealthStripPr
         ) : (
           <div className="vital-foot">
             <span className="vital-delta mono">计费 {formatCredits(health?.client_credits_5m)} Cr</span>
-            <span className="vital-note">波及 {affectedUsers} 人 · 近 5m</span>
+            <span className="vital-note">波及 {affectedUsers} 人</span>
           </div>
         )}
       </div>

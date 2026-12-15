@@ -35,6 +35,7 @@ import {
   formatLatencyMs,
   formatMetricValue,
   formatPct,
+  formatRPM,
   impactDomainLabel,
   issueSpecialBadges,
   keyStateInfo,
@@ -105,6 +106,7 @@ const METRICS: { id: KlineMetric; label: string }[] = [
   { id: 'failure', label: '失败率' },
   { id: 'latency', label: 'P95 时延' },
   { id: 'cache', label: '缓存命中率' },
+  { id: 'rpm', label: 'RPM' },
 ];
 
 function isCandleValidForMetric(c: KlineCandle, metric: KlineMetric): boolean {
@@ -299,6 +301,9 @@ function FaultEventTrendView({
       } else if (metric === 'latency') {
         const slowThresh = baselineVal > 0 ? Math.max(4000, baselineVal * 1.5) : 5000;
         if (v >= slowThresh) anomalyCount++;
+      } else if (metric === 'rpm') {
+        const burstThresh = baselineVal > 0 ? Math.max(5, baselineVal * 2) : 0;
+        if (burstThresh > 0 && v >= burstThresh) anomalyCount++;
       } else {
         const failThresh = baselineVal > 0 ? Math.max(0.05, baselineVal * 1.5) : 0.05;
         if (c.failed > 0 && v >= failThresh) anomalyCount++;
@@ -346,7 +351,9 @@ function FaultEventTrendView({
       ? (issue?.failure_ratio ?? familyRow?.failure_ratio_5m ?? (matchedModelRow ? 1 - matchedModelRow.success_ratio : matchedProviderRow ? 1 - matchedProviderRow.success_ratio : 0))
       : metric === 'latency'
         ? (issue?.p95_latency_ms || issue?.p95_ttft_ms || familyRow?.p95_ttft_ms || matchedModelRow?.p95_latency_ms || matchedProviderRow?.p95_latency_ms || 0)
-        : (matchedModelRow?.cache_hit_ratio ?? 0);
+        : metric === 'rpm'
+          ? (familyRow?.rpm_5m ?? matchedModelRow?.rpm ?? matchedProviderRow?.rpm ?? 0)
+          : (matchedModelRow?.cache_hit_ratio ?? 0);
 
   const totalReqs = candles.reduce((s, c) => s + c.requests, 0);
   const totalFailed = candles.reduce((s, c) => s + c.failed, 0);
@@ -431,6 +438,9 @@ function FaultEventTrendView({
         if (metric === 'cache') {
           return a.cache_hit_ratio - b.cache_hit_ratio;
         }
+        if (metric === 'rpm') {
+          return (b.rpm ?? b.eligible / 5) - (a.rpm ?? a.eligible / 5);
+        }
         if (a.success_ratio !== b.success_ratio) return a.success_ratio - b.success_ratio;
         return b.failed - a.failed;
       })
@@ -453,6 +463,9 @@ function FaultEventTrendView({
           const hb = b.has_cache_data ?? b.cache_hit_ratio > 0 ? 1 : 0;
           if (hb !== ha) return hb - ha;
           return a.cache_hit_ratio - b.cache_hit_ratio;
+        }
+        if (metric === 'rpm') {
+          return (b.rpm ?? b.eligible / 5) - (a.rpm ?? a.eligible / 5);
         }
         if (a.success_ratio !== b.success_ratio) return a.success_ratio - b.success_ratio;
         return b.failed - a.failed;
@@ -532,7 +545,14 @@ function FaultEventTrendView({
   const famStatus = familyRow ? familyStatusInfo(familyRow.status) : null;
 
   const metricLabel = METRICS.find((m) => m.id === metric)?.label ?? '趋势';
-  const metricTone = metric === 'cache' ? 'jade' : metric === 'latency' ? 'amber' : 'vermilion';
+  const metricTone =
+    metric === 'cache'
+      ? 'jade'
+      : metric === 'latency'
+        ? 'amber'
+        : metric === 'rpm'
+          ? 'cobalt'
+          : 'vermilion';
 
   // Scoped session sample window (clamped strictly <= 7d to match pulse_read.sample_sessions_v1 guard)
   const sessionWindow = useMemo(() => {
@@ -670,6 +690,7 @@ function FaultEventTrendView({
             </div>
             <div className="summary-sub mono">
               窗口总请求 {totalReqs.toLocaleString()} 次
+              {latest && (latest.rpm ?? 0) > 0 ? ` · 当前 ${formatRPM(latest.rpm)}` : ''}
             </div>
           </div>
 
@@ -895,7 +916,10 @@ function FaultEventTrendView({
                             {formatBucketWindow(hoveredCandle.ts, kline?.interval_seconds ?? 300, range)}
                           </span>
                         </span>
-                        <span className="hud-reqs mono">{hoveredCandle.requests.toLocaleString()} 次</span>
+                        <span className="hud-reqs mono">
+                          {hoveredCandle.requests.toLocaleString()} 次
+                          {metric !== 'rpm' && (hoveredCandle.rpm ?? 0) > 0 ? ` · ${formatRPM(hoveredCandle.rpm)}` : ''}
+                        </span>
                       </div>
 
                       <div className="hud-rows">
@@ -1036,73 +1060,89 @@ function FaultEventTrendView({
 
                   {familyModels.length > 0 ? (
                     <div className="side-pivot-list">
-                      {familyModels.map((m) => {
-                        const val =
-                          metric === 'latency'
-                            ? (m.p95_ttft_ms || m.p95_latency_ms || 0)
-                            : metric === 'cache'
-                              ? m.cache_hit_ratio
-                              : 1 - m.success_ratio;
-                        const barPct =
-                          metric === 'latency'
-                            ? Math.min(100, Math.max(4, Math.round((val / 10000) * 100)))
-                            : Math.min(100, Math.max(3, Math.round(val * 100)));
-                        const barCls =
-                          metric === 'cache'
-                            ? val < 0.55
-                              ? 'crit'
-                              : val < 0.72
-                                ? 'warn'
-                                : 'ok'
-                            : metric === 'latency'
-                              ? val >= 5000
-                                ? 'crit'
-                                : val >= 2500
-                                  ? 'warn'
-                                  : 'ok'
-                              : val >= 0.1
-                                ? 'crit'
-                                : val >= 0.03
-                                  ? 'warn'
-                                  : 'ok';
-                        const metricText =
-                          metric === 'latency'
-                            ? formatLatencyMs(val)
-                            : metric === 'cache'
-                              ? (m.has_cache_data ?? m.cache_hit_ratio > 0)
-                                ? formatPct(val, 1)
-                                : '无 V2'
-                              : `${formatPct(val, 1)} 失败`;
-
-                        return (
-                          <button
-                            key={m.model_ref}
-                            type="button"
-                            className="side-pivot-row"
-                            onClick={() => onPivotModel(m, metric)}
-                            title={`点击查看 ${m.model_ref} 趋势`}
-                          >
-                            <div className="side-pivot-top">
-                              <span className="side-pivot-name mono">{m.model_ref}</span>
-                              <span className={`mono side-pivot-val text-${barCls}`}>
-                                {metricText}
-                                <ChevronRight size={12} className="side-pivot-arrow" />
-                              </span>
-                            </div>
-                            <div className="peer-bar-track">
-                              <div className={`peer-bar-fill ${barCls}`} style={{ width: `${barPct}%` }} />
-                            </div>
-                            <div className="side-pivot-meta mono">
-                              <span>近 5m {m.eligible.toLocaleString()} 次 · 失败 {m.failed}</span>
-                              <span>
-                                {m.active_issue_count > 0
-                                  ? `${m.active_issue_count} 活跃异常`
-                                  : `波及 ${m.affected_users} 人`}
-                              </span>
-                            </div>
-                          </button>
+                      {(() => {
+                        const maxFamRPM = Math.max(
+                          1,
+                          ...familyModels.map((item) => item.rpm ?? item.eligible / 5),
                         );
-                      })}
+                        return familyModels.map((m) => {
+                          const val =
+                            metric === 'latency'
+                              ? (m.p95_ttft_ms || m.p95_latency_ms || 0)
+                              : metric === 'cache'
+                                ? m.cache_hit_ratio
+                                : metric === 'rpm'
+                                  ? (m.rpm ?? m.eligible / 5)
+                                  : 1 - m.success_ratio;
+                          const barPct =
+                            metric === 'latency'
+                              ? Math.min(100, Math.max(4, Math.round((val / 10000) * 100)))
+                              : metric === 'rpm'
+                                ? Math.min(100, Math.max(4, Math.round((val / maxFamRPM) * 100)))
+                                : Math.min(100, Math.max(3, Math.round(val * 100)));
+                          const barCls =
+                            metric === 'rpm'
+                              ? 'cobalt'
+                              : metric === 'cache'
+                                ? val < 0.55
+                                  ? 'crit'
+                                  : val < 0.72
+                                    ? 'warn'
+                                    : 'ok'
+                                : metric === 'latency'
+                                  ? val >= 5000
+                                    ? 'crit'
+                                    : val >= 2500
+                                      ? 'warn'
+                                      : 'ok'
+                                  : val >= 0.1
+                                    ? 'crit'
+                                    : val >= 0.03
+                                      ? 'warn'
+                                      : 'ok';
+                          const metricText =
+                            metric === 'latency'
+                              ? formatLatencyMs(val)
+                              : metric === 'rpm'
+                                ? formatRPM(val)
+                                : metric === 'cache'
+                                  ? (m.has_cache_data ?? m.cache_hit_ratio > 0)
+                                    ? formatPct(val, 1)
+                                    : '无 V2'
+                                  : `${formatPct(val, 1)} 失败`;
+
+                          return (
+                            <button
+                              key={m.model_ref}
+                              type="button"
+                              className="side-pivot-row"
+                              onClick={() => onPivotModel(m, metric)}
+                              title={`点击查看 ${m.model_ref} 趋势`}
+                            >
+                              <div className="side-pivot-top">
+                                <span className="side-pivot-name mono">{m.model_ref}</span>
+                                <span className={`mono side-pivot-val text-${barCls}`}>
+                                  {metricText}
+                                  <ChevronRight size={12} className="side-pivot-arrow" />
+                                </span>
+                              </div>
+                              <div className="peer-bar-track">
+                                <div className={`peer-bar-fill ${barCls}`} style={{ width: `${barPct}%` }} />
+                              </div>
+                              <div className="side-pivot-meta mono">
+                                <span>
+                                  近 5m {m.eligible.toLocaleString()} 次 · {formatRPM(m.rpm ?? m.eligible / 5)} · 失败 {m.failed}
+                                </span>
+                                <span>
+                                  {m.active_issue_count > 0
+                                    ? `${m.active_issue_count} 活跃异常`
+                                    : `波及 ${m.affected_users} 人`}
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        });
+                      })()}
                     </div>
                   ) : familyRow && familyRow.models && familyRow.models.length > 0 ? (
                     <div className="family-model-chips">
@@ -1126,71 +1166,87 @@ function FaultEventTrendView({
                   <div className="insight-list-empty">当前暂无活跃模型统计</div>
                 ) : (
                   <div className="side-pivot-list">
-                    {sortedPlatformModels.map((m) => {
-                      const val =
-                        metric === 'latency'
-                          ? (m.p95_ttft_ms || m.p95_latency_ms || 0)
-                          : metric === 'cache'
-                            ? m.cache_hit_ratio
-                            : 1 - m.success_ratio;
-                      const barPct =
-                        metric === 'latency'
-                          ? Math.min(100, Math.max(4, Math.round((val / 10000) * 100)))
-                          : metric === 'cache'
-                            ? Math.min(100, Math.max(4, Math.round(val * 100)))
-                            : Math.min(100, Math.max(3, Math.round(val * 100)));
-                      const barCls =
-                        metric === 'cache'
-                          ? val < 0.55
-                            ? 'crit'
-                            : val < 0.72
-                              ? 'warn'
-                              : 'ok'
-                          : metric === 'latency'
-                            ? val >= 5000
-                              ? 'crit'
-                              : val >= 2500
-                                ? 'warn'
-                                : 'ok'
-                            : val >= 0.1
-                              ? 'crit'
-                              : val >= 0.03
-                                ? 'warn'
-                                : 'ok';
-                      const metricText =
-                        metric === 'latency'
-                          ? formatLatencyMs(val)
-                          : metric === 'cache'
-                            ? (m.has_cache_data ?? m.cache_hit_ratio > 0)
-                              ? formatPct(val, 1)
-                              : '无 V2'
-                            : `${formatPct(val, 1)} 失败`;
-
-                      return (
-                        <button
-                          key={m.model_ref}
-                          type="button"
-                          className="side-pivot-row"
-                          onClick={() => onPivotModel(m, metric)}
-                          title={`点击查看 ${m.model_ref} 趋势`}
-                        >
-                          <div className="side-pivot-top">
-                            <span className="side-pivot-name mono">{m.model_ref}</span>
-                            <span className={`mono side-pivot-val text-${barCls}`}>
-                              {metricText}
-                              <ChevronRight size={12} className="side-pivot-arrow" />
-                            </span>
-                          </div>
-                          <div className="peer-bar-track">
-                            <div className={`peer-bar-fill ${barCls}`} style={{ width: `${barPct}%` }} />
-                          </div>
-                          <div className="side-pivot-meta mono">
-                            <span>近 5m {m.eligible.toLocaleString()} 次 · 失败 {m.failed}</span>
-                            <span>{m.active_issue_count > 0 ? `${m.active_issue_count} 活跃异常` : `波及 ${m.affected_users} 人`}</span>
-                          </div>
-                        </button>
+                    {(() => {
+                      const maxPlatRPM = Math.max(
+                        1,
+                        ...sortedPlatformModels.map((item) => item.rpm ?? item.eligible / 5),
                       );
-                    })}
+                      return sortedPlatformModels.map((m) => {
+                        const val =
+                          metric === 'latency'
+                            ? (m.p95_ttft_ms || m.p95_latency_ms || 0)
+                            : metric === 'cache'
+                              ? m.cache_hit_ratio
+                              : metric === 'rpm'
+                                ? (m.rpm ?? m.eligible / 5)
+                                : 1 - m.success_ratio;
+                        const barPct =
+                          metric === 'latency'
+                            ? Math.min(100, Math.max(4, Math.round((val / 10000) * 100)))
+                            : metric === 'rpm'
+                              ? Math.min(100, Math.max(4, Math.round((val / maxPlatRPM) * 100)))
+                              : metric === 'cache'
+                                ? Math.min(100, Math.max(4, Math.round(val * 100)))
+                                : Math.min(100, Math.max(3, Math.round(val * 100)));
+                        const barCls =
+                          metric === 'rpm'
+                            ? 'cobalt'
+                            : metric === 'cache'
+                              ? val < 0.55
+                                ? 'crit'
+                                : val < 0.72
+                                  ? 'warn'
+                                  : 'ok'
+                              : metric === 'latency'
+                                ? val >= 5000
+                                  ? 'crit'
+                                  : val >= 2500
+                                    ? 'warn'
+                                    : 'ok'
+                                : val >= 0.1
+                                  ? 'crit'
+                                  : val >= 0.03
+                                    ? 'warn'
+                                    : 'ok';
+                        const metricText =
+                          metric === 'latency'
+                            ? formatLatencyMs(val)
+                            : metric === 'rpm'
+                              ? formatRPM(val)
+                              : metric === 'cache'
+                                ? (m.has_cache_data ?? m.cache_hit_ratio > 0)
+                                  ? formatPct(val, 1)
+                                  : '无 V2'
+                                : `${formatPct(val, 1)} 失败`;
+
+                        return (
+                          <button
+                            key={m.model_ref}
+                            type="button"
+                            className="side-pivot-row"
+                            onClick={() => onPivotModel(m, metric)}
+                            title={`点击查看 ${m.model_ref} 趋势`}
+                          >
+                            <div className="side-pivot-top">
+                              <span className="side-pivot-name mono">{m.model_ref}</span>
+                              <span className={`mono side-pivot-val text-${barCls}`}>
+                                {metricText}
+                                <ChevronRight size={12} className="side-pivot-arrow" />
+                              </span>
+                            </div>
+                            <div className="peer-bar-track">
+                              <div className={`peer-bar-fill ${barCls}`} style={{ width: `${barPct}%` }} />
+                            </div>
+                            <div className="side-pivot-meta mono">
+                              <span>
+                                近 5m {m.eligible.toLocaleString()} 次 · {formatRPM(m.rpm ?? m.eligible / 5)} · 失败 {m.failed}
+                              </span>
+                              <span>{m.active_issue_count > 0 ? `${m.active_issue_count} 活跃异常` : `波及 ${m.affected_users} 人`}</span>
+                            </div>
+                          </button>
+                        );
+                      });
+                    })()}
                   </div>
                 )
               ) : target.kind === 'provider' ? (
@@ -1481,7 +1537,7 @@ function EditorialTrendSvg({
   const W = 820;
   const H = 264;
   const padL = 12;
-  const padR = 66;
+  const padR = metric === 'rpm' ? 76 : 66;
   const topY = 18;
   const mainH = 158;
   const volGap = 22;
@@ -1507,7 +1563,11 @@ function EditorialTrendSvg({
     rawVals.push(baselineVal);
   }
 
-  const scale = computeNiceScale(rawVals, metric === 'latency' ? 'latency' : 'ratio', 4);
+  const scale = computeNiceScale(
+    rawVals,
+    metric === 'latency' ? 'latency' : metric === 'rpm' ? 'rpm' : 'ratio',
+    4,
+  );
   const minY = scale.min;
   const maxY = scale.max;
   const ySpan = Math.max(0.0001, maxY - minY);
@@ -1523,7 +1583,16 @@ function EditorialTrendSvg({
   const maxReq = Math.max(1, ...candles.map((c) => c.requests));
 
   // Metric-matched semantic colors
-  const lineStroke = metric === 'cache' ? 'var(--jade)' : metric === 'latency' ? 'var(--amber)' : 'var(--vermilion)';
+  const lineStroke =
+    metric === 'cache'
+      ? 'var(--jade)'
+      : metric === 'latency'
+        ? 'var(--amber)'
+        : metric === 'rpm'
+          ? 'var(--cobalt)'
+          : 'var(--vermilion)';
+  const baseStroke = metric === 'rpm' ? 'var(--ink-2)' : 'var(--cobalt)';
+  const basePillW = padR - 6;
   const gradId = `trendAreaGrad-${metric}`;
   const hatchId = `v1GapHatch-${metric}`;
 
@@ -1733,14 +1802,14 @@ function EditorialTrendSvg({
             y1={baseY}
             x2={W - padR}
             y2={baseY}
-            stroke="var(--cobalt)"
+            stroke={baseStroke}
             strokeWidth="1.25"
             strokeDasharray="5,4"
             opacity="0.78"
           />
-          <rect x={W - padR + 4} y={baseTagY} width="60" height="17" rx="4.5" fill="var(--cobalt)" />
+          <rect x={W - padR + 4} y={baseTagY} width={basePillW} height="17" rx="4.5" fill={baseStroke} />
           <text
-            x={W - padR + 34}
+            x={W - padR + 4 + basePillW / 2}
             y={baseTagY + 12}
             textAnchor="middle"
             fill="#FFFFFF"

@@ -4,6 +4,7 @@ import {
   formatCredits,
   formatLatencyMs,
   formatPct,
+  formatRPM,
   modelStatusInfo,
   parseCredits,
 } from '../utils/format';
@@ -34,7 +35,7 @@ export function ModelHealthTable({ rows, onSelectModel }: ModelHealthTableProps)
             <thead>
               <tr>
                 <th>模型</th>
-                <th className="num-col">5m 请求</th>
+                <th className="num-col">5m 请求 / RPM</th>
                 <th className="num-col">成功率</th>
                 <th className="num-col">缓存命中</th>
                 <th className="num-col">首字 / 耗时</th>
@@ -79,10 +80,11 @@ export function ModelHealthTable({ rows, onSelectModel }: ModelHealthTableProps)
                       </div>
                     </td>
                     <td className="num-col mono">
-                      {row.eligible.toLocaleString()}
-                      {row.rescued > 0 && (
-                        <div className="cell-sub text-cobalt">兜底 {row.rescued}</div>
-                      )}
+                      <div>{row.eligible.toLocaleString()}</div>
+                      <div className="cell-sub text-cobalt">
+                        {formatRPM(row.rpm ?? row.eligible / 5)}
+                        {row.rescued > 0 ? ` · 兜底 ${row.rescued}` : ''}
+                      </div>
                     </td>
                     <td className="num-col">
                       <div className="bar-cell">

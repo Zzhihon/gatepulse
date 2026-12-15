@@ -186,9 +186,21 @@ export function formatBucketWindow(iso: string, intervalSec: number, range: Klin
   return `${fmtHM(start)} – ${fmtHM(end)}`;
 }
 
+export function formatRPMValue(val?: number): string {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return '0';
+  if (val >= 1000) return `${(val / 1000).toFixed(1)}K`;
+  if (val >= 100) return `${Math.round(val)}`;
+  return val.toFixed(1);
+}
+
+export function formatRPM(val?: number): string {
+  return `${formatRPMValue(val)} rpm`;
+}
+
 export function formatMetricValue(val: number, metric: KlineMetric): string {
   if (!Number.isFinite(val)) return '—';
   if (metric === 'latency') return formatLatencyMs(val);
+  if (metric === 'rpm') return formatRPM(val);
   return formatPct(val, 1);
 }
 
@@ -843,7 +855,15 @@ export function buildGroupNotice(
     return sanitizeText(issue.public_draft, resolveIssueProviderName(issue));
   }
   const title = issue ? displayIssueTitle(issue) : fallbackTitle;
-  const cause = issue ? causeLabel(issue.cause) : (metric === 'cache' ? '缓存命中率波动' : metric === 'latency' ? '响应时延偏高' : '通道波动');
+  const cause = issue
+    ? causeLabel(issue.cause)
+    : metric === 'cache'
+      ? '缓存命中率波动'
+      : metric === 'latency'
+        ? '响应时延偏高'
+        : metric === 'rpm'
+          ? '请求吞吐波动'
+          : '通道波动';
   const sliceLine = candle
     ? `近时段观测失败 ${candle.failed}/${candle.requests} 次，波及约 ${candle.affected_users} 位用户${candle.rescued > 0 ? `（容灾自动兜底 ${candle.rescued} 次）` : ''}。`
     : '';

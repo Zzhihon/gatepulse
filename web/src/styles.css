@@ -550,19 +550,19 @@ button {
 }
 
 /* =====================================================================
-   LEVEL 1 — 5 BOSS HEALTH VITALS STRIP
+   LEVEL 1 — 6 BOSS HEALTH VITALS STRIP (incl. Live RPM)
    ===================================================================== */
 .health-strip {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
 }
 
 .vital-card {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  padding: 13px 15px 12px;
+  padding: 11px 12px 10px;
   box-shadow: var(--shadow-card);
   text-align: left;
   display: flex;
@@ -585,6 +585,7 @@ button {
 .vital-card.st-crit::before { background: var(--vermilion); }
 .vital-card.st-warn::before { background: var(--amber); }
 .vital-card.st-ok::before { background: var(--jade); }
+.vital-card.st-cobalt::before { background: var(--cobalt); }
 .vital-card.st-neutral::before { background: var(--border-strong); }
 
 .vital-card.is-clickable:hover {
@@ -597,14 +598,24 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
+}
+
+.vital-top .badge {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  padding: 1.5px 6px;
 }
 
 .vital-label {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--ink-2);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .vital-mid {
@@ -649,6 +660,7 @@ button {
 .vital-value.crit { color: var(--vermilion); }
 .vital-value.warn { color: var(--amber); }
 .vital-value.ok { color: var(--jade); }
+.vital-value.cobalt { color: var(--cobalt); }
 .vital-value.muted { color: var(--muted); }
 
 .vital-unit {
@@ -675,8 +687,8 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  font-size: 11.5px;
+  gap: 4px;
+  font-size: 11px;
   color: var(--muted);
   border-top: 1px solid var(--border);
   padding-top: 7px;
@@ -1506,6 +1518,7 @@ button {
 .sw-band-jade { background: var(--jade-border); }
 .sw-band-amber { background: var(--amber-border); }
 .sw-band-vermilion { background: var(--vermilion-border); }
+.sw-band-cobalt { background: var(--cobalt-border); }
 .sw-fail { background: var(--vermilion); }
 
 .bar-cell {
@@ -2566,6 +2579,7 @@ button {
 .peer-bar-fill.crit { background: var(--vermilion); }
 .peer-bar-fill.warn { background: var(--amber); }
 .peer-bar-fill.ok { background: var(--jade); }
+.peer-bar-fill.cobalt { background: var(--cobalt); }
 
 .ev-list {
   display: flex;
@@ -6337,6 +6351,12 @@ button {
 }
 
 /* ---------------- Responsive Breakpoints ---------------- */
+@media (max-width: 1340px) {
+  .health-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 1320px) {
   .opp-bill-col {
     max-width: 216px;

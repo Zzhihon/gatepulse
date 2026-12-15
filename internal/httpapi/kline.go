@@ -14,6 +14,7 @@ import (
 type modelHealthRow struct {
 	ModelRef          string  `json:"model_ref"`
 	Eligible          int64   `json:"eligible"`
+	RPM               float64 `json:"rpm"`
 	Failed            int64   `json:"failed"`
 	SuccessRatio      float64 `json:"success_ratio"`
 	P50TTFTMs         int     `json:"p50_ttft_ms"`
@@ -38,6 +39,7 @@ type providerHealthRow struct {
 	ProviderRef      string  `json:"provider_ref"`
 	ProviderName     string  `json:"provider_name"`
 	Eligible         int64   `json:"eligible"`
+	RPM              float64 `json:"rpm"`
 	Failed           int64   `json:"failed"`
 	SuccessRatio     float64 `json:"success_ratio"`
 	Rescued          int64   `json:"rescued"`
@@ -56,6 +58,7 @@ type businessSparklines struct {
 	P95TTFTMs    []*int      `json:"p95_ttft_ms"`
 	SuccessRatio []float64   `json:"success_ratio"`
 	Requests     []int64     `json:"requests"`
+	RPM          []float64   `json:"rpm"`
 }
 
 type businessHealthSummary struct {
@@ -67,6 +70,9 @@ type businessHealthSummary struct {
 	P95TTFTMs             int                 `json:"p95_ttft_ms"`
 	P95LatencyMs          int                 `json:"p95_latency_ms"`
 	AvgTPS                float64             `json:"avg_tps"`
+	RPM5m                 float64             `json:"rpm_5m"`
+	RPMBaseline           float64             `json:"rpm_baseline"`
+	RPMPeak5m             float64             `json:"rpm_peak_5m"`
 	SuccessRatio          float64             `json:"success_ratio"`
 	SuccessBaselineRatio  float64             `json:"success_baseline_ratio"`
 	RescuedCount5m        int64               `json:"rescued_count_5m"`
@@ -88,6 +94,7 @@ type klineCandle struct {
 	Low               float64   `json:"low"`
 	Close             float64   `json:"close"`
 	Requests          int64     `json:"requests"`
+	RPM               float64   `json:"rpm"`
 	Failed            int64     `json:"failed"`
 	AffectedUsers     int64     `json:"affected_users"`
 	Rescued           int64     `json:"rescued"`
@@ -136,13 +143,19 @@ func buildBusinessHealth(
 	}
 
 	perModel := make(map[string]*modelAcc)
+	reqPerMin5m := make(map[int64]int64)
+	attPerMin5m := make(map[int64]int64)
+	reqBaseMins := make(map[int64]struct{})
+	attBaseMins := make(map[int64]struct{})
 	var reqBaseElig, reqBaseSucc int64
 	var reqBaseCacheRead, reqBaseCacheWrite, reqBaseCacheTheo, reqBaseInput int64
 
 	for _, b := range reqBuckets35m {
+		minKey := b.BucketAt.UTC().Truncate(time.Minute).Unix()
 		if b.BucketAt.Before(now5mCut) {
 			reqBaseElig += b.Eligible
 			reqBaseSucc += b.Succeeded
+			reqBaseMins[minKey] = struct{}{}
 			if b.HasCacheData() {
 				reqBaseCacheRead += b.CacheReadTokens
 				reqBaseCacheWrite += b.CacheWriteTokens
@@ -151,6 +164,7 @@ func buildBusinessHealth(
 			}
 			continue
 		}
+		reqPerMin5m[minKey] += b.Eligible
 		a := getAcc(perModel, b.ModelRef)
 		a.reqElig += b.Eligible
 		a.reqSucc += b.Succeeded
@@ -174,11 +188,14 @@ func buildBusinessHealth(
 
 	var attBaseElig, attBaseSucc int64
 	for _, b := range attProvBuckets35m {
+		minKey := b.BucketAt.UTC().Truncate(time.Minute).Unix()
 		if b.BucketAt.Before(now5mCut) {
 			attBaseElig += b.Eligible
 			attBaseSucc += b.Succeeded
+			attBaseMins[minKey] = struct{}{}
 			continue
 		}
+		attPerMin5m[minKey] += b.Eligible
 		a := getAcc(perModel, b.ModelRef)
 		a.attElig += b.Eligible
 		a.attSucc += b.Succeeded
@@ -212,6 +229,13 @@ func buildBusinessHealth(
 	totClientUnits := domain.ZeroUnits
 	totSupUnits := domain.ZeroUnits
 	totFailSupUnits := domain.ZeroUnits
+
+	rpmDenom5m := 5.0
+	if len(reqPerMin5m) > 5 {
+		rpmDenom5m = float64(len(reqPerMin5m))
+	} else if len(reqPerMin5m) == 0 && len(attPerMin5m) > 5 {
+		rpmDenom5m = float64(len(attPerMin5m))
+	}
 
 	grid := make([]modelHealthRow, 0, len(perModel))
 	for model, a := range perModel {
@@ -283,6 +307,7 @@ func buildBusinessHealth(
 		grid = append(grid, modelHealthRow{
 			ModelRef:          model,
 			Eligible:          elig,
+			RPM:               round1(float64(elig) / rpmDenom5m),
 			Failed:            fail,
 			SuccessRatio:      succRatio,
 			P50TTFTMs:         domain.EstimatePercentileMs(a.ttftHist, 0.50),
@@ -350,6 +375,36 @@ func buildBusinessHealth(
 		p95Latency = domain.EstimatePercentileMs(totAttLat, 0.95)
 	}
 
+	rpmElig5m := totReqElig
+	peakMinMap := reqPerMin5m
+	if rpmElig5m == 0 && totAttElig > 0 {
+		rpmElig5m = totAttElig
+		peakMinMap = attPerMin5m
+	}
+	rpmWindowDenom := 5.0
+	if float64(len(peakMinMap)) > rpmWindowDenom {
+		rpmWindowDenom = float64(len(peakMinMap))
+	}
+	rpm5m := round1(float64(rpmElig5m) / rpmWindowDenom)
+	rpmBaseElig := reqBaseElig
+	baseMins := reqBaseMins
+	if rpmBaseElig == 0 && attBaseElig > 0 {
+		rpmBaseElig = attBaseElig
+		baseMins = attBaseMins
+	}
+	baseDenom := 30.0
+	if len(baseMins) > 0 {
+		baseDenom = float64(len(baseMins))
+	}
+	rpmBaseline := round1(float64(rpmBaseElig) / baseDenom)
+	var peak1m int64
+	for _, cnt := range peakMinMap {
+		if cnt > peak1m {
+			peak1m = cnt
+		}
+	}
+	rpmPeak5m := round1(float64(peak1m))
+
 	return businessHealthSummary{
 		CacheHitRatio:         roundRatio4(calcCacheHitRatio(totCacheRead, totCacheWrite, totCacheTheo, totInput)),
 		CacheHitBaselineRatio: roundRatio4(calcCacheHitRatio(reqBaseCacheRead, reqBaseCacheWrite, reqBaseCacheTheo, reqBaseInput)),
@@ -359,6 +414,9 @@ func buildBusinessHealth(
 		P95TTFTMs:             domain.EstimatePercentileMs(totTTFT, 0.95),
 		P95LatencyMs:          p95Latency,
 		AvgTPS:                round1(calcAvgTPS(totTPSMilli, totTPSCount)),
+		RPM5m:                 rpm5m,
+		RPMBaseline:           rpmBaseline,
+		RPMPeak5m:             rpmPeak5m,
 		SuccessRatio:          successRatio,
 		SuccessBaselineRatio:  successBaseline,
 		RescuedCount5m:        rescued5m,
@@ -381,6 +439,7 @@ func emptyBusinessSparklines() businessSparklines {
 		P95TTFTMs:    []*int{},
 		SuccessRatio: []float64{},
 		Requests:     []int64{},
+		RPM:          []float64{},
 	}
 }
 
@@ -409,10 +468,14 @@ func buildBusinessSparklines(
 		}
 	}
 
-	var source []domain.TrafficBucket
+	type taggedBucket struct {
+		b       domain.TrafficBucket
+		spanMin float64
+	}
+	var source []taggedBucket
 	var slotInterval time.Duration
 	if use5m {
-		source = make([]domain.TrafficBucket, 0, len(reqBuckets5m6h)+len(reqBuckets35m))
+		source = make([]taggedBucket, 0, len(reqBuckets5m6h)+len(reqBuckets35m))
 		var latest5m time.Time
 		slots5m := make(map[int64]struct{})
 		for _, b := range reqBuckets5m6h {
@@ -421,13 +484,13 @@ func buildBusinessSparklines(
 				latest5m = ts
 			}
 			slots5m[ts.Truncate(5*time.Minute).Unix()] = struct{}{}
-			source = append(source, b)
+			source = append(source, taggedBucket{b: b, spanMin: 5.0})
 		}
 		tailFrom := latest5m.Add(5 * time.Minute)
 		for _, b := range reqBuckets35m {
 			if !b.BucketAt.UTC().Before(tailFrom) {
 				slots5m[b.BucketAt.UTC().Truncate(5*time.Minute).Unix()] = struct{}{}
-				source = append(source, b)
+				source = append(source, taggedBucket{b: b, spanMin: 1.0})
 			}
 		}
 		if len(slots5m) > 24 {
@@ -436,21 +499,32 @@ func buildBusinessSparklines(
 			slotInterval = 5 * time.Minute
 		}
 	} else if len(reqBuckets35m) > 0 {
-		source = reqBuckets35m
+		source = make([]taggedBucket, 0, len(reqBuckets35m))
+		for _, b := range reqBuckets35m {
+			source = append(source, taggedBucket{b: b, spanMin: 1.0})
+		}
 		slotInterval = time.Minute
 	} else if len(attProvBuckets35m) > 0 {
-		source = attProvBuckets35m
+		source = make([]taggedBucket, 0, len(attProvBuckets35m))
+		for _, b := range attProvBuckets35m {
+			source = append(source, taggedBucket{b: b, spanMin: 1.0})
+		}
 		slotInterval = time.Minute
 	} else {
 		return res
 	}
 
-	bySlot := make(map[int64]*domain.TrafficBucket)
-	for _, b := range source {
+	type slotAcc struct {
+		agg        *domain.TrafficBucket
+		subSpans   map[int64]float64
+	}
+	bySlot := make(map[int64]*slotAcc)
+	for _, tb := range source {
+		b := tb.b
 		slotTS := b.BucketAt.UTC().Truncate(slotInterval)
 		slotKey := slotTS.Unix()
-		dst := bySlot[slotKey]
-		if dst == nil {
+		sa := bySlot[slotKey]
+		if sa == nil {
 			cp := b
 			cp.BucketAt = slotTS
 			if len(b.TTFTHistogram) > 0 {
@@ -459,21 +533,29 @@ func buildBusinessSparklines(
 			if len(b.LatencyHistogram) > 0 {
 				cp.LatencyHistogram = append([]int64(nil), b.LatencyHistogram...)
 			}
-			bySlot[slotKey] = &cp
+			sa = &slotAcc{
+				agg:      &cp,
+				subSpans: map[int64]float64{b.BucketAt.UTC().Unix(): tb.spanMin},
+			}
+			bySlot[slotKey] = sa
 		} else {
-			mergeTrafficBucketInto(dst, b)
+			mergeTrafficBucketInto(sa.agg, b)
+			subKey := b.BucketAt.UTC().Unix()
+			if tb.spanMin > sa.subSpans[subKey] {
+				sa.subSpans[subKey] = tb.spanMin
+			}
 		}
 	}
 
-	slotList := make([]*domain.TrafficBucket, 0, len(bySlot))
-	for _, agg := range bySlot {
-		if agg.Eligible <= 0 {
+	slotList := make([]*slotAcc, 0, len(bySlot))
+	for _, sa := range bySlot {
+		if sa.agg.Eligible <= 0 {
 			continue
 		}
-		slotList = append(slotList, agg)
+		slotList = append(slotList, sa)
 	}
 	sort.Slice(slotList, func(i, j int) bool {
-		return slotList[i].BucketAt.Before(slotList[j].BucketAt)
+		return slotList[i].agg.BucketAt.Before(slotList[j].agg.BucketAt)
 	})
 	if len(slotList) > 24 {
 		slotList = slotList[len(slotList)-24:]
@@ -484,8 +566,11 @@ func buildBusinessSparklines(
 	res.P95TTFTMs = make([]*int, 0, len(slotList))
 	res.SuccessRatio = make([]float64, 0, len(slotList))
 	res.Requests = make([]int64, 0, len(slotList))
+	res.RPM = make([]float64, 0, len(slotList))
 
-	for _, agg := range slotList {
+	slotFullMin := slotInterval.Minutes()
+	for _, sa := range slotList {
+		agg := sa.agg
 		res.Timestamps = append(res.Timestamps, agg.BucketAt.UTC())
 		if agg.HasCacheData() {
 			v := finiteFloat(roundRatio4(agg.CacheHitRatio()))
@@ -502,6 +587,25 @@ func buildBusinessSparklines(
 		succRatio := finiteFloat(roundRatio4(float64(agg.Succeeded) / float64(agg.Eligible)))
 		res.SuccessRatio = append(res.SuccessRatio, succRatio)
 		res.Requests = append(res.Requests, agg.Eligible)
+
+		denomMin := slotFullMin
+		if agg.BucketAt.Add(slotInterval).After(now) {
+			var covered float64
+			for _, sp := range sa.subSpans {
+				covered += sp
+			}
+			elapsed := now.Sub(agg.BucketAt).Minutes()
+			if elapsed > covered {
+				covered = elapsed
+			}
+			if covered < 1.0 {
+				covered = 1.0
+			}
+			if covered < denomMin {
+				denomMin = covered
+			}
+		}
+		res.RPM = append(res.RPM, round1(float64(agg.Eligible)/denomMin))
 	}
 	return res
 }
@@ -530,10 +634,12 @@ func buildProviderHealthGrid(
 		return a
 	}
 
+	provMins := make(map[int64]struct{})
 	for _, b := range attProvBuckets35m {
 		if b.BucketAt.Before(now5mCut) || b.ProviderRef == "" {
 			continue
 		}
+		provMins[b.BucketAt.UTC().Truncate(time.Minute).Unix()] = struct{}{}
 		a := getAcc(b.ProviderRef)
 		a.eligible += b.Eligible
 		a.succeeded += b.Succeeded
@@ -564,6 +670,10 @@ func buildProviderHealthGrid(
 		}
 	}
 
+	provDenom := 5.0
+	if float64(len(provMins)) > provDenom {
+		provDenom = float64(len(provMins))
+	}
 	grid := make([]providerHealthRow, 0, len(perProv))
 	for ref, a := range perProv {
 		succRatio := 0.0
@@ -587,6 +697,7 @@ func buildProviderHealthGrid(
 			ProviderRef:      ref,
 			ProviderName:     resolveProviderName(ref, provNames),
 			Eligible:         a.eligible,
+			RPM:              round1(float64(a.eligible) / provDenom),
 			Failed:           a.failed,
 			SuccessRatio:     succRatio,
 			Rescued:          a.rescued,
@@ -794,9 +905,9 @@ func (s *Server) handleKline(w http.ResponseWriter, r *http.Request, _ string) {
 	}
 
 	switch metric {
-	case "failure", "latency", "cache":
+	case "failure", "latency", "cache", "rpm":
 	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported metric (want failure, latency, or cache)"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported metric (want failure, latency, cache, or rpm)"})
 		return
 	}
 
@@ -818,20 +929,23 @@ func (s *Server) handleKline(w http.ResponseWriter, r *http.Request, _ string) {
 		suppGrain = domain.GrainAttemptModelProvider
 	}
 
-	primaryBuckets := s.loadKlineBuckets(ctx, primaryGrain, from, to, prefer5m)
-	primaryBuckets = filterBuckets(primaryBuckets, model, provider, family)
+	primaryRaw, primary5mCutoff := s.loadKlineBuckets(ctx, primaryGrain, from, to, prefer5m)
+	primaryBuckets := filterBuckets(primaryRaw, model, provider, family)
 	usedFallbackGrain := false
 	if len(primaryBuckets) == 0 && suppGrain != "" {
-		primaryBuckets = filterBuckets(s.loadKlineBuckets(ctx, suppGrain, from, to, prefer5m), model, provider, family)
+		suppPrimaryRaw, suppCutoff := s.loadKlineBuckets(ctx, suppGrain, from, to, prefer5m)
+		primaryBuckets = filterBuckets(suppPrimaryRaw, model, provider, family)
+		primary5mCutoff = suppCutoff
 		usedFallbackGrain = true
 	}
 
 	var suppBuckets []domain.TrafficBucket
 	if !usedFallbackGrain && suppGrain != "" {
-		suppBuckets = filterBuckets(s.loadKlineBuckets(ctx, suppGrain, from, to, prefer5m), model, provider, family)
+		suppRaw, _ := s.loadKlineBuckets(ctx, suppGrain, from, to, prefer5m)
+		suppBuckets = filterBuckets(suppRaw, model, provider, family)
 	}
 
-	candles := buildKlineCandles(primaryBuckets, suppBuckets, interval, metric, primaryGrain, usedFallbackGrain)
+	candles := buildKlineCandles(primaryBuckets, suppBuckets, interval, metric, primaryGrain, usedFallbackGrain, primary5mCutoff, now)
 	baseline := computeKlineBaseline(candles, metric)
 	hasCacheData := bucketsHaveCacheData(primaryBuckets) || bucketsHaveCacheData(suppBuckets)
 
@@ -861,7 +975,9 @@ func (s *Server) handleKline(w http.ResponseWriter, r *http.Request, _ string) {
 	})
 }
 
-func (s *Server) loadKlineBuckets(ctx context.Context, grain domain.Grain, from, to time.Time, prefer5m bool) []domain.TrafficBucket {
+// loadKlineBuckets loads buckets and returns tailFrom: any bucket with BucketAt < tailFrom is a 5m bucket
+// (span 5m); any bucket with BucketAt >= tailFrom (or when tailFrom.IsZero()) is a 1m bucket (span 1m).
+func (s *Server) loadKlineBuckets(ctx context.Context, grain domain.Grain, from, to time.Time, prefer5m bool) ([]domain.TrafficBucket, time.Time) {
 	if prefer5m {
 		b5, _ := s.store.ListTrafficBuckets5m(ctx, s.sourceID, grain, from, to)
 		if len(b5) > 0 {
@@ -874,17 +990,21 @@ func (s *Server) loadKlineBuckets(ctx context.Context, grain domain.Grain, from,
 					b5 = append(b5, b1Tail...)
 				}
 			}
-			return b5
+			return b5, tailFrom
 		}
 		b1, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, grain, from, to)
-		return b1
+		return b1, time.Time{}
 	}
 	b1, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, grain, from, to)
 	if len(b1) > 0 {
-		return b1
+		return b1, time.Time{}
 	}
 	b5, _ := s.store.ListTrafficBuckets5m(ctx, s.sourceID, grain, from, to)
-	return b5
+	if len(b5) > 0 {
+		latest5m := b5[len(b5)-1].BucketAt.UTC()
+		return b5, latest5m.Add(5 * time.Minute)
+	}
+	return b5, time.Time{}
 }
 
 func filterBuckets(buckets []domain.TrafficBucket, model, provider, family string) []domain.TrafficBucket {
@@ -915,14 +1035,24 @@ func buildKlineCandles(
 	metric string,
 	primaryGrain domain.Grain,
 	usedFallback bool,
+	fiveMinCutoff time.Time,
+	now time.Time,
 ) []klineCandle {
 	if len(primary) == 0 {
 		return []klineCandle{}
 	}
 
+	subSpanMin := func(ts time.Time) float64 {
+		if !fiveMinCutoff.IsZero() && ts.UTC().Before(fiveMinCutoff) {
+			return 5.0
+		}
+		return 1.0
+	}
+
 	type subPoint struct {
-		ts time.Time
-		b  domain.TrafficBucket
+		ts      time.Time
+		spanMin float64
+		b       domain.TrafficBucket
 	}
 
 	// Fold rows sharing the exact sub-bucket timestamp first (needed when model=="" or provider=="").
@@ -946,7 +1076,8 @@ func buildKlineCandles(
 
 	subs := make([]subPoint, 0, len(bySubTS))
 	for _, b := range bySubTS {
-		subs = append(subs, subPoint{ts: b.BucketAt.UTC(), b: *b})
+		ts := b.BucketAt.UTC()
+		subs = append(subs, subPoint{ts: ts, spanMin: subSpanMin(ts), b: *b})
 	}
 	sort.Slice(subs, func(i, j int) bool { return subs[i].ts.Before(subs[j].ts) })
 
@@ -988,13 +1119,14 @@ func buildKlineCandles(
 	}
 
 	type candleAcc struct {
-		slotTS   time.Time
-		hasVal   bool
-		open     float64
-		high     float64
-		low      float64
-		close    float64
-		agg      domain.TrafficBucket
+		slotTS     time.Time
+		coveredMin float64
+		hasVal     bool
+		open       float64
+		high       float64
+		low        float64
+		close      float64
+		agg        domain.TrafficBucket
 	}
 
 	slots := make(map[int64]*candleAcc)
@@ -1036,7 +1168,11 @@ func buildKlineCandles(
 			} else {
 				val = roundRatio4(sp.b.CacheHitRatio())
 			}
+		case "rpm":
+			val = round1(float64(sp.b.Eligible) / sp.spanMin)
 		}
+
+		ca.coveredMin += sp.spanMin
 
 		if recordVal {
 			if !ca.hasVal {
@@ -1100,7 +1236,26 @@ func buildKlineCandles(
 			ca.open, ca.high, ca.low, ca.close = v, v, v, v
 			ca.hasVal = true
 		}
-		if interval >= time.Hour {
+		denomMin := interval.Minutes()
+		if ca.slotTS.Add(interval).After(now) {
+			covered := ca.coveredMin
+			elapsed := now.Sub(ca.slotTS).Minutes()
+			if elapsed > covered {
+				covered = elapsed
+			}
+			if covered < 1.0 {
+				covered = 1.0
+			}
+			if covered < denomMin {
+				denomMin = covered
+			}
+		}
+		if denomMin < 1.0 {
+			denomMin = 1.0
+		}
+		slotRPM := round1(float64(ca.agg.Eligible) / denomMin)
+
+		if interval >= time.Hour || metric == "rpm" {
 			var aggClose float64
 			hasAgg := false
 			switch metric {
@@ -1114,6 +1269,9 @@ func buildKlineCandles(
 				}
 			case "latency":
 				aggClose = finiteFloat(float64(p95Ms))
+				hasAgg = true
+			case "rpm":
+				aggClose = slotRPM
 				hasAgg = true
 			}
 			if hasAgg {
@@ -1139,6 +1297,7 @@ func buildKlineCandles(
 			Low:               finiteFloat(ca.low),
 			Close:             finiteFloat(ca.close),
 			Requests:          ca.agg.Eligible,
+			RPM:               slotRPM,
 			Failed:            ca.agg.Failed,
 			AffectedUsers:     ca.agg.AffectedUsers,
 			Rescued:           rescued,
@@ -1283,6 +1442,9 @@ func computeKlineBaseline(candles []klineCandle, metric string) float64 {
 	}
 	if metric == "latency" {
 		return finiteFloat(math.Round(med))
+	}
+	if metric == "rpm" {
+		return round1(med)
 	}
 	return finiteFloat(roundRatio4(med))
 }

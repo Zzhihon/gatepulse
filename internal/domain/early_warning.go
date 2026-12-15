@@ -95,6 +95,7 @@ type FamilyHealthRow struct {
 	DegradedProviders     int      `json:"degraded_providers"`
 	ElasticityRatio       float64  `json:"elasticity_ratio"`
 	Eligible5m            int64    `json:"eligible_5m"`
+	RPM5m                 float64  `json:"rpm_5m"`
 	Failed5m              int64    `json:"failed_5m"`
 	Exhausted5m           int64    `json:"exhausted_5m"`
 	FailureRatio5m        float64  `json:"failure_ratio_5m"`

@@ -598,7 +598,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
       model: row.model_ref,
       provider: '',
       title: `${row.model_ref} · 全渠道趋势`,
-      subtitle: `近 5 分钟 ${row.eligible.toLocaleString()} 次请求 · 成功率 ${formatPct(row.success_ratio, 1)} · 可切换失败率 / 时延 / 缓存命中率`,
+      subtitle: `近 5 分钟 ${row.eligible.toLocaleString()} 次请求（${(row.rpm ?? row.eligible / 5).toFixed(1)} rpm）· 成功率 ${formatPct(row.success_ratio, 1)} · 可切换失败率 / 时延 / 缓存 / RPM`,
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -619,7 +619,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
       model: modelRef,
       provider: '',
       title: `${modelRef} · 全渠道趋势`,
-      subtitle: '聚合该模型全部上游通道的历史趋势与异常请求样本，可切换失败率 / 时延 / 缓存命中率',
+      subtitle: '聚合该模型全部上游通道的历史趋势与异常请求样本，可切换失败率 / 时延 / 缓存 / RPM',
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -676,6 +676,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
       failure: '全站请求失败率趋势',
       latency: '全站 P95 时延趋势',
       cache: '全站 Prompt 缓存命中率趋势',
+      rpm: '全站实时请求速率 (RPM) 趋势',
     };
     setTrendTarget({
       kind: 'platform',

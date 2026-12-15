@@ -4,7 +4,7 @@ export type PrevalenceLevel = 'widespread' | 'frequent' | 'localized' | 'isolate
 export type ImpactDomain = 'experience' | 'latency' | 'quota' | 'cost' | 'auth' | 'cache';
 export type ModelHealthStatus = 'healthy' | 'degraded' | 'critical';
 export type KlineRange = '15m' | '1h' | '6h' | '24h' | '7d' | '14d' | '30d';
-export type KlineMetric = 'failure' | 'latency' | 'cache';
+export type KlineMetric = 'failure' | 'latency' | 'cache' | 'rpm';
 
 export interface EvidenceItem {
   code: string;
@@ -116,6 +116,7 @@ export interface FamilyHealthRow {
   degraded_providers: number;
   elasticity_ratio: number;
   eligible_5m: number;
+  rpm_5m?: number;
   failed_5m: number;
   exhausted_5m: number;
   failure_ratio_5m: number;
@@ -190,6 +191,7 @@ export interface MatrixRow {
 export interface ModelHealthRow {
   model_ref: string;
   eligible: number;
+  rpm?: number;
   failed: number;
   success_ratio: number;
   p50_ttft_ms: number;
@@ -216,12 +218,14 @@ export interface BusinessSparklines {
   p95_ttft_ms: (number | null)[];
   success_ratio: (number | null)[];
   requests?: (number | null)[];
+  rpm?: (number | null)[];
 }
 
 export interface ProviderHealthRow {
   provider_ref: string;
   provider_name: string;
   eligible: number;
+  rpm?: number;
   failed: number;
   success_ratio: number;
   rescued: number;
@@ -243,6 +247,9 @@ export interface BusinessHealth {
   p95_ttft_ms: number;
   p95_latency_ms: number;
   avg_tps: number;
+  rpm_5m?: number;
+  rpm_baseline?: number;
+  rpm_peak_5m?: number;
   success_ratio: number;
   success_baseline_ratio: number;
   rescued_count_5m: number;
@@ -291,6 +298,7 @@ export interface KlineCandle {
   low: number;
   close: number;
   requests: number;
+  rpm?: number;
   failed: number;
   affected_users: number;
   rescued: number;
@@ -484,6 +492,7 @@ export interface ClientProtocolRow {
   out_protocol: string;
   converted: boolean;
   requests: number;
+  rpm?: number;
   failed: number;
   interrupted: number;
   failure_ratio: number;
@@ -818,6 +827,7 @@ export interface VIPCustomerImpact {
   top_client_id: string;
   top_model: string;
   requests: number;
+  rpm?: number;
   failed: number;
   failure_ratio: number;
   interrupted: number;

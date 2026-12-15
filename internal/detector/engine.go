@@ -1087,6 +1087,7 @@ type aggBucket struct {
 	supplierCost     domain.Units
 	ttftHist         []int64
 	latencyHist      []int64
+	distinctMins     map[int64]struct{}
 }
 
 func (a *aggBucket) supplyFaultCount() int64 {
@@ -1181,6 +1182,12 @@ func mergeInto(a *aggBucket, b domain.TrafficBucket) {
 	a.supplierCost = domain.AddUnits(a.supplierCost, b.SupplierCostUnits)
 	a.ttftHist = mergeHist(a.ttftHist, b.TTFTHistogram)
 	a.latencyHist = mergeHist(a.latencyHist, b.LatencyHistogram)
+	if !b.BucketAt.IsZero() {
+		if a.distinctMins == nil {
+			a.distinctMins = make(map[int64]struct{})
+		}
+		a.distinctMins[b.BucketAt.UTC().Truncate(time.Minute).Unix()] = struct{}{}
+	}
 }
 
 func mergeHist(dst, src []int64) []int64 {
@@ -1563,6 +1570,11 @@ func computeFamilyHealthFromAgg(
 			status = "precursor"
 		}
 
+		famDenom := 5.0
+		if fa.req5m != nil && float64(len(fa.req5m.distinctMins)) > famDenom {
+			famDenom = float64(len(fa.req5m.distinctMins))
+		}
+
 		rows = append(rows, domain.FamilyHealthRow{
 			Family:                fam,
 			Status:                status,
@@ -1572,6 +1584,7 @@ func computeFamilyHealthFromAgg(
 			DegradedProviders:     degradedProv,
 			ElasticityRatio:       elasticity,
 			Eligible5m:            elig,
+			RPM5m:                 math.Round((float64(elig)/famDenom)*10) / 10,
 			Failed5m:              failed,
 			Exhausted5m:           exhausted,
 			FailureRatio5m:        failRatio,
@@ -1679,4 +1692,12 @@ func mergeAggInto(dst, src *aggBucket) {
 	dst.supplierCost = domain.AddUnits(dst.supplierCost, src.supplierCost)
 	dst.ttftHist = mergeHist(dst.ttftHist, src.ttftHist)
 	dst.latencyHist = mergeHist(dst.latencyHist, src.latencyHist)
+	if len(src.distinctMins) > 0 {
+		if dst.distinctMins == nil {
+			dst.distinctMins = make(map[int64]struct{}, len(src.distinctMins))
+		}
+		for k := range src.distinctMins {
+			dst.distinctMins[k] = struct{}{}
+		}
+	}
 }

@@ -217,7 +217,13 @@ export function SliceDiagnosticDrawer({
           <div className="drawer-kpi-grid">
             <div className="drawer-kpi">
               <div className="drawer-kpi-label">
-                {metric === 'latency' ? 'P95 时延（区间波动）' : metric === 'cache' ? '缓存命中率（区间波动）' : '失败率（区间波动）'}
+                {metric === 'latency'
+                  ? 'P95 时延（区间波动）'
+                  : metric === 'cache'
+                    ? '缓存命中率（区间波动）'
+                    : metric === 'rpm'
+                      ? '请求速率 RPM（区间波动）'
+                      : '失败率（区间波动）'}
               </div>
               <div className="drawer-kpi-val mono">
                 {metric === 'cache' && candle.has_cache_data === false
@@ -238,6 +244,7 @@ export function SliceDiagnosticDrawer({
                 <span className="text-muted"> / {candle.requests.toLocaleString()}</span>
               </div>
               <div className="drawer-kpi-sub mono">
+                {(candle.rpm ?? 0) > 0 ? `${formatMetricValue(candle.rpm ?? 0, 'rpm')} · ` : ''}
                 {candle.rescued > 0 ? `容灾兜底 ${candle.rescued.toLocaleString()} 次` : '无容灾切流'}
               </div>
             </div>

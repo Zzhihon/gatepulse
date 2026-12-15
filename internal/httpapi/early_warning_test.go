@@ -275,4 +275,96 @@ func TestOverviewEarlyWarningRecentShocksAndFamilyKline(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "claude-sonnet-4-6") {
 		t.Fatalf("GPT family kline must exclude non-GPT models")
 	}
+
+	// 3. Check RPM across /api/overview and /api/kline?metric=rpm (15m 1m-buckets + 24h)
+	var ovRPM struct {
+		BusinessHealth struct {
+			RPM5m       float64 `json:"rpm_5m"`
+			RPMBaseline float64 `json:"rpm_baseline"`
+			RPMPeak5m   float64 `json:"rpm_peak_5m"`
+			Sparklines  struct {
+				RPM []float64 `json:"rpm"`
+			} `json:"sparklines"`
+			ModelHealthGrid []struct {
+				ModelRef string  `json:"model_ref"`
+				RPM      float64 `json:"rpm"`
+			} `json:"model_health_grid"`
+			ProviderHealthGrid []struct {
+				ProviderRef string  `json:"provider_ref"`
+				RPM         float64 `json:"rpm"`
+			} `json:"provider_health_grid"`
+		} `json:"business_health"`
+		FamilyHealth []domain.FamilyHealthRow `json:"family_health"`
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+	if err := json.Unmarshal(rec.Body.Bytes(), &ovRPM); err != nil {
+		t.Fatalf("decode overview rpm: %v", err)
+	}
+	if ovRPM.BusinessHealth.RPM5m <= 0 || ovRPM.BusinessHealth.RPMPeak5m < ovRPM.BusinessHealth.RPM5m {
+		t.Fatalf("expected positive rpm_5m and rpm_peak_5m >= rpm_5m, got %+v", ovRPM.BusinessHealth)
+	}
+	if len(ovRPM.BusinessHealth.Sparklines.RPM) == 0 {
+		t.Fatalf("expected non-empty sparklines.rpm")
+	}
+	if len(ovRPM.BusinessHealth.ModelHealthGrid) == 0 || ovRPM.BusinessHealth.ModelHealthGrid[0].RPM <= 0 {
+		t.Fatalf("expected positive model_health_grid[].rpm, got %+v", ovRPM.BusinessHealth.ModelHealthGrid)
+	}
+	if len(ovRPM.BusinessHealth.ProviderHealthGrid) == 0 || ovRPM.BusinessHealth.ProviderHealthGrid[0].RPM <= 0 {
+		t.Fatalf("expected positive provider_health_grid[].rpm, got %+v", ovRPM.BusinessHealth.ProviderHealthGrid)
+	}
+	if len(ovRPM.FamilyHealth) == 0 || ovRPM.FamilyHealth[0].RPM5m <= 0 {
+		t.Fatalf("expected positive family_health[].rpm_5m, got %+v", ovRPM.FamilyHealth)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/kline?range=15m&metric=rpm", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/kline?range=15m&metric=rpm status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var klRPM struct {
+		Metric   string        `json:"metric"`
+		Baseline float64       `json:"baseline"`
+		Candles  []klineCandle `json:"candles"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &klRPM); err != nil {
+		t.Fatalf("decode rpm kline: %v", err)
+	}
+	if klRPM.Metric != "rpm" || len(klRPM.Candles) == 0 || klRPM.Baseline <= 0 {
+		t.Fatalf("unexpected /api/kline?metric=rpm payload: %+v", klRPM)
+	}
+	for _, c := range klRPM.Candles {
+		if c.RPM <= 0 || c.Close <= 0 {
+			t.Fatalf("expected positive candle.RPM and candle.Close in rpm mode: %+v", c)
+		}
+	}
+}
+
+func TestBuildBusinessHealthRPMBoundaryNormalization(t *testing.T) {
+	// At an exact minute boundary, [now-5m, now] includes 6 distinct 1m buckets (t-5m..t).
+	// Flat 100 req/min traffic must report rpm_5m == 100.0 (never inflated to 120.0 > rpm_peak_5m).
+	now := time.Date(2026, 12, 15, 17, 4, 0, 0, time.UTC)
+	now5mCut := now.Add(-5 * time.Minute)
+	var buckets []domain.TrafficBucket
+	for m := 15; m >= 0; m-- {
+		buckets = append(buckets, domain.TrafficBucket{
+			BucketAt:  now.Add(-time.Duration(m) * time.Minute),
+			ModelRef:  "gpt-5.2",
+			Eligible:  100,
+			Succeeded: 100,
+		})
+	}
+	bh := buildBusinessHealth(buckets, nil, nil, now5mCut)
+	if bh.RPM5m != 100.0 {
+		t.Fatalf("expected flat 100 req/min across 6 boundary buckets -> rpm_5m=100.0, got %.1f", bh.RPM5m)
+	}
+	if bh.RPMPeak5m != 100.0 {
+		t.Fatalf("expected rpm_peak_5m=100.0, got %.1f", bh.RPMPeak5m)
+	}
+	if bh.RPMBaseline != 100.0 {
+		t.Fatalf("expected rpm_baseline=100.0 across 10 observed baseline mins, got %.1f", bh.RPMBaseline)
+	}
+	if len(bh.ModelHealthGrid) != 1 || bh.ModelHealthGrid[0].RPM != 100.0 {
+		t.Fatalf("expected model rpm=100.0, got %+v", bh.ModelHealthGrid)
+	}
 }

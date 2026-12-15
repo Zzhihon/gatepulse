@@ -170,6 +170,7 @@ const LATENCY_STEPS = [
 const USD_STEPS = [
   0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100,
 ];
+const RPM_STEPS = [0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000];
 
 /**
  * Computes clean human-rounded Y-axis min/max bounds and ticks around valid data.
@@ -177,10 +178,36 @@ const USD_STEPS = [
  */
 export function computeNiceScale(
   values: number[],
-  mode: 'ratio' | 'latency' | 'usd',
+  mode: 'ratio' | 'latency' | 'usd' | 'rpm',
   tickIntervals = 4,
 ): NiceScaleResult {
   const finite = values.filter((v) => Number.isFinite(v));
+
+  if (mode === 'rpm') {
+    if (finite.length === 0) {
+      return { min: 0, max: 10, ticks: [0, 2.5, 5, 7.5, 10] };
+    }
+    const hiRaw = Math.max(...finite);
+    if (hiRaw <= 0) {
+      return { min: 0, max: 10, ticks: [0, 2.5, 5, 7.5, 10] };
+    }
+    const hi = hiRaw * 1.15;
+    const rawStep = hi / tickIntervals;
+    let step = RPM_STEPS.find((s) => s >= rawStep);
+    if (!step) {
+      const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+      step = Math.ceil(rawStep / mag) * mag;
+    }
+    const min = 0;
+    const max = Math.max(step * 2, Math.ceil(hi / step) * step);
+    const count = Math.max(2, Math.min(5, Math.round(max / step)));
+    const actualStep = max / count;
+    const ticks: number[] = [];
+    for (let i = 0; i <= count; i++) {
+      ticks.push(Number((actualStep * i).toFixed(1)));
+    }
+    return { min, max, ticks };
+  }
 
   if (mode === 'usd') {
     if (finite.length === 0) {

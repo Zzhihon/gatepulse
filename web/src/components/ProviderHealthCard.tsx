@@ -5,6 +5,7 @@ import {
   formatBalanceDisplay,
   formatLatencyMs,
   formatPct,
+  formatRPM,
   isRawUUID,
   keyStateInfo,
   parseCredits,
@@ -108,6 +109,7 @@ function aggregateProvidersFromMatrix(
         provider_ref: agg.provider_ref,
         provider_name: agg.provider_name,
         eligible: agg.eligible,
+        rpm: Math.round((agg.eligible / 5) * 10) / 10,
         failed: agg.failed,
         success_ratio,
         rescued: agg.rescued,
@@ -237,7 +239,7 @@ export function ProviderHealthCard({
 
                   <div className="prov-meta">
                     <span className="mono">
-                      {row.eligible.toLocaleString()} 请求
+                      {row.eligible.toLocaleString()} 请求 · {formatRPM(row.rpm ?? row.eligible / 5)}
                       {row.failed > 0 ? ` · 失败 ${row.failed}` : ''}
                       {row.p95_latency_ms > 0 ? ` · P95 ${formatLatencyMs(row.p95_latency_ms)}` : ''}
                     </span>

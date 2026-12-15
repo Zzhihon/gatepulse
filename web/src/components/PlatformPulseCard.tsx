@@ -4,6 +4,8 @@ import type { BusinessHealth, KlineMetric, OverviewResponse } from '../types/api
 import {
   formatLatencyMs,
   formatPct,
+  formatRPM,
+  formatRPMValue,
   formatShortTime,
   formatSignedPP,
 } from '../utils/format';
@@ -20,12 +22,13 @@ interface PlatformPulseCardProps {
   onOpenPlatformTrend: (metric: KlineMetric) => void;
 }
 
-type PulseTab = 'cache' | 'latency' | 'success';
+type PulseTab = 'cache' | 'latency' | 'success' | 'rpm';
 
 const TABS: Array<{ id: PulseTab; label: string; trendMetric: KlineMetric }> = [
   { id: 'cache', label: '缓存命中', trendMetric: 'cache' },
   { id: 'latency', label: '首字时延', trendMetric: 'latency' },
   { id: 'success', label: '成功率', trendMetric: 'failure' },
+  { id: 'rpm', label: 'RPM', trendMetric: 'rpm' },
 ];
 
 export function PlatformPulseCard({ health, kpis, onOpenPlatformTrend }: PlatformPulseCardProps) {
@@ -53,7 +56,9 @@ export function PlatformPulseCard({ health, kpis, onOpenPlatformTrend }: Platfor
         ? (sparklines?.cache_hit ?? [])
         : tab === 'latency'
           ? (sparklines?.p95_ttft_ms ?? [])
-          : (sparklines?.success_ratio ?? []);
+          : tab === 'rpm'
+            ? (sparklines?.rpm ?? [])
+            : (sparklines?.success_ratio ?? []);
 
     const len = Math.max(timestamps.length, raw.length);
     const items: Array<{ ts: string; val: number | null; valid: boolean }> = [];
@@ -84,13 +89,17 @@ export function PlatformPulseCard({ health, kpis, onOpenPlatformTrend }: Platfor
       ? (hasCacheData ? (health?.cache_hit_ratio ?? latestValid ?? 0) : null)
       : tab === 'latency'
         ? ((health?.p95_ttft_ms ?? 0) > 0 ? health!.p95_ttft_ms : (health?.p95_latency_ms ?? latestValid ?? 0))
-        : (health?.success_ratio ?? (kpis.requests_5m > 0 ? (kpis.requests_5m - kpis.failed_5m) / kpis.requests_5m : 1));
+        : tab === 'rpm'
+          ? (health?.rpm_5m ?? latestValid ?? (kpis.requests_5m > 0 ? Math.round((kpis.requests_5m / 5) * 10) / 10 : 0))
+          : (health?.success_ratio ?? (kpis.requests_5m > 0 ? (kpis.requests_5m - kpis.failed_5m) / kpis.requests_5m : 1));
 
   const baselineVal = useMemo(() => {
     if (tab === 'cache') {
       if ((health?.cache_hit_baseline_ratio ?? 0) > 0) return health!.cache_hit_baseline_ratio;
     } else if (tab === 'success') {
       if ((health?.success_baseline_ratio ?? 0) > 0) return health!.success_baseline_ratio;
+    } else if (tab === 'rpm') {
+      if ((health?.rpm_baseline ?? 0) > 0) return health!.rpm_baseline!;
     }
     if (validVals.length === 0) return null;
     const sorted = [...validVals].sort((a, b) => a - b);
@@ -112,15 +121,19 @@ export function PlatformPulseCard({ health, kpis, onOpenPlatformTrend }: Platfor
           : currentVal !== null && currentVal >= 2500
             ? 'text-warn'
             : ''
-        : currentVal !== null && currentVal < 0.90
-          ? 'text-crit'
-          : currentVal !== null && currentVal < 0.97
-            ? 'text-warn'
-            : 'text-cobalt';
+        : tab === 'rpm'
+          ? 'text-cobalt'
+          : currentVal !== null && currentVal < 0.90
+            ? 'text-crit'
+            : currentVal !== null && currentVal < 0.97
+              ? 'text-warn'
+              : 'text-cobalt';
 
   const formatVal = (v: number | null) => {
     if (v === null || !Number.isFinite(v)) return '—';
-    return tab === 'latency' ? formatLatencyMs(v) : formatPct(v, 1);
+    if (tab === 'latency') return formatLatencyMs(v);
+    if (tab === 'rpm') return formatRPM(v);
+    return formatPct(v, 1);
   };
 
   const deltaLabel = useMemo(() => {
@@ -132,13 +145,19 @@ export function PlatformPulseCard({ health, kpis, onOpenPlatformTrend }: Platfor
       const sign = diffMs > 0 ? '+' : '';
       return `较中位 ${sign}${Math.abs(diffMs) >= 1000 ? `${(diffMs / 1000).toFixed(2)}s` : `${Math.round(diffMs)}ms`}`;
     }
+    if (tab === 'rpm') {
+      if (baselineVal <= 0) return `峰值 ${formatRPM(health?.rpm_peak_5m ?? currentVal)}`;
+      const pct = Math.round(((currentVal - baselineVal) / baselineVal) * 100);
+      return `较基线 ${pct >= 0 ? '+' : ''}${pct}% · 峰值 ${formatRPMValue(health?.rpm_peak_5m ?? currentVal)}`;
+    }
     return `较基线 ${formatSignedPP(currentVal - baselineVal, 1)}`;
-  }, [currentVal, baselineVal, tab]);
+  }, [currentVal, baselineVal, tab, health?.rpm_peak_5m]);
 
   const deltaCls = useMemo(() => {
     if (currentVal === null || baselineVal === null) return 'text-muted';
     if (tab === 'cache') return currentVal - baselineVal <= -0.05 ? 'text-crit' : 'text-ok';
     if (tab === 'success') return currentVal - baselineVal <= -0.02 ? 'text-crit' : 'text-ok';
+    if (tab === 'rpm') return baselineVal >= 5 && currentVal >= baselineVal * 1.8 ? 'text-warn' : 'text-muted';
     return currentVal > baselineVal * 1.25 ? 'text-warn' : 'text-muted';
   }, [currentVal, baselineVal, tab]);
 
@@ -159,7 +178,7 @@ export function PlatformPulseCard({ health, kpis, onOpenPlatformTrend }: Platfor
     if (baselineVal !== null && Number.isFinite(baselineVal) && (tab !== 'cache' || baselineVal > 0)) {
       vals.push(baselineVal);
     }
-    return computeNiceScale(vals, tab === 'latency' ? 'latency' : 'ratio', 3);
+    return computeNiceScale(vals, tab === 'latency' ? 'latency' : tab === 'rpm' ? 'rpm' : 'ratio', 3);
   }, [validVals, baselineVal, tab]);
 
   const ySpan = Math.max(0.0001, scale.max - scale.min);
