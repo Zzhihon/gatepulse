@@ -112,6 +112,7 @@ type LLMConfig struct {
 type NotifyConfig struct {
 	CooldownMinutes  int             `yaml:"cooldown_minutes"`
 	MinAffectedUsers int             `yaml:"min_affected_users"`
+	MaxPushesPerHour int             `yaml:"max_pushes_per_hour"`
 	Telegram         TelegramConfig  `yaml:"telegram"`
 	Webhook          WebhookConfig   `yaml:"webhook"`
 	SreNautix        SreNautixConfig `yaml:"srenautix"`
@@ -204,6 +205,7 @@ func Default() Config {
 		Notify: NotifyConfig{
 			CooldownMinutes:  30,
 			MinAffectedUsers: 3,
+			MaxPushesPerHour: 4,
 			Telegram: TelegramConfig{
 				APIBase: "https://api.telegram.org",
 			},

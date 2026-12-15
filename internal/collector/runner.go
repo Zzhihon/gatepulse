@@ -35,9 +35,10 @@ type Runner struct {
 	lastError       string
 	consecFails     int
 	lastSnap        *domain.PublicSnapshot
-	lastFastMetrics domain.MetricEvidence
-	lastPushByKey   map[string]pushRecord
-	subscribers     map[chan string]struct{}
+	lastFastMetrics    domain.MetricEvidence
+	lastPushByKey      map[string]pushRecord
+	recentFiringPushes []time.Time
+	subscribers        map[chan string]struct{}
 
 	backfillMu    sync.Mutex
 	backfillState BackfillStatus
@@ -937,19 +938,19 @@ func (r *Runner) enqueuePushIfEligible(ctx context.Context, p domain.Phenomenon,
 
 	cooldownMin := r.cfg.Notify.CooldownMinutes
 	if cooldownMin <= 0 {
-		cooldownMin = 15
+		cooldownMin = 30
 	}
 	cooldown := time.Duration(cooldownMin) * time.Minute
 
 	// Family-first dedup: suppress child model/provider pushes when the parent family is active
-	// or fired within cooldown, unless the child is a confirmed balance/quota fact.
+	// or fired within cooldown, unless the child is a confirmed active balance/quota stop with real traffic.
+	isConfirmedAccountFact := p.Confidence == domain.ConfidenceConfirmed &&
+		(p.Cause == domain.CauseBalanceZero || p.Cause == domain.CauseBalancePaused || p.Cause == domain.CauseQuotaConfirmed)
 	if p.EntityKind != "family" {
 		fam := p.Family
 		if fam == "" && p.ModelRef != "" {
 			fam = domain.ModelFamily(p.ModelRef)
 		}
-		isConfirmedAccountFact := p.Confidence == domain.ConfidenceConfirmed &&
-			(p.Cause == domain.CauseBalanceZero || p.Cause == domain.CauseBalancePaused || p.Cause == domain.CauseQuotaConfirmed)
 		if fam != "" && !isConfirmedAccountFact {
 			if activeFamilies[fam] || r.withinCooldown("family:"+fam, now, cooldown) {
 				return
@@ -957,41 +958,54 @@ func (r *Runner) enqueuePushIfEligible(ctx context.Context, p domain.Phenomenon,
 		}
 	}
 
-	minUsers := r.cfg.Notify.MinAffectedUsers
+	minUsers := int64(r.cfg.Notify.MinAffectedUsers)
 	if minUsers < 1 {
-		minUsers = 1
+		minUsers = 3
+	}
+	earlyUsers := minUsers - 1
+	if earlyUsers < 2 {
+		earlyUsers = 2
+	}
+
+	// Never buzz operator phone for failover-rescued single-channel glitches where users were protected.
+	if p.FailoverRescue && p.EntityKind != "family" && !isConfirmedAccountFact {
+		return
 	}
 
 	hasConfirmedSlopeJump := false
 	for _, ev := range p.Evidence {
-		if (ev.Code == "family_ttft_slope" || ev.Code == "latency_ttft_slope") && ev.Passed && ev.MetricV >= 2.5 {
+		if (ev.Code == "family_ttft_slope" || ev.Code == "latency_ttft_slope") && ev.Passed && ev.MetricV >= 3.0 {
 			hasConfirmedSlopeJump = true
 			break
 		}
 	}
 
-	// Hard anti-false-positive guard for Red Critical pushes:
-	// - Family/model/pool-exhausted criticals MUST have >= 5 actual failed requests (never push Red at 0% failure!).
-	// - Generic degraded criticals MUST NOT be 100% failover-rescued and MUST have >= 8 failures.
-	isRed := (p.Cause == domain.CauseFamilyOutage && p.FailedRequests >= 5) ||
-		(p.Cause == domain.CausePoolExhausted && p.FailedRequests >= 5) ||
-		(p.Cause == domain.CauseModelSupply && p.FailedRequests >= 5) ||
+	// High-impact Red Critical gate: ONLY genuine multi-user user-facing outages or large-scale pool exhaustion.
+	isRed := (p.Cause == domain.CauseFamilyOutage && p.FailedRequests >= 12 && p.FailureRatio >= 0.25 &&
+		(p.AffectedUsers >= minUsers || (p.FailedRequests >= 30 && p.FailureRatio >= 0.40))) ||
+		(p.Cause == domain.CausePoolExhausted &&
+			((p.AffectedUsers >= earlyUsers && p.FailedRequests >= 10) || (p.FailedRequests >= 25 && p.FailureRatio >= 0.40))) ||
+		(p.Cause == domain.CauseModelSupply && p.FailedRequests >= 12 && p.AffectedUsers >= minUsers) ||
 		p.Cause == domain.CauseProxyEgress ||
-		p.ConfirmedFact ||
-		(!p.FailoverRescue && p.Lifecycle == domain.LifecycleDegraded && p.FailedRequests >= 8 &&
-			((p.AffectedUsers >= int64(minUsers) && p.FailureRatio >= 0.30) ||
-				(p.FailedRequests >= 15 && p.FailureRatio >= 0.40)))
+		(!p.FailoverRescue && p.Lifecycle == domain.LifecycleDegraded &&
+			p.AffectedUsers >= minUsers && p.FailedRequests >= 15 && p.FailureRatio >= 0.40)
 
-	// Yellow Precursor anti-noise guard:
-	// - Never push a 0-failure Yellow alert unless a high-volume >=2.5x TTFT slope jump is verified against 30m baseline.
-	// - Require 2 consecutive abnormal ticks (2m hold) unless failures already spiked (>=10 failed & >=20% ratio).
-	yellowHoldOK := p.ConsecutiveAbnormal >= 2 || (p.FailedRequests >= 10 && p.FailureRatio >= 0.20)
-	yellowHasSignal := p.FailedRequests >= 3 || (p.EligibleRequests >= 20 && hasConfirmedSlopeJump)
-	isYellow := !isRed && yellowHoldOK && yellowHasSignal && ((p.EntityKind == "family" && p.Cause == domain.CauseFamilyPrecursor && p.EligibleRequests >= 15) ||
-		(!p.FailoverRescue && p.Cause == domain.CauseLatencyDegradation && p.EligibleRequests >= 20 && p.P95TTFTMs >= 25000 && hasConfirmedSlopeJump) ||
-		(p.Lifecycle == domain.LifecycleDegraded &&
-			((!p.FailoverRescue && (p.Cause == domain.CauseProviderOutage || p.Cause == domain.CauseAuthFailure || p.Cause == domain.CauseSuspectedQuota)) ||
-				(p.FailoverRescue && p.FailedRequests >= 20 && (p.Cause == domain.CauseSuspectedQuota || p.Cause == domain.CauseAuthFailure)))))
+	// High-signal Yellow Precursor gate:
+	// - Family-level precursors ONLY (never noisy standalone provider blips), requiring meaningful active
+	//   traffic (>=30 reqs), 3 consecutive abnormal minutes (eliminates 1-2m jitter), and either
+	//   multi-user failure pressure (>=2 users, >=8 failed, >=12%) or a >=3.0x TTFT jump (>=30s).
+	// - Confirmed balance/quota stop on an actively-used provider (downgraded to Yellow unless Red user impact),
+	//   with a >=60m cooldown so ops sees it once without repeated nagging.
+	isFamilyYellow := p.EntityKind == "family" &&
+		p.Cause == domain.CauseFamilyPrecursor &&
+		p.EligibleRequests >= 30 &&
+		p.ConsecutiveAbnormal >= 3 &&
+		((p.AffectedUsers >= earlyUsers && p.FailedRequests >= 8 && p.FailureRatio >= 0.12) ||
+			(hasConfirmedSlopeJump && p.P95TTFTMs >= 30000))
+
+	isConfirmedSupplyYellow := isConfirmedAccountFact && (p.EligibleRequests >= 10 || p.FailedRequests >= 5)
+
+	isYellow := !isRed && (isFamilyYellow || isConfirmedSupplyYellow)
 
 	if !isRed && !isYellow {
 		return
@@ -999,11 +1013,15 @@ func (r *Runner) enqueuePushIfEligible(ctx context.Context, p domain.Phenomenon,
 
 	prev, hasPrev := r.getLastPush(p.Fingerprint)
 
+	// Global hourly firing budget prevents alert fatigue during multi-provider storms.
+	// Red criticals get +2 emergency headroom over max_pushes_per_hour; resolved notifications are never capped.
+	maxPerHour := r.cfg.Notify.MaxPushesPerHour
+	if maxPerHour <= 0 {
+		maxPerHour = 4
+	}
+
 	// Fixed deterministic outbox sequence per episode:
 	//   seq=1: Yellow precursor, seq=2: Red critical, seq=3: Green resolved.
-	// Combined with INSERT OR IGNORE on (episode_id, channel, seq), this guarantees:
-	//   - Yellow -> Red always upgrades cleanly (even across process restarts)
-	//   - Restarting while an episode is ongoing never duplicates an already-sent Red or Yellow push.
 	if isRed {
 		if hasPrev && prev.episodeID == p.EpisodeID && prev.tier == "critical" {
 			return
@@ -1012,20 +1030,30 @@ func (r *Runner) enqueuePushIfEligible(ctx context.Context, p domain.Phenomenon,
 		if !escalatingFromYellow && hasPrev && prev.tier == "critical" && now.Sub(prev.sentAt) < cooldown {
 			return
 		}
+		if r.recentFiringCount(now) >= maxPerHour+2 {
+			return
+		}
 		if err := r.dispatcher.EnqueueAt(ctx, p, 2, "firing", "critical", r.cfg.Server.PublicBaseURL, channels, now); err == nil {
 			r.recordPush(p, "critical", now)
 		}
 		return
 	}
 
-	// Yellow precursor push: once per episode (seq=1), never after Red already fired, respects per-key cooldown
+	// Yellow precursor push: once per episode (seq=1), never after Red already fired, respects cooldown & hourly cap
 	if hasPrev && prev.episodeID == p.EpisodeID {
 		return
 	}
 	if episodeAlreadyFired, _ := r.store.HasOutboxForEpisode(ctx, p.EpisodeID, "", []string{"pending", "sent", "degraded"}); episodeAlreadyFired {
 		return
 	}
-	if hasPrev && now.Sub(prev.sentAt) < cooldown {
+	effectiveCooldown := cooldown
+	if isConfirmedSupplyYellow && effectiveCooldown < 60*time.Minute {
+		effectiveCooldown = 60 * time.Minute
+	}
+	if hasPrev && now.Sub(prev.sentAt) < effectiveCooldown {
+		return
+	}
+	if r.recentFiringCount(now) >= maxPerHour {
 		return
 	}
 	if err := r.dispatcher.EnqueueAt(ctx, p, 1, "firing", "precursor", r.cfg.Server.PublicBaseURL, channels, now); err == nil {
@@ -1050,6 +1078,19 @@ func (r *Runner) withinCooldown(key string, now time.Time, cooldown time.Duratio
 	return now.Sub(rec.sentAt) < cooldown
 }
 
+func (r *Runner) recentFiringCount(now time.Time) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	cutoff := now.Add(-time.Hour)
+	count := 0
+	for _, ts := range r.recentFiringPushes {
+		if !ts.Before(cutoff) {
+			count++
+		}
+	}
+	return count
+}
+
 func (r *Runner) recordPush(p domain.Phenomenon, tier string, now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1061,6 +1102,14 @@ func (r *Runner) recordPush(p domain.Phenomenon, tier string, now time.Time) {
 	if p.EntityKind == "family" && p.EntityRef != "" {
 		r.lastPushByKey["family:"+p.EntityRef] = rec
 	}
+	cutoff := now.Add(-time.Hour)
+	kept := r.recentFiringPushes[:0]
+	for _, ts := range r.recentFiringPushes {
+		if !ts.Before(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	r.recentFiringPushes = append(kept, now)
 }
 
 func cloneMetricEvidence(in domain.MetricEvidence) domain.MetricEvidence {

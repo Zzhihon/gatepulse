@@ -215,13 +215,13 @@ func TestTwoTierTelegramLifecycleAntiZombieAndFamilyDedup(t *testing.T) {
 			{
 				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainRequestModel,
 				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "all",
-				Eligible: 50, Succeeded: 46, Failed: 4, AffectedUsers: 2, TimedOut: 4,
+				Eligible: 50, Succeeded: 43, Failed: 7, AffectedUsers: 2, TimedOut: 7,
 				TTFTHistogram: histSpike35s, LatencyHistogram: histSpike35s,
 			},
 			{
 				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
 				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-cm",
-				Eligible: 25, Succeeded: 23, Failed: 2, AffectedUsers: 2, TimedOut: 2,
+				Eligible: 25, Succeeded: 20, Failed: 5, AffectedUsers: 2, TimedOut: 5,
 				TTFTHistogram: histSpike35s, LatencyHistogram: histSpike35s,
 			},
 			{
@@ -241,15 +241,15 @@ func TestTwoTierTelegramLifecycleAntiZombieAndFamilyDedup(t *testing.T) {
 		},
 	}
 	runner.RunOnce(ctx, t1737)
-	// Tick 1 is below 2-tick hold: must NOT push yet (filters 1-minute transient jitter)
+	runner.RunOnce(ctx, t1737.Add(time.Minute))
+	// Ticks 1-2 are below 3-minute sustained hold: must NOT push yet (eliminates 1-2m transient jitter)
 	tgMu.Lock()
 	if len(tgMessages) != 0 {
-		t.Fatalf("expected 2-tick anti-jitter hold to suppress 1-tick Yellow push, got %d: %v", len(tgMessages), tgMessages)
+		t.Fatalf("expected 3-tick anti-jitter hold to suppress 1-2 tick Yellow push, got %d: %v", len(tgMessages), tgMessages)
 	}
 	tgMu.Unlock()
 
-	// Sustained across ticks 2 & 3 (p95 >= 30s for 2 consecutive ticks): MUST fire exactly 1 Yellow message!
-	runner.RunOnce(ctx, t1737.Add(time.Minute))
+	// Sustained across tick 3 (ConsecutiveAbnormal == 3): MUST fire exactly 1 Yellow message!
 	runner.RunOnce(ctx, t1737.Add(2*time.Minute))
 	// Repeat 1 minute later (still Yellow): MUST NOT spam a duplicate Yellow message!
 	runner.RunOnce(ctx, t1737.Add(3*time.Minute))
@@ -395,7 +395,7 @@ func TestTwoTierTelegramLifecycleAntiZombieAndFamilyDedup(t *testing.T) {
 	}
 	tgMu.Unlock()
 
-	// --- Phase F: Confirmed child balance/quota fact bypasses family-first dedup even while GPT family is active ---
+	// --- Phase F: Confirmed child balance/quota fact with active traffic pushes concise Yellow (not scary Red outage) ---
 	tConfirmed := tFlap.Add(time.Minute)
 	balChecked := tConfirmed.Add(-time.Minute)
 	gw.mu.Lock()
@@ -408,8 +408,111 @@ func TestTwoTierTelegramLifecycleAntiZombieAndFamilyDedup(t *testing.T) {
 	gw.mu.Unlock()
 	runner.RunOnce(ctx, tConfirmed)
 	tgMu.Lock()
-	if len(tgMessages) != 4 || !strings.Contains(tgMessages[3], "余额耗尽") {
-		t.Fatalf("expected confirmed child balance_exhausted to bypass family-first dedup, got %d messages: %v", len(tgMessages), tgMessages)
+	if len(tgMessages) != 4 || !strings.Contains(tgMessages[3], "余额耗尽") || !strings.Contains(tgMessages[3], "🟡") {
+		t.Fatalf("expected confirmed child balance_exhausted to push concise Yellow warning, got %d messages: %v", len(tgMessages), tgMessages)
+	}
+	tgMu.Unlock()
+}
+
+// TestAntiOverloadPushGates validates that low-impact noise (1-user blips, failover-rescued channels,
+// standalone provider latency, and storms exceeding max_pushes_per_hour) never overload Telegram.
+func TestAntiOverloadPushGates(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "overload.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var tgMu sync.Mutex
+	var tgMessages []string
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		tgMu.Lock()
+		tgMessages = append(tgMessages, payload.Text)
+		tgMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tgSrv.Close()
+
+	cfg := config.Default()
+	cfg.Gateway.Type = "cchp"
+	cfg.PublicStatus.Enabled = false
+	cfg.Notify.CooldownMinutes = 30
+	cfg.Notify.MinAffectedUsers = 3
+	cfg.Notify.MaxPushesPerHour = 2
+	cfg.Notify.Telegram = config.TelegramConfig{Enabled: true, BotToken: "tok", ChatID: "-100", APIBase: tgSrv.URL}
+
+	disp := notify.NewDispatcher(st, notify.NewTelegramNotifier(cfg.Notify.Telegram))
+	runner := NewRunner(cfg, &scriptedGateway{id: "cchp-prod"}, nil, nil, st, nil, disp, nil)
+	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+
+	// 1. Single-user 15-failure blip -> MUST NOT push
+	runner.enqueuePushIfEligible(ctx, domain.Phenomenon{
+		ID: "p1", Fingerprint: "fp1", EpisodeID: "ep1", EntityKind: "provider", EntityRef: "prov-1",
+		ModelRef: "gpt-6.3", Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseProviderOutage,
+		EligibleRequests: 25, FailedRequests: 15, FailureRatio: 0.60, AffectedUsers: 1,
+		ConsecutiveAbnormal: 4, OpenedAt: now, UpdatedAt: now,
+	}, map[string]bool{}, now)
+
+	// 2. Failover-rescued provider outage (users protected) -> MUST NOT push
+	runner.enqueuePushIfEligible(ctx, domain.Phenomenon{
+		ID: "p2", Fingerprint: "fp2", EpisodeID: "ep2", EntityKind: "provider", EntityRef: "prov-2",
+		ModelRef: "gpt-6.3", Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseProviderOutage,
+		FailoverRescue: true, RescuedRatio: 0.95,
+		EligibleRequests: 40, FailedRequests: 30, FailureRatio: 0.75, AffectedUsers: 5,
+		ConsecutiveAbnormal: 4, OpenedAt: now, UpdatedAt: now,
+	}, map[string]bool{}, now)
+
+	// 3. Standalone provider latency spike -> MUST NOT push
+	runner.enqueuePushIfEligible(ctx, domain.Phenomenon{
+		ID: "p3", Fingerprint: "fp3", EpisodeID: "ep3", EntityKind: "provider", EntityRef: "prov-3",
+		ModelRef: "gpt-6.3", Lifecycle: domain.LifecycleEmerging, Cause: domain.CauseLatencyDegradation,
+		EligibleRequests: 40, FailedRequests: 2, FailureRatio: 0.05, AffectedUsers: 3, P95TTFTMs: 45000,
+		Evidence: []domain.EvidenceItem{{Code: "latency_ttft_slope", Passed: true, MetricV: 3.5}},
+		ConsecutiveAbnormal: 4, OpenedAt: now, UpdatedAt: now,
+	}, map[string]bool{}, now)
+
+	disp.FlushDue(ctx, now)
+	tgMu.Lock()
+	if len(tgMessages) != 0 {
+		t.Fatalf("expected 0 Telegram pushes for single-user / rescued / standalone latency noise, got %d: %v", len(tgMessages), tgMessages)
+	}
+	tgMu.Unlock()
+
+	// 4. Global hourly cap (MaxPushesPerHour=2): 3 distinct family Yellow precursors -> only first 2 fire!
+	for i, fam := range []string{"GPT", "Claude", "Gemini"} {
+		runner.enqueuePushIfEligible(ctx, domain.Phenomenon{
+			ID: fmt.Sprintf("pf_%d", i), Fingerprint: fmt.Sprintf("fpf_%d", i), EpisodeID: fmt.Sprintf("epf_%d", i),
+			EntityKind: "family", EntityRef: fam, EntityDisplay: fam + " 全系", Family: fam,
+			Lifecycle: domain.LifecycleEmerging, Cause: domain.CauseFamilyPrecursor,
+			EligibleRequests: 50, FailedRequests: 10, FailureRatio: 0.20, AffectedUsers: 3,
+			ConsecutiveAbnormal: 3, OpenedAt: now, UpdatedAt: now,
+		}, map[string]bool{}, now)
+	}
+	disp.FlushDue(ctx, now)
+	tgMu.Lock()
+	if len(tgMessages) != 2 {
+		t.Fatalf("expected global hourly cap (2/hr) to limit Yellow firing pushes to 2, got %d: %v", len(tgMessages), tgMessages)
+	}
+	tgMu.Unlock()
+
+	// Resolved for epf_0 MUST still be allowed even when hourly firing cap is full!
+	resAt := now.Add(5 * time.Minute)
+	runner.enqueuePushIfEligible(ctx, domain.Phenomenon{
+		ID: "pf_0", Fingerprint: "fpf_0", EpisodeID: "epf_0",
+		EntityKind: "family", EntityRef: "GPT", EntityDisplay: "GPT 全系", Family: "GPT",
+		Lifecycle: domain.LifecycleResolved, Cause: domain.CauseFamilyPrecursor,
+		OpenedAt: now, UpdatedAt: resAt, ResolvedAt: &resAt,
+	}, map[string]bool{}, resAt)
+	disp.FlushDue(ctx, resAt)
+	tgMu.Lock()
+	if len(tgMessages) != 3 || !strings.Contains(tgMessages[2], "✅") {
+		t.Fatalf("expected Resolved notification to bypass hourly firing cap, got %d: %v", len(tgMessages), tgMessages)
 	}
 	tgMu.Unlock()
 }
