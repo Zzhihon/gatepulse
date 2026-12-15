@@ -10,7 +10,7 @@ import type {
 } from '../types/api';
 
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-const LEGACY_PREFIX_RE = /^(?:\[(?:穿透\s*\d+\s*人|容灾救回[^\]]*|已救回[^\]]*|单用户[^\]]*|供给[^\]]*)\]\s*)+/;
+const LEGACY_PREFIX_RE = /^(?:\[(?:穿透\s*\d+\s*人|容灾救回[^\]]*|已救回[^\]]*|单用户[^\]]*|供给[^\]]*|家族[^\]]*|早鸟[^\]]*|先兆[^\]]*|候选耗尽[^\]]*)\]\s*)+/;
 const ZERO_SHARE_ONE_USER_RE = /[（(]\s*仅\s*1\s*人\s*[，,]\s*占比\s*0+(?:\.0+)?%\s*[）)]/g;
 const ZERO_USER_CLAUSE_RE = /[（(]\s*仅\s*0\s*人(?:[^）)]*)[）)]/g;
 const ZERO_SHARE_TRAIL_RE = /[，,]\s*(?:单用户)?占比\s*0+(?:\.0+)?%/g;
@@ -30,6 +30,10 @@ function stripEntityPrefix(raw: string | undefined, p: Phenomenon, prov: string,
         title,
         sanitizeText(p.entity_display, prov),
         p.entity_display ?? '',
+        p.family ? `${p.family} 全系` : '',
+        p.family ?? '',
+        p.entity_kind === 'family' && p.entity_ref ? `${p.entity_ref} 全系` : '',
+        p.entity_kind === 'family' ? (p.entity_ref ?? '') : '',
         p.model_ref && p.provider_ref ? `${p.model_ref} @ ${p.provider_ref}` : '',
         p.model_ref && p.provider_name ? `${p.model_ref} @ ${p.provider_name}` : '',
         p.model_ref ?? '',
@@ -594,7 +598,79 @@ export function resolveIssueProviderName(p: Phenomenon): string {
   return p.provider_ref ? `渠道(${p.provider_ref.slice(0, 6)})` : '平台全通道';
 }
 
+export function formatFamilyDisplay(name?: string): string {
+  const raw = (name ?? '').trim();
+  if (!raw) return '模型家族';
+  if (raw.includes('全系') || raw.includes('家族')) return raw;
+  return `${raw} 全系`;
+}
+
+export function formatMinutesAgo(minutesAgo?: number, iso?: string): string {
+  let mins = typeof minutesAgo === 'number' && Number.isFinite(minutesAgo) ? minutesAgo : NaN;
+  if (!Number.isFinite(mins) && iso) {
+    const ts = new Date(iso).getTime();
+    if (Number.isFinite(ts)) {
+      mins = Math.max(0, (Date.now() - ts) / 60_000);
+    }
+  }
+  if (!Number.isFinite(mins) || mins < 1) return '刚刚';
+  const rounded = Math.round(mins);
+  if (rounded < 60) return `${rounded} 分钟前`;
+  const hrs = Math.floor(rounded / 60);
+  const rem = rounded % 60;
+  return rem > 0 ? `${hrs} 小时 ${rem} 分前` : `${hrs} 小时前`;
+}
+
+export function formatShockDuration(seconds?: number): string {
+  if (!Number.isFinite(seconds) || (seconds ?? 0) < 60) return '不足 1 分钟';
+  const mins = Math.max(1, Math.round((seconds ?? 0) / 60));
+  if (mins < 60) return `${mins} 分钟`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `${hrs} 小时 ${rem} 分` : `${hrs} 小时`;
+}
+
+export function familyStatusInfo(status?: string): {
+  label: string;
+  cls: 'ok' | 'warn' | 'degraded' | 'crit';
+  badgeCls: 'ok' | 'warn' | 'crit';
+} {
+  switch (status) {
+    case 'outage':
+      return { label: '家族中断', cls: 'crit', badgeCls: 'crit' };
+    case 'degraded':
+      return { label: '通道受损', cls: 'degraded', badgeCls: 'warn' };
+    case 'precursor':
+      return { label: '黄灯先兆', cls: 'warn', badgeCls: 'warn' };
+    case 'healthy':
+    default:
+      return { label: '通道健康', cls: 'ok', badgeCls: 'ok' };
+  }
+}
+
+export function issueSpecialBadges(
+  issue: Pick<Phenomenon, 'is_precursor' | 'cause'>,
+): Array<{ label: string; cls: 'warn' | 'crit' }> {
+  const badges: Array<{ label: string; cls: 'warn' | 'crit' }> = [];
+  if (issue.cause === 'gateway_pool_exhausted') {
+    badges.push({ label: '候选耗尽 20002', cls: 'crit' });
+  }
+  if (issue.cause === 'family_supply_outage') {
+    badges.push({ label: '家族级波动', cls: 'crit' });
+  }
+  if (issue.is_precursor || issue.cause === 'family_supply_precursor') {
+    badges.push({ label: '黄灯先兆', cls: 'warn' });
+  }
+  return badges;
+}
+
 export function displayIssueTitle(p: Phenomenon): string {
+  if (p.entity_kind === 'family') {
+    const raw = (p.entity_display || p.family || p.entity_ref || '').trim();
+    if (raw) {
+      return formatFamilyDisplay(raw);
+    }
+  }
   const prov = resolveIssueProviderName(p);
   if (p.model_ref && p.provider_ref) {
     return `${p.model_ref} @ ${prov}`;
@@ -617,6 +693,11 @@ export function displayIssueSubtitle(p: Phenomenon): string {
   }
 
   if (!text) {
+    if (p.entity_kind === 'family') {
+      return p.is_precursor || p.cause === 'family_supply_precursor'
+        ? `${cause} · 多通道首字或配额压力抬头`
+        : `${cause} · 家族级可用通道受影响`;
+    }
     if (p.single_user_loop && p.affected_users <= 1) return `${cause} · 单用户偶发`;
     return cause;
   }
@@ -678,6 +759,12 @@ export function causeLabel(cause?: string): string {
       return '疑似订阅打满';
     case 'possible_quota_pressure':
       return '额度压力抬头';
+    case 'gateway_pool_exhausted':
+      return '候选耗尽 20002';
+    case 'family_supply_precursor':
+      return '家族供给先兆';
+    case 'family_supply_outage':
+      return '家族级波动';
     case 'model_supply_incident':
       return '模型级供给波动';
     case 'provider_outage':

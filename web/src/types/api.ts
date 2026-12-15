@@ -100,6 +100,75 @@ export interface Phenomenon {
   prevalence_level?: PrevalenceLevel | string;
   prevalence_score?: number;
   impact_domain?: ImpactDomain | string;
+  family?: string;
+  is_precursor?: boolean;
+  resolution_kind?: 'recovered' | 'quiet_retired' | string;
+}
+
+export type FamilyHealthStatus = 'healthy' | 'precursor' | 'degraded' | 'outage';
+
+export interface FamilyHealthRow {
+  family: string;
+  status: FamilyHealthStatus | string;
+  models: string[];
+  active_providers: number;
+  healthy_providers: number;
+  degraded_providers: number;
+  elasticity_ratio: number;
+  eligible_5m: number;
+  failed_5m: number;
+  exhausted_5m: number;
+  failure_ratio_5m: number;
+  affected_users_5m: number;
+  p50_ttft_ms: number;
+  p95_ttft_ms: number;
+  baseline_p95_ttft_ms: number;
+  ttft_slope_ratio: number;
+  cooldown_transitions_3m: number;
+  active_phenomenon_id?: string;
+  precursor_reasons: string[];
+}
+
+export interface RecentShock {
+  id: string;
+  entity_kind: string;
+  entity_ref: string;
+  entity_display: string;
+  family?: string;
+  model_ref?: string;
+  provider_ref?: string;
+  cause: string;
+  cause_label: string;
+  headline: string;
+  severity: 'warning' | 'critical' | string;
+  opened_at: string;
+  resolved_at: string;
+  duration_seconds: number;
+  minutes_ago: number;
+  peak_failure_ratio: number;
+  failed_requests: number;
+  affected_users: number;
+  p95_ttft_ms: number;
+  resolution_kind: 'recovered' | 'quiet_retired' | string;
+  public_draft: string;
+}
+
+export interface EarlyWarningStatus {
+  telegram_enabled: boolean;
+  fast_metrics_available: boolean;
+  exhausted_burst_2m: number;
+  cooldown_burst_3m: number;
+  active_precursors: number;
+  active_criticals: number;
+  recent_shocks_count: number;
+  last_push_at?: string;
+  last_push_status?: string;
+}
+
+export interface PhenomenonDetailResponse {
+  phenomenon: Phenomenon;
+  events?: unknown[];
+  feedback?: unknown[];
 }
 
 export interface MatrixRow {
@@ -210,6 +279,9 @@ export interface OverviewResponse {
   single_user_feed: Phenomenon[];
   resolved_feed: Phenomenon[];
   matrix: MatrixRow[];
+  family_health?: FamilyHealthRow[];
+  recent_shocks?: RecentShock[];
+  early_warning?: EarlyWarningStatus;
 }
 
 export interface KlineCandle {
@@ -235,6 +307,7 @@ export interface KlineCandle {
 }
 
 export interface KlineResponse {
+  family?: string;
   model: string;
   provider: string;
   provider_name: string;

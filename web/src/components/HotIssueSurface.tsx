@@ -38,6 +38,7 @@ import {
   formatUSD,
   impactDomainLabel,
   isRawUUID,
+  issueSpecialBadges,
   opportunityTaxInfo,
   prevalenceInfo,
 } from '../utils/format';
@@ -80,6 +81,20 @@ interface HotIssueSurfaceProps {
 type SurfaceMode = 'leaderboard' | 'heatmap';
 
 const HIGH_SIGNAL_LEVELS = new Set(['widespread', 'frequent', 'localized']);
+
+function isProminentIssue(it: Phenomenon): boolean {
+  if (HIGH_SIGNAL_LEVELS.has(it.prevalence_level ?? '')) return true;
+  if (it.entity_kind === 'family') return true;
+  if (it.is_precursor) return true;
+  if (
+    it.cause === 'family_supply_precursor' ||
+    it.cause === 'family_supply_outage' ||
+    it.cause === 'gateway_pool_exhausted'
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function shortKeyLabel(providerName: string, providerRef: string, keyName: string, keyRef: string): string {
   const prov = cleanProviderDisplay(providerName, providerRef);
@@ -124,7 +139,7 @@ export function HotIssueSurface({
   const [viewMode, setViewMode] = useState<SurfaceMode>('leaderboard');
 
   const highSignalIssues = useMemo(
-    () => activeIssues.filter((it) => HIGH_SIGNAL_LEVELS.has(it.prevalence_level ?? '')),
+    () => activeIssues.filter(isProminentIssue),
     [activeIssues],
   );
 
@@ -195,35 +210,68 @@ export function HotIssueSurface({
   const renderFaultRow = (issue: Phenomenon, idx: number, resolved: boolean) => {
     const rank = idx + 1;
     const prev = prevalenceInfo(issue.prevalence_level);
+    const specialBadges = issueSpecialBadges(issue);
+    const isPrecursor = Boolean(issue.is_precursor || issue.cause === 'family_supply_precursor');
+    const isCritCause =
+      issue.cause === 'gateway_pool_exhausted' || issue.cause === 'family_supply_outage';
+    const effectivePrevCls: 'crit' | 'warn' | 'cobalt' | 'neutral' =
+      prev.cls === 'neutral'
+        ? isCritCause
+          ? 'crit'
+          : isPrecursor || issue.entity_kind === 'family'
+            ? 'warn'
+            : prev.cls
+        : prev.cls;
+    const effectivePrevLabel =
+      prev.cls === 'neutral'
+        ? isCritCause
+          ? '高优'
+          : isPrecursor
+            ? '先兆'
+            : issue.entity_kind === 'family'
+              ? '家族'
+              : prev.label
+        : prev.label;
     const score = Math.max(8, Math.min(100, Math.round(issue.prevalence_score ?? issue.hot_score ?? 25)));
     const rankCls = resolved
       ? ''
-      : prev.cls === 'crit' || (rank <= 2 && HIGH_SIGNAL_LEVELS.has(issue.prevalence_level ?? ''))
+      : effectivePrevCls === 'crit' || isCritCause || (rank <= 2 && isProminentIssue(issue))
         ? 'top-crit'
-        : prev.cls === 'warn' || prev.cls === 'cobalt'
+        : effectivePrevCls === 'warn' || effectivePrevCls === 'cobalt' || isPrecursor
           ? 'top-warn'
           : '';
     const failCls =
       issue.failure_ratio >= 0.4 ? 'text-crit' : issue.failure_ratio >= 0.12 ? 'text-warn' : 'text-muted';
     const latMs = issue.p95_latency_ms || issue.p95_ttft_ms;
     const subtitle = formatBalanceDisplay(displayIssueSubtitle(issue));
+    const isQuietRetired = resolved && issue.resolution_kind === 'quiet_retired';
+    const rowToneCls = resolved
+      ? ''
+      : isCritCause
+        ? 'is-family-crit'
+        : isPrecursor
+          ? 'is-precursor'
+          : '';
 
     return (
       <button
         key={issue.id}
         type="button"
-        className="lb-row"
+        className={`lb-row ${rowToneCls}`}
         onClick={() => onSelectIssue(issue)}
       >
         <span className={`lb-rank ${rankCls}`}>#{rank}</span>
 
         <div className="lb-prev-col">
-          <span className={`badge badge-${resolved ? 'ok' : prev.cls}`}>
-            {resolved ? '已恢复' : prev.label}
+          <span
+            className={`badge badge-${isQuietRetired ? 'neutral' : resolved ? 'ok' : effectivePrevCls}`}
+            title={isQuietRetired ? '流量自然回落后静默归档' : undefined}
+          >
+            {isQuietRetired ? '静默退潮' : resolved ? '已恢复' : effectivePrevLabel}
           </span>
           <div className="heat-track" title={`普遍度热度 ${score}`}>
             <div
-              className={`heat-fill ${resolved ? 'ok' : prev.cls}`}
+              className={`heat-fill ${resolved ? 'ok' : effectivePrevCls}`}
               style={{ width: `${score}%` }}
             />
           </div>
@@ -234,6 +282,11 @@ export function HotIssueSurface({
             <span className="lb-title" title={displayIssueTitle(issue)}>
               {displayIssueTitle(issue)}
             </span>
+            {specialBadges.map((b) => (
+              <span key={b.label} className={`badge badge-${b.cls} lb-domain-tag`}>
+                {b.label}
+              </span>
+            ))}
             <span className="badge badge-neutral lb-domain-tag">
               {impactDomainLabel(issue.impact_domain)}
             </span>
@@ -919,16 +972,29 @@ function HeatmapView({
 
   const renderTile = (issue: Phenomenon, sizeCls: 'large' | 'compact') => {
     const prev = prevalenceInfo(issue.prevalence_level);
+    const specialBadges = issueSpecialBadges(issue);
+    const isPrecursor = Boolean(issue.is_precursor || issue.cause === 'family_supply_precursor');
+    const isCritCause =
+      issue.cause === 'gateway_pool_exhausted' || issue.cause === 'family_supply_outage';
+    const effCls =
+      prev.cls === 'neutral'
+        ? isCritCause
+          ? 'crit'
+          : isPrecursor || issue.entity_kind === 'family'
+            ? 'warn'
+            : prev.cls
+        : prev.cls;
     const heatCls = resolved
       ? 'heat-ok'
-      : prev.cls === 'crit'
+      : effCls === 'crit'
         ? 'heat-crit'
-        : prev.cls === 'warn'
+        : effCls === 'warn'
           ? 'heat-warn'
-          : prev.cls === 'cobalt'
+          : effCls === 'cobalt'
             ? 'heat-cobalt'
             : 'heat-stone';
     const weight = Math.max(0.85, (issue.prevalence_score ?? issue.hot_score ?? 35) / 50);
+    const isQuietRetired = resolved && issue.resolution_kind === 'quiet_retired';
 
     return (
       <button
@@ -939,9 +1005,14 @@ function HeatmapView({
         onClick={() => onSelectIssue(issue)}
       >
         <div className="tm-top">
-          <span className={`badge badge-${resolved ? 'ok' : prev.cls}`}>
-            {resolved ? '已恢复' : prev.label}
+          <span className={`badge badge-${isQuietRetired ? 'neutral' : resolved ? 'ok' : effCls}`}>
+            {isQuietRetired ? '静默退潮' : resolved ? '已恢复' : prev.label}
           </span>
+          {specialBadges.map((b) => (
+            <span key={b.label} className={`badge badge-${b.cls} tm-domain-pill`}>
+              {b.label}
+            </span>
+          ))}
           <span className="badge badge-neutral tm-domain-pill">
             {impactDomainLabel(issue.impact_domain)}
           </span>

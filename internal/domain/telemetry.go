@@ -336,8 +336,12 @@ type MetricEvidence struct {
 	RateLimitCooldowns5m  int64   `json:"rate_limit_cooldowns_5m"`
 	AuthCooldowns5m       int64   `json:"auth_cooldowns_5m"`
 	JournalLagSeconds     float64 `json:"journal_lag_seconds"`
-	GlobalRescuedRate5m   float64 `json:"global_rescued_rate_5m"`
-	GlobalExhaustedRate5m float64 `json:"global_exhausted_rate_5m"`
+	GlobalRescuedRate5m   float64          `json:"global_rescued_rate_5m"`
+	GlobalExhaustedRate5m float64          `json:"global_exhausted_rate_5m"`
+	ExhaustedBurst2m      int64            `json:"exhausted_burst_2m,omitempty"`
+	CooldownBurst3m       int64            `json:"cooldown_burst_3m,omitempty"`
+	CooldownsByProvider   map[string]int64 `json:"cooldowns_by_provider,omitempty"`
+	FastFaultsByProvider  map[string]int64 `json:"fast_faults_by_provider,omitempty"`
 }
 
 // LogEvidenceKind enumerates strictly predefined safe log queries (no arbitrary LogQL).

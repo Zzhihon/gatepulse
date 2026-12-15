@@ -43,3 +43,17 @@ func TestCCHPRequiresDSN(t *testing.T) {
 		t.Fatalf("expected validation error when gateway.type=cchp without dsn")
 	}
 }
+
+func TestTelegramEnvOverrides(t *testing.T) {
+	t.Setenv("GATEPULSE_TELEGRAM_ENABLED", "true")
+	t.Setenv("GATEPULSE_TELEGRAM_BOT_TOKEN", "bot-secret-token")
+	t.Setenv("GATEPULSE_TELEGRAM_CHAT_ID", "-1001234567890")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load env overrides failed: %v", err)
+	}
+	if !cfg.Notify.Telegram.Enabled || cfg.Notify.Telegram.BotToken != "bot-secret-token" || cfg.Notify.Telegram.ChatID != "-1001234567890" {
+		t.Fatalf("unexpected telegram config after env overrides: %+v", cfg.Notify.Telegram)
+	}
+}

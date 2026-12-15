@@ -1,0 +1,278 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Zzhihon/gatepulse/internal/collector"
+	"github.com/Zzhihon/gatepulse/internal/config"
+	"github.com/Zzhihon/gatepulse/internal/domain"
+	"github.com/Zzhihon/gatepulse/internal/ports"
+	"github.com/Zzhihon/gatepulse/internal/store/sqlite"
+)
+
+type staticFastMetricsStub struct {
+	ev domain.MetricEvidence
+}
+
+func (s staticFastMetricsStub) Evidence(context.Context, domain.EntityRef, domain.Window) (domain.MetricEvidence, error) {
+	return s.ev, nil
+}
+func (s staticFastMetricsStub) FastPrecursors(context.Context) (domain.MetricEvidence, error) {
+	return s.ev, nil
+}
+
+// TestOverviewEarlyWarningRecentShocksAndFamilyKline verifies:
+// 1. After a GPT meltdown recovers 5m ago (18:01 -> viewed at 18:06), GET /api/overview returns it in recent_shocks,
+//    deduplicating child provider shocks in the same 15m window and excluding 28h quiet-retired zombies.
+// 2. family_health and early_warning status fields follow the exact shared API contract.
+// 3. classifyPrevalence never demotes family, pool-exhausted, confirmed, or high-volume supply faults to "isolated".
+// 4. GET /api/kline?family=GPT returns real aggregated candles across all GPT models.
+func TestOverviewEarlyWarningRecentShocksAndFamilyKline(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Minute)
+	sourceID := "cchp-prod"
+	histBase10s := []int64{0, 0, 0, 0, 0, 20, 80, 0, 0, 0}  // ~9.7s
+	histSpike35s := []int64{0, 0, 0, 0, 0, 0, 20, 74, 6, 0} // 35.0s
+
+	if err := st.SaveSupplySnapshot(ctx, domain.SupplySnapshot{
+		SourceID:    sourceID,
+		CollectedAt: now,
+		Providers: []domain.SupplyProvider{
+			{ProviderRef: "prov-cm", ProviderName: "聪明API", ProviderEnabled: true},
+			{ProviderRef: "prov-routex", ProviderName: "routex", ProviderEnabled: true},
+			{ProviderRef: "prov-anth", ProviderName: "Anthropic Direct", ProviderEnabled: true},
+		},
+		Keys: []domain.SupplyKeyState{
+			{ProviderRef: "prov-cm", ProviderName: "聪明API", ProviderEnabled: true, KeyRef: "k-cm", KeyName: "cm-01", Status: "active"},
+			{ProviderRef: "prov-routex", ProviderName: "routex", ProviderEnabled: true, KeyRef: "k-rx", KeyName: "rx-01", Status: "active"},
+			{ProviderRef: "prov-anth", ProviderName: "Anthropic Direct", ProviderEnabled: true, KeyRef: "k-anth", KeyName: "anth-01", Status: "active"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveSupplySnapshot: %v", err)
+	}
+
+	// Seed 1m buckets across multiple GPT models (gpt-5.4 + gpt-5.3-codex) covering the meltdown [t-25m..t-6m] and recovery [t-5m..t-1m]
+	var buckets []domain.TrafficBucket
+	// Meltdown window at t-15m..t-10m
+	for m := 15; m >= 10; m-- {
+		ts := now.Add(-time.Duration(m) * time.Minute)
+		buckets = append(buckets,
+			domain.TrafficBucket{
+				SourceID: sourceID, BucketAt: ts, Grain: domain.GrainRequestModel,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "all",
+				Eligible: 20, Succeeded: 6, Failed: 14, Exhausted: 10, AffectedUsers: 4,
+				TTFTHistogram: histSpike35s, LatencyHistogram: histSpike35s,
+			},
+			domain.TrafficBucket{
+				SourceID: sourceID, BucketAt: ts, Grain: domain.GrainRequestModel,
+				OrgRef: "all", ModelRef: "gpt-5.3-codex", ProviderRef: "all",
+				Eligible: 10, Succeeded: 5, Failed: 5, Exhausted: 4, AffectedUsers: 2,
+				TTFTHistogram: histSpike35s, LatencyHistogram: histSpike35s,
+			},
+		)
+	}
+	// Baseline [t-30m..t-20m] + live recovered 5m [t-5m..t-1m]
+	for _, m := range []int{25, 22, 4, 2, 1} {
+		ts := now.Add(-time.Duration(m) * time.Minute)
+		buckets = append(buckets,
+			domain.TrafficBucket{
+				SourceID: sourceID, BucketAt: ts, Grain: domain.GrainRequestModel,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "all",
+				Eligible: 30, Succeeded: 29, Failed: 1,
+				TTFTHistogram: histBase10s, LatencyHistogram: histBase10s,
+			},
+			domain.TrafficBucket{
+				SourceID: sourceID, BucketAt: ts, Grain: domain.GrainRequestModel,
+				OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "all",
+				Eligible: 40, Succeeded: 40, Failed: 0,
+				TTFTHistogram: histBase10s, LatencyHistogram: histBase10s,
+			},
+			domain.TrafficBucket{
+				SourceID: sourceID, BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-cm",
+				Eligible: 15, Succeeded: 15, Failed: 0,
+			},
+			domain.TrafficBucket{
+				SourceID: sourceID, BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-routex",
+				Eligible: 15, Succeeded: 14, Failed: 1,
+			},
+			domain.TrafficBucket{
+				SourceID: sourceID, BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "claude-sonnet-4-6", ProviderRef: "prov-anth",
+				Eligible: 40, Succeeded: 40, Failed: 0,
+			},
+		)
+	}
+	if err := st.UpsertTrafficBuckets1m(ctx, buckets); err != nil {
+		t.Fatalf("UpsertTrafficBuckets1m: %v", err)
+	}
+
+	// Seed phenomena:
+	// 1. Recovered GPT family meltdown shock (resolved 5m ago, duration 25m) -> MUST appear in recent_shocks
+	// 2. Child provider shock (gpt-5.4 @ 聪明API) resolved 6m ago -> MUST be deduplicated by parent GPT family shock!
+	// 3. Stale 28h quiet-retired zombie resolved 5m ago -> MUST be excluded from recent_shocks!
+	// 4. Active supply-dominated fault with 1 user & 15 failures -> MUST NOT be classified as "isolated"!
+	res5m := now.Add(-5 * time.Minute)
+	res6m := now.Add(-6 * time.Minute)
+	for _, p := range []domain.Phenomenon{
+		{
+			ID: "ph_gpt_meltdown", Fingerprint: "fp_gpt_fam", EpisodeID: "ep_gpt_fam", SourceID: sourceID,
+			EntityKind: "family", EntityRef: "GPT", EntityDisplay: "GPT 全系", Family: "GPT",
+			Lifecycle: domain.LifecycleResolved, Cause: domain.CauseFamilyOutage, Confidence: domain.ConfidenceConfirmed,
+			HotScore: 88, EligibleRequests: 150, FailedRequests: 95, FailureRatio: 0.633, AffectedUsers: 6, P95TTFTMs: 35000,
+			Headline: "[家族波动 · 穿透 6 人] GPT 全系 · 模型家族大面积波动（失败率 63.3%）",
+			PublicDraft: "【服务状态同步】监测到 GPT 系列模型当前出现较大范围上游响应波动，我们正在紧急扩容与切换可用线路。",
+			ResolutionKind: "recovered",
+			OpenedAt:       now.Add(-30 * time.Minute), UpdatedAt: res5m, ResolvedAt: &res5m,
+		},
+		{
+			ID: "ph_gpt_child_cm", Fingerprint: "fp_gpt_cm", EpisodeID: "ep_gpt_cm", SourceID: sourceID,
+			EntityKind: "provider", EntityRef: "prov-cm", EntityDisplay: "gpt-5.4 @ 聪明API",
+			ModelRef: "gpt-5.4", ProviderRef: "prov-cm", Family: "GPT",
+			Lifecycle: domain.LifecycleResolved, Cause: domain.CauseProviderOutage, Confidence: domain.ConfidenceSuspected,
+			HotScore: 70, EligibleRequests: 40, FailedRequests: 32, FailureRatio: 0.80, AffectedUsers: 3,
+			Headline: "[穿透 3 人] gpt-5.4 @ 聪明API · 疑似：单供应商上游故障",
+			ResolutionKind: "recovered",
+			OpenedAt:       now.Add(-28 * time.Minute), UpdatedAt: res6m, ResolvedAt: &res6m,
+		},
+		{
+			ID: "ph_zombie_retired", Fingerprint: "fp_zomb", EpisodeID: "ep_zomb", SourceID: sourceID,
+			EntityKind: "provider", EntityRef: "prov-old", EntityDisplay: "glm-5 @ old",
+			ModelRef: "glm-5", ProviderRef: "prov-old", Family: "GLM",
+			Lifecycle: domain.LifecycleResolved, Cause: domain.CauseProviderOutage, Confidence: domain.ConfidenceSuspected,
+			HotScore: 60, EligibleRequests: 20, FailedRequests: 12, FailureRatio: 0.60,
+			ResolutionKind: "quiet_retired",
+			OpenedAt:       now.Add(-28 * time.Hour), UpdatedAt: res5m, ResolvedAt: &res5m,
+		},
+		{
+			ID: "ph_active_supply_1u", Fingerprint: "fp_sup_1u", EpisodeID: "ep_sup_1u", SourceID: sourceID,
+			EntityKind: "provider", EntityRef: "prov-routex", EntityDisplay: "gpt-5.4 @ routex",
+			ModelRef: "gpt-5.4", ProviderRef: "prov-routex", Family: "GPT",
+			Lifecycle: domain.LifecycleEmerging, Cause: domain.CauseAuthFailure, Confidence: domain.ConfidenceSuspected,
+			HotScore: 55, EligibleRequests: 20, FailedRequests: 15, FailureRatio: 0.75, AffectedUsers: 1,
+			OpenedAt: now.Add(-3 * time.Minute), UpdatedAt: now,
+		},
+	} {
+		if err := st.UpsertPhenomenon(ctx, p); err != nil {
+			t.Fatalf("UpsertPhenomenon %s: %v", p.ID, err)
+		}
+	}
+
+	// Seed a sent Telegram outbox item so early_warning.last_push_at / last_push_status populate
+	pushTS := now.Add(-5 * time.Minute)
+	if err := st.EnqueueOutbox(ctx, ports.OutboxItem{
+		ID: "ep_gpt_fam_telegram_3", EpisodeID: "ep_gpt_fam", Channel: "telegram",
+		Sequence: 3, Status: "sent", PayloadJSON: `{}`, NextAttempt: pushTS, CreatedAt: pushTS,
+	}); err != nil {
+		t.Fatalf("EnqueueOutbox: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.Auth.Mode = "none"
+	cfg.Notify.Telegram = config.TelegramConfig{Enabled: true, BotToken: "tok", ChatID: "-1001"}
+
+	// Create runner with fast metrics stub and run a single fast-precursor refresh via RunOnce on a stub
+	metStub := staticFastMetricsStub{ev: domain.MetricEvidence{Available: true, ExhaustedBurst2m: 2, CooldownBurst3m: 1}}
+	runner := collector.NewRunner(cfg, &minimalGatewayStub{id: sourceID}, metStub, nil, st, nil, nil, nil)
+	runner.RunOnce(ctx, now)
+
+	srv := New(cfg, st, runner, nil, nil, sourceID)
+	h := srv.Handler(nil)
+
+	// 1. Check GET /api/overview
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var ov struct {
+		FamilyHealth []domain.FamilyHealthRow  `json:"family_health"`
+		RecentShocks []domain.RecentShock      `json:"recent_shocks"`
+		EarlyWarning domain.EarlyWarningStatus `json:"early_warning"`
+		RankedIssues []domain.Phenomenon       `json:"ranked_issues"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+
+	if len(ov.FamilyHealth) < 2 {
+		t.Fatalf("expected >= 2 families (GPT, Claude) in family_health, got %+v", ov.FamilyHealth)
+	}
+	if len(ov.RecentShocks) != 1 || ov.RecentShocks[0].ID != "ph_gpt_meltdown" {
+		t.Fatalf("expected only ph_gpt_meltdown in recent_shocks (child deduped, zombie excluded), got %+v", ov.RecentShocks)
+	}
+	sh := ov.RecentShocks[0]
+	if sh.Severity != "critical" || sh.Family != "GPT" || sh.ResolutionKind != "recovered" || sh.DurationSeconds != 1500 || sh.P95TTFTMs != 35000 {
+		t.Fatalf("unexpected recent_shock payload: %+v", sh)
+	}
+
+	if !ov.EarlyWarning.TelegramEnabled || !ov.EarlyWarning.FastMetricsAvailable ||
+		ov.EarlyWarning.ExhaustedBurst2m != 2 || ov.EarlyWarning.CooldownBurst3m != 1 ||
+		ov.EarlyWarning.RecentShocksCount != 1 || ov.EarlyWarning.LastPushAt == nil || ov.EarlyWarning.LastPushStatus != "sent" {
+		t.Fatalf("unexpected early_warning status: %+v", ov.EarlyWarning)
+	}
+
+	// Verify 1-user supply fault with 15 failures is NOT classified as "isolated"
+	for _, ri := range ov.RankedIssues {
+		if ri.ID == "ph_active_supply_1u" && ri.PrevalenceLevel == "isolated" {
+			t.Fatalf("supply fault with 15 failures must NEVER be classified as isolated: %+v", ri)
+		}
+	}
+	// Directly verify classifyPrevalence on CausePoolExhausted, CauseFamilyOutage, CauseFamilyPrecursor
+	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{EntityKind: "family", Cause: domain.CauseFamilyOutage, AffectedUsers: 1}); lvl != "widespread" {
+		t.Fatalf("expected CauseFamilyOutage -> widespread, got %q", lvl)
+	}
+	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{EntityKind: "model", Cause: domain.CausePoolExhausted, AffectedUsers: 1}); lvl != "widespread" {
+		t.Fatalf("expected CausePoolExhausted -> widespread, got %q", lvl)
+	}
+	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{EntityKind: "family", Cause: domain.CauseFamilyPrecursor, AffectedUsers: 1}); lvl == "isolated" {
+		t.Fatalf("CauseFamilyPrecursor must never be isolated, got %q", lvl)
+	}
+
+	// 2. Check GET /api/kline?family=gpt&range=1h&metric=failure (case-insensitive family filter!)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/kline?family=gpt&range=1h&metric=failure", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/kline?family=gpt status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var kl struct {
+		Model   string        `json:"model"`
+		Family  string        `json:"family"`
+		Candles []klineCandle `json:"candles"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &kl); err != nil {
+		t.Fatalf("decode family kline: %v", err)
+	}
+	if kl.Family != "GPT" || kl.Model != "family:GPT" {
+		t.Fatalf("expected family=GPT model=family:GPT, got family=%q model=%q", kl.Family, kl.Model)
+	}
+	if len(kl.Candles) < 2 {
+		t.Fatalf("expected >= 2 real candles for GPT family meltdown + recovery, got %d", len(kl.Candles))
+	}
+	var sawMeltdownSpike bool
+	for _, c := range kl.Candles {
+		// At meltdown minutes, gpt-5.4 (20 req, 14 fail) + gpt-5.3-codex (10 req, 5 fail) = 30 req, 19 fail (~63.3%)
+		if c.High >= 0.60 && c.Failed >= 19 {
+			sawMeltdownSpike = true
+		}
+	}
+	if !sawMeltdownSpike {
+		t.Fatalf("expected GPT family kline to aggregate gpt-5.4 + gpt-5.3-codex meltdown spike, got %+v", kl.Candles)
+	}
+	if strings.Contains(rec.Body.String(), "claude-sonnet-4-6") {
+		t.Fatalf("GPT family kline must exclude non-GPT models")
+	}
+}

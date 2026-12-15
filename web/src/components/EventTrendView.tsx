@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import type {
   CacheTruthModelRow,
   ExplanationResponse,
+  FamilyHealthRow,
   KlineCandle,
   KlineMetric,
   KlineRange,
@@ -16,6 +17,7 @@ import type {
   PeerProviderSummary,
   Phenomenon,
   ProviderHealthRow,
+  RecentShock,
   TuningCheckpointView,
 } from '../types/api';
 import {
@@ -23,15 +25,18 @@ import {
   causeLabel,
   copyToClipboard,
   displayIssueTitle,
+  familyStatusInfo,
   formatBalanceDisplay,
   formatBucketLabel,
   formatBucketWindow,
   formatCredits,
   formatDurationSec,
+  formatFamilyDisplay,
   formatLatencyMs,
   formatMetricValue,
   formatPct,
   impactDomainLabel,
+  issueSpecialBadges,
   keyStateInfo,
   parseCredits,
   prevalenceInfo,
@@ -48,15 +53,19 @@ import { SessionSamplesPanel } from './SessionSamplesPanel';
 import { OpportunityInvestigationView } from './OpportunityInvestigationView';
 
 export interface TrendTarget {
-  kind: 'issue' | 'model' | 'provider' | 'platform' | 'opportunity';
+  kind: 'issue' | 'model' | 'provider' | 'platform' | 'family' | 'opportunity';
   issue?: Phenomenon;
+  familyRow?: FamilyHealthRow;
+  recentShock?: RecentShock;
   opportunity?: OpportunityItem;
   cacheMatrixRow?: CacheTruthModelRow;
   opportunitySummary?: OpportunitySummary;
   opportunityWindow?: OpportunityWindow;
+  family?: string;
   model?: string;
   provider?: string;
   providerName?: string;
+  initialRange?: KlineRange;
   title: string;
   subtitle: string;
 }
@@ -143,7 +152,7 @@ function FaultEventTrendView({
   onSelectSlice,
   onNotify,
 }: EventTrendViewProps) {
-  const [range, setRange] = useState<KlineRange>('24h');
+  const [range, setRange] = useState<KlineRange>(target.initialRange ?? '24h');
   const [metric, setMetric] = useState<KlineMetric>(initialMetric);
   const [kline, setKline] = useState<KlineResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -156,12 +165,22 @@ function FaultEventTrendView({
   const [explainErr, setExplainErr] = useState<string>('');
   const stageRef = useRef<HTMLDivElement | null>(null);
 
-  const klineRequestKey = `${target.model ?? ''}|${target.provider ?? ''}|${range}|${metric}|${refreshTick}`;
+  const effectiveFamily =
+    target.kind === 'family'
+      ? (target.family || target.familyRow?.family || '')
+      : target.kind === 'issue' && target.issue?.entity_kind === 'family'
+        ? (target.issue.family || target.issue.entity_ref || target.family || '')
+        : '';
+  const klineModel = effectiveFamily ? '' : (target.model ?? '');
+  const klineProvider = effectiveFamily ? '' : (target.provider ?? '');
+
+  const klineRequestKey = `${effectiveFamily}|${klineModel}|${klineProvider}|${range}|${metric}|${refreshTick}`;
 
   useEffect(() => {
     setMetric(initialMetric);
+    setRange(target.initialRange ?? '24h');
     setExplainErr('');
-  }, [initialMetric, target.kind, target.model, target.provider, target.issue?.id]);
+  }, [initialMetric, target.initialRange, target.kind, effectiveFamily, target.model, target.provider, target.issue?.id, target.recentShock?.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -170,8 +189,9 @@ function FaultEventTrendView({
     setHoverIdx(null);
     api
       .kline({
-        model: target.model ?? '',
-        provider: target.provider ?? '',
+        family: effectiveFamily || undefined,
+        model: klineModel,
+        provider: klineProvider,
         range,
         metric,
       })
@@ -193,10 +213,11 @@ function FaultEventTrendView({
     return () => {
       cancelled = true;
     };
-  }, [klineRequestKey, target.model, target.provider, range, metric]);
+  }, [klineRequestKey, effectiveFamily, klineModel, klineProvider, range, metric]);
 
   const candles = kline?.candles ?? [];
   const issue = target.issue ?? null;
+  const familyRow = target.familyRow ?? null;
 
   // Separate valid buckets (respecting has_cache_data === false for V1 cache buckets)
   const validIndices = useMemo(() => {
@@ -219,6 +240,9 @@ function FaultEventTrendView({
     if (metric === 'failure' && issue && issue.baseline_failure_ratio > 0) {
       return issue.baseline_failure_ratio;
     }
+    if (metric === 'latency' && familyRow && familyRow.baseline_p95_ttft_ms > 0) {
+      return familyRow.baseline_p95_ttft_ms;
+    }
     if (validIndices.length === 0) return 0;
     const sorted = validIndices
       .map((i) => candles[i].close)
@@ -226,7 +250,7 @@ function FaultEventTrendView({
       .sort((a, b) => a - b);
     if (sorted.length === 0) return 0;
     return sorted[Math.floor(sorted.length / 2)];
-  }, [kline, metric, issue, candles, validIndices]);
+  }, [kline, metric, issue, familyRow, candles, validIndices]);
 
   // True maximum valid point (never placed on 0.0% or invalid V1 buckets!)
   const peakIdx = useMemo(() => {
@@ -319,15 +343,18 @@ function FaultEventTrendView({
   const currentVal = latestValid
     ? latestValid.close
     : metric === 'failure'
-      ? (issue?.failure_ratio ?? (matchedModelRow ? 1 - matchedModelRow.success_ratio : matchedProviderRow ? 1 - matchedProviderRow.success_ratio : 0))
+      ? (issue?.failure_ratio ?? familyRow?.failure_ratio_5m ?? (matchedModelRow ? 1 - matchedModelRow.success_ratio : matchedProviderRow ? 1 - matchedProviderRow.success_ratio : 0))
       : metric === 'latency'
-        ? (issue?.p95_latency_ms || issue?.p95_ttft_ms || matchedModelRow?.p95_latency_ms || matchedProviderRow?.p95_latency_ms || 0)
+        ? (issue?.p95_latency_ms || issue?.p95_ttft_ms || familyRow?.p95_ttft_ms || matchedModelRow?.p95_latency_ms || matchedProviderRow?.p95_latency_ms || 0)
         : (matchedModelRow?.cache_hit_ratio ?? 0);
 
   const totalReqs = candles.reduce((s, c) => s + c.requests, 0);
   const totalFailed = candles.reduce((s, c) => s + c.failed, 0);
   const totalRescued = candles.reduce((s, c) => s + c.rescued, 0);
-  const peakUsers = candles.reduce((m, c) => Math.max(m, c.affected_users), issue?.affected_users ?? matchedProviderRow?.affected_users ?? 0);
+  const peakUsers = candles.reduce(
+    (m, c) => Math.max(m, c.affected_users),
+    issue?.affected_users ?? familyRow?.affected_users_5m ?? target.recentShock?.affected_users ?? matchedProviderRow?.affected_users ?? 0,
+  );
   const totalSupCredits = candles.reduce((s, c) => s + parseCredits(c.supplier_credits), 0);
   const totalWasteCredits = candles.reduce((s, c) => s + parseCredits(c.wasted_fail_credits), 0);
 
@@ -385,6 +412,31 @@ function FaultEventTrendView({
       .sort((a, b) => b.failure_ratio - a.failure_ratio || b.failed - a.failed || b.eligible - a.eligible);
   }, [target.kind, target.provider, matrix]);
 
+  // Models belonging to this model family (for family trend or family phenomenon view)
+  const familyModels = useMemo(() => {
+    if (!effectiveFamily) return [];
+    const listed = new Set((familyRow?.models ?? []).map((m) => m.toLowerCase()));
+    const famLower = effectiveFamily.toLowerCase();
+    const matched = modelGrid.filter((m) => {
+      const ref = m.model_ref.toLowerCase();
+      if (listed.size > 0) return listed.has(ref);
+      return ref.includes(famLower);
+    });
+    return matched
+      .slice()
+      .sort((a, b) => {
+        if (metric === 'latency') {
+          return (b.p95_ttft_ms || b.p95_latency_ms || 0) - (a.p95_ttft_ms || a.p95_latency_ms || 0);
+        }
+        if (metric === 'cache') {
+          return a.cache_hit_ratio - b.cache_hit_ratio;
+        }
+        if (a.success_ratio !== b.success_ratio) return a.success_ratio - b.success_ratio;
+        return b.failed - a.failed;
+      })
+      .slice(0, 8);
+  }, [effectiveFamily, familyRow?.models, modelGrid, metric]);
+
   // Platform top models sorted by active metric (for platform trend view)
   const sortedPlatformModels = useMemo(() => {
     if (target.kind !== 'platform') return [];
@@ -436,7 +488,14 @@ function FaultEventTrendView({
   };
 
   const handleCopyNotice = async () => {
-    const text = buildGroupNotice(issue, latest, metric, target.title, explanation?.public_notice_hint);
+    const shockDraft = target.recentShock?.public_draft?.trim();
+    const text = buildGroupNotice(
+      issue,
+      latest,
+      metric,
+      target.title,
+      explanation?.public_notice_hint || shockDraft,
+    );
     const ok = await copyToClipboard(text);
     onNotify(ok ? '已复制脱敏群通告到剪贴板' : '复制失败，请手动选中复制');
   };
@@ -469,6 +528,8 @@ function FaultEventTrendView({
   const hoveredCandle = hoverIdx !== null && candles[hoverIdx] ? candles[hoverIdx] : null;
   const hoveredValid = hoveredCandle ? isCandleValidForMetric(hoveredCandle, metric) : false;
   const prev = issue ? prevalenceInfo(issue.prevalence_level) : null;
+  const specialBadges = issue ? issueSpecialBadges(issue) : [];
+  const famStatus = familyRow ? familyStatusInfo(familyRow.status) : null;
 
   const metricLabel = METRICS.find((m) => m.id === metric)?.label ?? '趋势';
   const metricTone = metric === 'cache' ? 'jade' : metric === 'latency' ? 'amber' : 'vermilion';
@@ -505,6 +566,14 @@ function FaultEventTrendView({
           <div className="issue-switcher" aria-label="快捷切换活跃问题">
             {activeIssues.slice(0, 6).map((it, idx) => {
               const p = prevalenceInfo(it.prevalence_level);
+              const dotCls =
+                p.cls !== 'neutral'
+                  ? p.cls
+                  : it.cause === 'gateway_pool_exhausted' || it.cause === 'family_supply_outage'
+                    ? 'crit'
+                    : it.is_precursor || it.cause === 'family_supply_precursor' || it.entity_kind === 'family'
+                      ? 'warn'
+                      : p.cls;
               const isActive = issue?.id === it.id;
               return (
                 <button
@@ -513,7 +582,7 @@ function FaultEventTrendView({
                   className={`issue-pill ${isActive ? 'active' : ''}`}
                   onClick={() => onSwitchIssue(it)}
                 >
-                  <span className={`issue-dot dot-${p.cls}`} />
+                  <span className={`issue-dot dot-${dotCls}`} />
                   <span>#{idx + 1} {displayIssueTitle(it)}</span>
                 </button>
               );
@@ -528,12 +597,45 @@ function FaultEventTrendView({
           <div className="trend-hero-badges">
             {issue && prev ? (
               <>
-                <span className={`badge badge-${prev.cls}`}>{prev.label}</span>
+                {issue.lifecycle === 'resolved' ? (
+                  <span className="badge badge-ok">已恢复</span>
+                ) : (
+                  <span className={`badge badge-${prev.cls}`}>{prev.label}</span>
+                )}
+                {specialBadges.map((b) => (
+                  <span key={b.label} className={`badge badge-${b.cls}`}>
+                    {b.label}
+                  </span>
+                ))}
                 <span className="badge badge-neutral">{impactDomainLabel(issue.impact_domain)}</span>
-                <span className="badge badge-neutral">{causeLabel(issue.cause)}</span>
+                {!specialBadges.some((b) => b.label === causeLabel(issue.cause)) && (
+                  <span className="badge badge-neutral">{causeLabel(issue.cause)}</span>
+                )}
+                {issue.resolution_kind === 'quiet_retired' && (
+                  <span className="badge badge-neutral">静默退潮</span>
+                )}
                 <span className="mono text-muted" style={{ fontSize: 12 }}>
                   {formatDurationSec(issue.duration_seconds)}
                 </span>
+              </>
+            ) : target.kind === 'family' ? (
+              <>
+                <span className="badge badge-cobalt">模型家族趋势</span>
+                {famStatus && (
+                  <span className={`badge badge-${famStatus.badgeCls}`}>{famStatus.label}</span>
+                )}
+                {familyRow && familyRow.active_providers > 0 && (
+                  <span className="badge badge-neutral mono">
+                    {familyRow.healthy_providers}/{familyRow.active_providers} 通道可用
+                  </span>
+                )}
+                {target.recentShock && (
+                  <span
+                    className={`badge ${target.recentShock.severity === 'critical' ? 'badge-crit' : 'badge-warn'}`}
+                  >
+                    近 30m 震荡复盘
+                  </span>
+                )}
               </>
             ) : target.kind === 'model' ? (
               <span className="badge badge-cobalt">模型全渠道趋势</span>
@@ -572,43 +674,81 @@ function FaultEventTrendView({
           </div>
 
           <div className="summary-tile">
-            <div className="summary-label">P95 时延与缓存命中</div>
+            <div className="summary-label">
+              {effectiveFamily && familyRow ? 'P95 首字与基线倍增' : 'P95 时延与缓存命中'}
+            </div>
             <div className="summary-val mono">
               {formatLatencyMs(
                 latest?.p95_ms ||
                   issue?.p95_latency_ms ||
+                  issue?.p95_ttft_ms ||
+                  familyRow?.p95_ttft_ms ||
                   matchedModelRow?.p95_latency_ms ||
                   matchedProviderRow?.p95_latency_ms ||
                   0,
               )}
             </div>
             <div className="summary-sub mono">
-              缓存{' '}
-              {hasCacheData
-                ? formatPct(
-                    (latestValid && metric === 'cache' ? latestValid.close : latest?.has_cache_data ? latest.cache_hit_ratio : matchedModelRow?.cache_hit_ratio) ?? 0,
-                    1,
-                  )
-                : '待开启 V2'}
+              {effectiveFamily && familyRow ? (
+                <>
+                  基线 {formatLatencyMs(familyRow.baseline_p95_ttft_ms)}
+                  {familyRow.ttft_slope_ratio > 0 ? ` · ${familyRow.ttft_slope_ratio.toFixed(1)}×` : ''}
+                </>
+              ) : (
+                <>
+                  缓存{' '}
+                  {hasCacheData
+                    ? formatPct(
+                        (latestValid && metric === 'cache' ? latestValid.close : latest?.has_cache_data ? latest.cache_hit_ratio : matchedModelRow?.cache_hit_ratio) ?? 0,
+                        1,
+                      )
+                    : '待开启 V2'}
+                </>
+              )}
             </div>
           </div>
 
           <div className="summary-tile">
-            <div className="summary-label">上游成本与密钥状态</div>
-            <div className="summary-val mono">
-              {totalSupCredits > 0
-                ? `${totalSupCredits.toFixed(2)} Cr`
-                : `${formatCredits(issue?.supplier_credits || matchedProviderRow?.supplier_credits)} Cr`}
+            <div className="summary-label">
+              {effectiveFamily && familyRow ? '通道弹性与快信号' : '上游成本与密钥状态'}
             </div>
-            <div className="summary-sub">
-              {issue || matchedProviderRow || matchedMatrixRow ? (
-                <>
-                  <span className={`key-inline-${keyState.cls}`}>{keyState.label}</span> · {balanceText}
-                </>
-              ) : (
-                `无效损耗 ${totalWasteCredits.toFixed(2)} Cr`
-              )}
-            </div>
+            {effectiveFamily && familyRow ? (
+              <>
+                <div className="summary-val mono">
+                  <span
+                    className={
+                      familyRow.healthy_providers === 0 && familyRow.active_providers > 0
+                        ? 'text-crit'
+                        : familyRow.degraded_providers > 0
+                          ? 'text-warn'
+                          : 'text-ok'
+                    }
+                  >
+                    {familyRow.healthy_providers}/{familyRow.active_providers} 通道
+                  </span>
+                </div>
+                <div className="summary-sub mono">
+                  20002 ×{familyRow.exhausted_5m} · 3m 冷却 ×{familyRow.cooldown_transitions_3m}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="summary-val mono">
+                  {totalSupCredits > 0
+                    ? `${totalSupCredits.toFixed(2)} Cr`
+                    : `${formatCredits(issue?.supplier_credits || matchedProviderRow?.supplier_credits)} Cr`}
+                </div>
+                <div className="summary-sub">
+                  {issue || matchedProviderRow || matchedMatrixRow ? (
+                    <>
+                      <span className={`key-inline-${keyState.cls}`}>{keyState.label}</span> · {balanceText}
+                    </>
+                  ) : (
+                    `无效损耗 ${totalWasteCredits.toFixed(2)} Cr`
+                  )}
+                </div>
+              </>
+            )}
           </div>
         </div>
       </section>
@@ -842,27 +982,146 @@ function FaultEventTrendView({
             <div className="companion-head">
               <div className="companion-head-title">
                 <h2 className="panel-title">
-                  {target.kind === 'platform'
-                    ? 'Top 影响模型分布'
-                    : target.kind === 'provider'
-                      ? '渠道模型分布与密钥'
-                      : '渠道与密钥对照'}
+                  {effectiveFamily
+                    ? `${formatFamilyDisplay(effectiveFamily)} · 模型分布`
+                    : target.kind === 'platform'
+                      ? 'Top 影响模型分布'
+                      : target.kind === 'provider'
+                        ? '渠道模型分布与密钥'
+                        : '渠道与密钥对照'}
                 </h2>
                 <span className="panel-sub">
-                  {target.kind === 'platform'
-                    ? `按${metricLabel}排序 · 点击下钻`
-                    : target.kind === 'provider'
-                      ? '点击模型查看全渠道对照'
-                      : '点击同模型渠道切换'}
+                  {effectiveFamily
+                    ? `按${metricLabel}排序 · 点击下钻单模型`
+                    : target.kind === 'platform'
+                      ? `按${metricLabel}排序 · 点击下钻`
+                      : target.kind === 'provider'
+                        ? '点击模型查看全渠道对照'
+                        : '点击同模型渠道切换'}
                 </span>
               </div>
-              {target.kind !== 'platform' && (issue || matchedProviderRow || matchedMatrixRow) && (
-                <span className={`badge badge-${keyState.cls}`}>{keyState.label}</span>
+              {effectiveFamily && famStatus ? (
+                <span className={`badge badge-${famStatus.badgeCls}`}>{famStatus.label}</span>
+              ) : (
+                target.kind !== 'platform' &&
+                (issue || matchedProviderRow || matchedMatrixRow) && (
+                  <span className={`badge badge-${keyState.cls}`}>{keyState.label}</span>
+                )
               )}
             </div>
 
             <div className="trend-side-body">
-              {target.kind === 'platform' ? (
+              {effectiveFamily ? (
+                <>
+                  {familyRow && familyRow.precursor_reasons && familyRow.precursor_reasons.length > 0 && (
+                    <div className="side-sub-sec">
+                      <div className="side-sub-title">
+                        <span>实时先兆与弹性信号</span>
+                        <span className="mono text-muted">
+                          弹性 {formatPct(familyRow.elasticity_ratio, 0)}
+                        </span>
+                      </div>
+                      <div className="sig-row">
+                        {familyRow.precursor_reasons.map((reason) => (
+                          <span
+                            key={reason}
+                            className={`sig-chip ${familyRow.status === 'outage' ? 'crit' : 'warn'}`}
+                          >
+                            {reason}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {familyModels.length > 0 ? (
+                    <div className="side-pivot-list">
+                      {familyModels.map((m) => {
+                        const val =
+                          metric === 'latency'
+                            ? (m.p95_ttft_ms || m.p95_latency_ms || 0)
+                            : metric === 'cache'
+                              ? m.cache_hit_ratio
+                              : 1 - m.success_ratio;
+                        const barPct =
+                          metric === 'latency'
+                            ? Math.min(100, Math.max(4, Math.round((val / 10000) * 100)))
+                            : Math.min(100, Math.max(3, Math.round(val * 100)));
+                        const barCls =
+                          metric === 'cache'
+                            ? val < 0.55
+                              ? 'crit'
+                              : val < 0.72
+                                ? 'warn'
+                                : 'ok'
+                            : metric === 'latency'
+                              ? val >= 5000
+                                ? 'crit'
+                                : val >= 2500
+                                  ? 'warn'
+                                  : 'ok'
+                              : val >= 0.1
+                                ? 'crit'
+                                : val >= 0.03
+                                  ? 'warn'
+                                  : 'ok';
+                        const metricText =
+                          metric === 'latency'
+                            ? formatLatencyMs(val)
+                            : metric === 'cache'
+                              ? (m.has_cache_data ?? m.cache_hit_ratio > 0)
+                                ? formatPct(val, 1)
+                                : '无 V2'
+                              : `${formatPct(val, 1)} 失败`;
+
+                        return (
+                          <button
+                            key={m.model_ref}
+                            type="button"
+                            className="side-pivot-row"
+                            onClick={() => onPivotModel(m, metric)}
+                            title={`点击查看 ${m.model_ref} 趋势`}
+                          >
+                            <div className="side-pivot-top">
+                              <span className="side-pivot-name mono">{m.model_ref}</span>
+                              <span className={`mono side-pivot-val text-${barCls}`}>
+                                {metricText}
+                                <ChevronRight size={12} className="side-pivot-arrow" />
+                              </span>
+                            </div>
+                            <div className="peer-bar-track">
+                              <div className={`peer-bar-fill ${barCls}`} style={{ width: `${barPct}%` }} />
+                            </div>
+                            <div className="side-pivot-meta mono">
+                              <span>近 5m {m.eligible.toLocaleString()} 次 · 失败 {m.failed}</span>
+                              <span>
+                                {m.active_issue_count > 0
+                                  ? `${m.active_issue_count} 活跃异常`
+                                  : `波及 ${m.affected_users} 人`}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : familyRow && familyRow.models && familyRow.models.length > 0 ? (
+                    <div className="family-model-chips">
+                      {familyRow.models.map((modelName) => (
+                        <button
+                          key={modelName}
+                          type="button"
+                          className="btn btn-sm mono"
+                          onClick={() => onPivotModelByRef(modelName, metric)}
+                        >
+                          {modelName} <ChevronRight size={11} />
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="insight-list-empty">当前近 5 分钟暂无该家族下属模型活跃明细</div>
+                  )}
+                </>
+              ) : target.kind === 'platform' ? (
                 sortedPlatformModels.length === 0 ? (
                   <div className="insight-list-empty">当前暂无活跃模型统计</div>
                 ) : (

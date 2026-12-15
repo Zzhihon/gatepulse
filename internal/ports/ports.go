@@ -92,6 +92,12 @@ type MetricsAdapter interface {
 	Evidence(ctx context.Context, entity domain.EntityRef, w domain.Window) (domain.MetricEvidence, error)
 }
 
+// FastPrecursorAdapter is an optional MetricsAdapter capability querying lightweight
+// 1m-3m VictoriaMetrics/Prometheus precursor signals on every poll cycle.
+type FastPrecursorAdapter interface {
+	FastPrecursors(ctx context.Context) (domain.MetricEvidence, error)
+}
+
 // StageTimingsAdapter is an optional capability (implemented by Prometheus/VictoriaMetrics or Demo adapters)
 // querying gateway request-lifecycle stage duration histograms (body_read, auth, parse, plan, queue_prepare, prior_attempts, etc.).
 type StageTimingsAdapter interface {
@@ -256,6 +262,8 @@ type Store interface {
 	ListDueOutbox(ctx context.Context, now time.Time, limit int) ([]OutboxItem, error)
 	MarkOutboxResult(ctx context.Context, id, status, lastErr string, nextAttempt time.Time) error
 	DropStaleFiringOutbox(ctx context.Context, episodeID, channel string, resolvedSeq int) error
+	HasOutboxForEpisode(ctx context.Context, episodeID, channel string, statuses []string) (bool, error)
+	LastSentOutbox(ctx context.Context, channel string) (*OutboxItem, error)
 
 	// Governance audit logs & retention GC
 	AppendAuditLog(ctx context.Context, entry domain.AuditLog) error

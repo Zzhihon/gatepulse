@@ -111,7 +111,9 @@ func TestDominantUserShareSingleUserWithoutLargestUserFailures(t *testing.T) {
 		t.Fatalf("expected dominantUserShare()=0 when failed=0, got %v", got)
 	}
 
-	// End-to-end Evaluate check on attempt_model_provider bucket (where largest_user_failures=0 in CCHP SQL)
+	// End-to-end Evaluate check on attempt_model_provider bucket with AuthFailed=9 (supply-dominated):
+	// DominantUserShare is still 1.0 and UUID falls back to #7a3f1b2c, while SingleUserLoop is FALSE
+	// so upstream 401/403 faults hitting 1 active user are never misclassified as single-user loops.
 	now := time.Now().UTC().Truncate(time.Minute)
 	provUUID := "7a3f1b2c-1234-5678-9abc-def012345678"
 	res := Evaluate(EvalInput{
@@ -131,17 +133,36 @@ func TestDominantUserShareSingleUserWithoutLargestUserFailures(t *testing.T) {
 		t.Fatalf("expected 1 phenomenon, got %d", len(res.Phenomena))
 	}
 	p := res.Phenomena[0]
-	if !p.SingleUserLoop {
-		t.Fatalf("expected SingleUserLoop=true for 1 affected user, got %+v", p)
+	if p.SingleUserLoop {
+		t.Fatalf("supply-dominated AuthFailed=9 must NOT be misclassified as SingleUserLoop, got %+v", p)
 	}
 	if p.DominantUserShare != 1.0 {
 		t.Fatalf("expected DominantUserShare=1.0, got %v", p.DominantUserShare)
 	}
-	if !strings.Contains(p.Headline, "仅 1 人，占比 100%") {
-		t.Fatalf("expected headline to report '仅 1 人，占比 100%%', got %q", p.Headline)
-	}
 	if strings.Contains(p.EntityDisplay, provUUID) || !strings.Contains(p.EntityDisplay, "#7a3f1b2c") {
 		t.Fatalf("expected UUID fallback '#7a3f1b2c' when supply lacks provider name, got %q", p.EntityDisplay)
+	}
+
+	// Non-supply 1-user loop (LocalCallerLimited) with LargestUserFailures=0 MUST still report SingleUserLoop=true & 100%
+	resCaller := Evaluate(EvalInput{
+		Now:      now,
+		SourceID: "cchp-prod",
+		ReqModel1m: []domain.TrafficBucket{
+			{
+				SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainRequestModel,
+				OrgRef: "all", ModelRef: "gpt-5.2", ProviderRef: "all",
+				Eligible: 25, Succeeded: 5, Failed: 20,
+				AffectedUsers: 1, AffectedOrgs: 1, LargestUserFailures: 0,
+				LocalCallerLimited: 20,
+			},
+		},
+	})
+	if len(resCaller.Phenomena) != 1 {
+		t.Fatalf("expected 1 caller-loop phenomenon, got %d: %+v", len(resCaller.Phenomena), resCaller.Phenomena)
+	}
+	pc := resCaller.Phenomena[0]
+	if !pc.SingleUserLoop || pc.DominantUserShare != 1.0 || !strings.Contains(pc.Headline, "仅 1 人，占比 100%") {
+		t.Fatalf("expected caller-limited single-user loop with 100%% headline, got %+v", pc)
 	}
 }
 

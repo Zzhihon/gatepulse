@@ -632,6 +632,21 @@ func buildProviderHealthGrid(
 	return nonNilSlice(grid)
 }
 
+func isSupplyCause(c domain.CauseClass) bool {
+	switch c {
+	case domain.CauseQuotaConfirmed, domain.CauseBalancePaused, domain.CauseBalanceZero,
+		domain.CauseLocalSupplyCredit, domain.CauseLocalSupplyCapacity,
+		domain.CauseSuspectedQuota, domain.CausePossibleQuota,
+		domain.CauseModelSupply, domain.CausePoolExhausted,
+		domain.CauseFamilyPrecursor, domain.CauseFamilyOutage,
+		domain.CauseProviderOutage, domain.CauseProxyEgress,
+		domain.CauseAuthFailure, domain.CauseLatencyDegradation:
+		return true
+	default:
+		return false
+	}
+}
+
 func classifyPrevalence(p domain.Phenomenon) (level string, score float64, impactDomain string) {
 	switch p.Cause {
 	case domain.CauseLatencyDegradation:
@@ -647,13 +662,31 @@ func classifyPrevalence(p domain.Phenomenon) (level string, score float64, impac
 		impactDomain = "experience"
 	}
 
-	isIsolated := p.SingleUserLoop || p.Cause == domain.CauseCallerQuotaOrBilling || (!p.FailoverRescue && p.AffectedUsers <= 1)
+	isProtectedFromIsolated := p.EntityKind == "family" ||
+		p.Cause == domain.CausePoolExhausted ||
+		p.Cause == domain.CauseModelSupply ||
+		p.Cause == domain.CauseProxyEgress ||
+		p.Cause == domain.CauseFamilyOutage ||
+		p.Cause == domain.CauseFamilyPrecursor ||
+		p.ConfirmedFact ||
+		(isSupplyCause(p.Cause) && p.FailedRequests >= 10)
+
+	isIsolated := p.SingleUserLoop ||
+		p.Cause == domain.CauseCallerQuotaOrBilling ||
+		(!isProtectedFromIsolated && !p.FailoverRescue && p.AffectedUsers <= 1)
+
 	switch {
 	case isIsolated:
 		level = "isolated"
-	case !p.FailoverRescue && (p.AffectedUsers >= 10 || p.Cause == domain.CauseModelSupply || p.Cause == domain.CauseProxyEgress || (p.AffectedUsers >= 5 && p.FailureRatio >= 0.50)):
+	case !p.FailoverRescue && (p.AffectedUsers >= 10 ||
+		p.Cause == domain.CauseModelSupply ||
+		p.Cause == domain.CauseProxyEgress ||
+		p.Cause == domain.CausePoolExhausted ||
+		p.Cause == domain.CauseFamilyOutage ||
+		(p.AffectedUsers >= 5 && p.FailureRatio >= 0.50)):
 		level = "widespread"
-	case (!p.FailoverRescue && p.AffectedUsers >= 3) || (p.FailoverRescue && p.FailedRequests >= 30 && p.FailureRatio >= 0.50):
+	case (!p.FailoverRescue && (p.AffectedUsers >= 3 || (isSupplyCause(p.Cause) && p.FailedRequests >= 20 && p.FailureRatio >= 0.35))) ||
+		(p.FailoverRescue && p.FailedRequests >= 30 && p.FailureRatio >= 0.50):
 		level = "frequent"
 	default:
 		level = "localized"
@@ -662,6 +695,11 @@ func classifyPrevalence(p domain.Phenomenon) (level string, score float64, impac
 	base := p.HotScore
 	if p.FailoverRescue {
 		base = math.Max(p.HotScore, p.SupplyRisk*0.65)
+	}
+	if p.Cause == domain.CauseFamilyOutage || p.Cause == domain.CausePoolExhausted {
+		base = math.Max(base, 78.0)
+	} else if p.Cause == domain.CauseFamilyPrecursor {
+		base = math.Max(base, 58.0)
 	}
 	userBoost := math.Min(20.0, float64(p.AffectedUsers)*1.5)
 	raw := base*0.80 + userBoost
@@ -711,6 +749,7 @@ func (s *Server) handleKline(w http.ResponseWriter, r *http.Request, _ string) {
 	now := time.Now().UTC()
 
 	model := strings.TrimSpace(r.URL.Query().Get("model"))
+	family := domain.CanonicalModelFamily(r.URL.Query().Get("family"))
 	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
 	rangeParam := strings.TrimSpace(r.URL.Query().Get("range"))
 	if rangeParam == "" {
@@ -780,16 +819,16 @@ func (s *Server) handleKline(w http.ResponseWriter, r *http.Request, _ string) {
 	}
 
 	primaryBuckets := s.loadKlineBuckets(ctx, primaryGrain, from, to, prefer5m)
-	primaryBuckets = filterBuckets(primaryBuckets, model, provider)
+	primaryBuckets = filterBuckets(primaryBuckets, model, provider, family)
 	usedFallbackGrain := false
 	if len(primaryBuckets) == 0 && suppGrain != "" {
-		primaryBuckets = filterBuckets(s.loadKlineBuckets(ctx, suppGrain, from, to, prefer5m), model, provider)
+		primaryBuckets = filterBuckets(s.loadKlineBuckets(ctx, suppGrain, from, to, prefer5m), model, provider, family)
 		usedFallbackGrain = true
 	}
 
 	var suppBuckets []domain.TrafficBucket
 	if !usedFallbackGrain && suppGrain != "" {
-		suppBuckets = filterBuckets(s.loadKlineBuckets(ctx, suppGrain, from, to, prefer5m), model, provider)
+		suppBuckets = filterBuckets(s.loadKlineBuckets(ctx, suppGrain, from, to, prefer5m), model, provider, family)
 	}
 
 	candles := buildKlineCandles(primaryBuckets, suppBuckets, interval, metric, primaryGrain, usedFallbackGrain)
@@ -801,8 +840,14 @@ func (s *Server) handleKline(w http.ResponseWriter, r *http.Request, _ string) {
 		provName = resolveProviderName(provider, s.providerNameMap(ctx))
 	}
 
+	respModel := model
+	if respModel == "" && family != "" {
+		respModel = "family:" + family
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"model":            model,
+		"model":            respModel,
+		"family":           family,
 		"provider":         provider,
 		"provider_name":    provName,
 		"range":            rangeParam,
@@ -842,16 +887,20 @@ func (s *Server) loadKlineBuckets(ctx context.Context, grain domain.Grain, from,
 	return b5
 }
 
-func filterBuckets(buckets []domain.TrafficBucket, model, provider string) []domain.TrafficBucket {
-	if model == "" && provider == "" {
+func filterBuckets(buckets []domain.TrafficBucket, model, provider, family string) []domain.TrafficBucket {
+	if model == "" && provider == "" && family == "" {
 		return buckets
 	}
+	wantFam := strings.ToLower(strings.TrimSpace(family))
 	out := make([]domain.TrafficBucket, 0, len(buckets))
 	for _, b := range buckets {
 		if model != "" && b.ModelRef != model {
 			continue
 		}
 		if provider != "" && b.ProviderRef != provider {
+			continue
+		}
+		if wantFam != "" && strings.ToLower(domain.ModelFamily(b.ModelRef)) != wantFam {
 			continue
 		}
 		out = append(out, b)

@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	_ ports.MetricsAdapter      = (*Adapter)(nil)
-	_ ports.StageTimingsAdapter = (*Adapter)(nil)
+	_ ports.MetricsAdapter       = (*Adapter)(nil)
+	_ ports.FastPrecursorAdapter = (*Adapter)(nil)
+	_ ports.StageTimingsAdapter  = (*Adapter)(nil)
 )
 
 // Adapter queries optional VictoriaMetrics / Prometheus metrics for supplementary evidence
@@ -88,6 +89,70 @@ func (a *Adapter) Evidence(ctx context.Context, entity domain.EntityRef, _ domai
 	if x, err := a.queryScalar(ctx, `sum(rate(cchp_gateway_requests_exhausted_total{job="cchp-gateway"}[5m]))`); err == nil {
 		ev.GlobalExhaustedRate5m = x
 	}
+	return ev, nil
+}
+
+// FastPrecursors runs 3 lightweight short-window PromQL queries (1m-3m) to catch
+// gateway candidate exhaustion bursts, provider key cooldown storms, and fast upstream
+// fault spikes seconds to minutes before PG 5m aggregates cross alert thresholds.
+func (a *Adapter) FastPrecursors(ctx context.Context) (domain.MetricEvidence, error) {
+	if a == nil || a.baseURL == "" {
+		return domain.MetricEvidence{Available: false}, nil
+	}
+	var ev domain.MetricEvidence
+	var anyOK bool
+	var firstErr error
+
+	if ex, err := a.queryScalar(ctx, `sum(increase(cchp_gateway_requests_exhausted_total{job="cchp-gateway"}[2m]))`); err == nil {
+		anyOK = true
+		if !math.IsNaN(ex) && !math.IsInf(ex, 0) && ex > 0 {
+			ev.ExhaustedBurst2m = int64(math.Round(ex))
+		}
+	} else {
+		firstErr = err
+	}
+
+	if cdMap, err := a.queryLabelVector(ctx, `sum by (provider_id) (increase(cchp_gateway_key_cooldown_transitions_total{job="cchp-gateway",transition=~"enter|extend"}[3m]))`, "provider_id"); err == nil {
+		anyOK = true
+		if len(cdMap) > 0 {
+			ev.CooldownsByProvider = make(map[string]int64, len(cdMap))
+			for provID, v := range cdMap {
+				n := int64(math.Round(v))
+				if n > 0 {
+					ev.CooldownsByProvider[provID] = n
+					ev.CooldownBurst3m += n
+				}
+			}
+			if len(ev.CooldownsByProvider) == 0 {
+				ev.CooldownsByProvider = nil
+			}
+		}
+	} else if firstErr == nil {
+		firstErr = err
+	}
+
+	if ffMap, err := a.queryLabelVector(ctx, `sum by (provider_id) (increase(cchp_gateway_upstream_attempts_total{job="cchp-gateway",classification!="success"}[1m]))`, "provider_id"); err == nil {
+		anyOK = true
+		if len(ffMap) > 0 {
+			ev.FastFaultsByProvider = make(map[string]int64, len(ffMap))
+			for provID, v := range ffMap {
+				n := int64(math.Round(v))
+				if n > 0 {
+					ev.FastFaultsByProvider[provID] = n
+				}
+			}
+			if len(ev.FastFaultsByProvider) == 0 {
+				ev.FastFaultsByProvider = nil
+			}
+		}
+	} else if firstErr == nil {
+		firstErr = err
+	}
+
+	if !anyOK {
+		return domain.MetricEvidence{Available: false}, firstErr
+	}
+	ev.Available = true
 	return ev, nil
 }
 
@@ -170,6 +235,10 @@ func normalizePromRangeWindow(window string) string {
 }
 
 func (a *Adapter) queryStageVector(ctx context.Context, expr string) (map[string]float64, error) {
+	return a.queryLabelVector(ctx, expr, "stage")
+}
+
+func (a *Adapter) queryLabelVector(ctx context.Context, expr, labelKey string) (map[string]float64, error) {
 	u := fmt.Sprintf("%s/api/v1/query?query=%s", a.baseURL, url.QueryEscape(expr))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -192,8 +261,8 @@ func (a *Adapter) queryStageVector(ctx context.Context, expr string) (map[string
 	}
 	out := make(map[string]float64, len(pr.Data.Result))
 	for _, r := range pr.Data.Result {
-		stage := strings.TrimSpace(r.Metric["stage"])
-		if stage == "" || len(r.Value) < 2 {
+		lbl := strings.TrimSpace(r.Metric[labelKey])
+		if lbl == "" || len(r.Value) < 2 {
 			continue
 		}
 		valStr, ok := r.Value[1].(string)
@@ -204,7 +273,7 @@ func (a *Adapter) queryStageVector(ctx context.Context, expr string) (map[string
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 			continue
 		}
-		out[stage] = v
+		out[lbl] = v
 	}
 	return out, nil
 }

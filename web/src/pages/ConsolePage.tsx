@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, AlertTriangle, LogOut, Moon, Pause, RefreshCw, Sun } from 'lucide-react';
+import { Activity, AlertTriangle, Bell, LogOut, Moon, Pause, RefreshCw, Sun } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  FamilyHealthRow,
   KlineMetric,
   KlineRange,
   KlineResponse,
@@ -13,11 +14,14 @@ import type {
   OverviewResponse,
   Phenomenon,
   ProviderHealthRow,
+  RecentShock,
   TuningCheckpointView,
   TuningListResponse,
   TuningWindow,
 } from '../types/api';
 import { HealthStrip } from '../components/HealthStrip';
+import { RecentShockBanner } from '../components/RecentShockBanner';
+import { FamilyHealthStrip } from '../components/FamilyHealthStrip';
 import { RecoverableLedgerBar } from '../components/RecoverableLedgerBar';
 import {
   HotIssueSurface,
@@ -32,14 +36,20 @@ import { EventTrendView, type TrendTarget } from '../components/EventTrendView';
 import { SliceDiagnosticDrawer } from '../components/SliceDiagnosticDrawer';
 import { P0InsightsBand } from '../components/P0InsightsBand';
 import {
+  causeLabel,
   cleanProviderDisplay,
   displayIssueSubtitle,
   displayIssueTitle,
   formatClock,
+  formatFamilyDisplay,
+  formatLatencyMs,
+  formatMinutesAgo,
   formatOpportunityTitle,
   formatPct,
+  formatShockDuration,
   keyStateInfo,
   resolveIssueProviderName,
+  sanitizeText,
 } from '../utils/format';
 
 interface ConsolePageProps {
@@ -57,6 +67,8 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
   const [refreshTick, setRefreshTick] = useState(0);
   const [pendingUpdate, setPendingUpdate] = useState(false);
   const [toast, setToast] = useState('');
+  const [dismissedShockKeys, setDismissedShockKeys] = useState<Record<string, boolean>>({});
+  const deepLinkResolvedRef = useRef<string | null>(null);
 
   // Opportunities / Recoverable Ledger state (shared across RecoverableLedgerBar, HotIssueSurface, Level-2)
   const [oppWindow, setOppWindow] = useState<OpportunityWindow>('24h');
@@ -99,6 +111,27 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
     window.setTimeout(() => {
       setToast((cur) => (cur === msg ? '' : cur));
     }, 2800);
+  }, []);
+
+  const handleDismissShock = useCallback((key: string) => {
+    setDismissedShockKeys((prev) => ({ ...prev, [key]: true }));
+  }, []);
+
+  const syncPhenomenonQueryParam = useCallback((phenomenonId?: string) => {
+    try {
+      const url = new URL(window.location.href);
+      const cur = url.searchParams.get('phenomenon');
+      if (phenomenonId) {
+        if (cur === phenomenonId) return;
+        url.searchParams.set('phenomenon', phenomenonId);
+      } else {
+        if (!cur) return;
+        url.searchParams.delete('phenomenon');
+      }
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch {
+      // ignore history API restrictions
+    }
   }, []);
 
   const loadOverview = useCallback(
@@ -281,7 +314,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
     return merged;
   }, [data]);
 
-  // Keep selected issue / opportunity fresh whenever overview or opportunities refresh manually
+  // Keep selected issue / family / opportunity fresh whenever overview or opportunities refresh manually
   const liveTrendTarget: TrendTarget | null = useMemo(() => {
     if (!trendTarget) return null;
     if (trendTarget.kind === 'issue' && trendTarget.issue) {
@@ -289,11 +322,26 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
         rankedIssues.find((p) => p.id === trendTarget.issue!.id) ??
         data?.resolved_feed.find((p) => p.id === trendTarget.issue!.id) ??
         trendTarget.issue;
+      const freshFamKey = fresh.entity_kind === 'family' ? (fresh.family || fresh.entity_ref) : '';
+      const freshFamilyRow = freshFamKey
+        ? data?.family_health?.find((f) => f.family.toLowerCase() === freshFamKey.toLowerCase()) ?? trendTarget.familyRow
+        : trendTarget.familyRow;
       return {
         ...trendTarget,
         issue: fresh,
+        family: freshFamKey || trendTarget.family,
+        familyRow: freshFamilyRow,
         title: displayIssueTitle(fresh),
         subtitle: displayIssueSubtitle(fresh),
+      };
+    }
+    if (trendTarget.kind === 'family' && trendTarget.family) {
+      const freshFamilyRow =
+        data?.family_health?.find((f) => f.family.toLowerCase() === trendTarget.family!.toLowerCase()) ??
+        trendTarget.familyRow;
+      return {
+        ...trendTarget,
+        familyRow: freshFamilyRow,
       };
     }
     if (trendTarget.kind === 'opportunity' && trendTarget.opportunity) {
@@ -329,6 +377,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
 
   const openOpportunityTrend = (item: OpportunityItem) => {
     trendOpenRef.current = true;
+    syncPhenomenonQueryParam(undefined);
     const matchedRow = cacheMatrix.find((r) => r.model_ref === item.model_ref);
     setPendingUpdate(false);
     setSliceState({ idx: null, kline: null, metric: 'failure', range: '24h' });
@@ -347,31 +396,193 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const openIssueTrend = (issue: Phenomenon) => {
+  const openIssueTrend = useCallback(
+    (issue: Phenomenon, opts?: { initialRange?: KlineRange; recentShock?: RecentShock; preserveUrl?: boolean }) => {
+      trendOpenRef.current = true;
+      const defaultMetric: KlineMetric =
+        issue.impact_domain === 'latency'
+          ? 'latency'
+          : issue.impact_domain === 'cache'
+            ? 'cache'
+            : 'failure';
+      const initRange: KlineRange = opts?.initialRange ?? '24h';
+      const isFamilyIssue = issue.entity_kind === 'family';
+      const famName = isFamilyIssue ? (issue.family || issue.entity_ref || '') : '';
+      const matchedFam = famName
+        ? data?.family_health?.find((f) => f.family.toLowerCase() === famName.toLowerCase())
+        : undefined;
+      if (!opts?.preserveUrl) {
+        const curParam = new URLSearchParams(window.location.search).get('phenomenon');
+        if (curParam && curParam !== issue.id) {
+          syncPhenomenonQueryParam(issue.id);
+        }
+      }
+      setPendingUpdate(false);
+      setTrendMetric(defaultMetric);
+      setSliceState({ idx: null, kline: null, metric: defaultMetric, range: initRange });
+      setTrendTarget({
+        kind: 'issue',
+        issue,
+        family: famName || undefined,
+        familyRow: matchedFam,
+        recentShock: opts?.recentShock,
+        model: isFamilyIssue ? '' : (issue.model_ref ?? ''),
+        provider: isFamilyIssue ? '' : (issue.provider_ref ?? ''),
+        providerName: isFamilyIssue ? '' : resolveIssueProviderName(issue),
+        initialRange: initRange,
+        title: displayIssueTitle(issue),
+        subtitle: displayIssueSubtitle(issue),
+      });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [data?.family_health, syncPhenomenonQueryParam],
+  );
+
+  // Support ?phenomenon=<id> URL deep-link (e.g. from Telegram early-warning pushes)
+  useEffect(() => {
+    if (!data) return;
+    const phId = new URLSearchParams(window.location.search).get('phenomenon')?.trim() ?? '';
+    if (!phId || deepLinkResolvedRef.current === phId) return;
+
+    const matched =
+      rankedIssues.find((p) => p.id === phId) ??
+      (data.resolved_feed ?? []).find((p) => p.id === phId);
+    if (matched) {
+      deepLinkResolvedRef.current = phId;
+      openIssueTrend(matched, { preserveUrl: true });
+      return;
+    }
+
+    let cancelled = false;
+    api
+      .phenomenon(phId)
+      .then((res) => {
+        if (cancelled) return;
+        deepLinkResolvedRef.current = phId;
+        if (res?.phenomenon) {
+          openIssueTrend(res.phenomenon, { preserveUrl: true });
+        } else {
+          syncPhenomenonQueryParam(undefined);
+          flash('未找到对应预警事件，已展示实时大盘');
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        deepLinkResolvedRef.current = phId;
+        syncPhenomenonQueryParam(undefined);
+        flash('未找到对应预警事件，已展示实时大盘');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [data, rankedIssues, openIssueTrend, syncPhenomenonQueryParam, flash]);
+
+  const openFamilyTrend = (row: FamilyHealthRow) => {
     trendOpenRef.current = true;
+    syncPhenomenonQueryParam(undefined);
     const defaultMetric: KlineMetric =
-      issue.impact_domain === 'latency'
+      row.status === 'precursor' && row.ttft_slope_ratio >= 1.8 && row.failure_ratio_5m < 0.05
         ? 'latency'
-        : issue.impact_domain === 'cache'
-          ? 'cache'
-          : 'failure';
+        : 'failure';
+    const initRange: KlineRange =
+      row.status === 'precursor' || row.status === 'degraded' || row.status === 'outage' ? '6h' : '24h';
     setPendingUpdate(false);
     setTrendMetric(defaultMetric);
-    setSliceState({ idx: null, kline: null, metric: defaultMetric, range: '24h' });
+    setSliceState({ idx: null, kline: null, metric: defaultMetric, range: initRange });
+    const subParts: string[] = [
+      `近 5 分钟 ${row.eligible_5m.toLocaleString()} 次请求`,
+      row.active_providers > 0 ? `通道 ${row.healthy_providers}/${row.active_providers}` : '通道待采集',
+    ];
+    if (row.p95_ttft_ms > 0) subParts.push(`P95 首字 ${formatLatencyMs(row.p95_ttft_ms)}`);
+    if (row.exhausted_5m > 0) subParts.push(`20002 ×${row.exhausted_5m}`);
+    if (row.cooldown_transitions_3m > 0) subParts.push(`3m 冷却 ×${row.cooldown_transitions_3m}`);
     setTrendTarget({
-      kind: 'issue',
-      issue,
-      model: issue.model_ref ?? '',
-      provider: issue.provider_ref ?? '',
-      providerName: resolveIssueProviderName(issue),
-      title: displayIssueTitle(issue),
-      subtitle: displayIssueSubtitle(issue),
+      kind: 'family',
+      family: row.family,
+      familyRow: row,
+      model: '',
+      provider: '',
+      initialRange: initRange,
+      title: `${formatFamilyDisplay(row.family)} · 模型家族趋势`,
+      subtitle: subParts.join(' · '),
     });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const openShockTrend = (shock: RecentShock) => {
+    const initRange: KlineRange = shock.minutes_ago <= 45 ? '1h' : '6h';
+    const matchedIssue =
+      rankedIssues.find((p) => p.id === shock.id) ??
+      (data?.resolved_feed ?? []).find((p) => p.id === shock.id);
+    if (matchedIssue) {
+      openIssueTrend(matchedIssue, { initialRange: initRange, recentShock: shock });
+      return;
+    }
+
+    trendOpenRef.current = true;
+    syncPhenomenonQueryParam(undefined);
+    const defaultMetric: KlineMetric =
+      shock.peak_failure_ratio > 0 ? 'failure' : shock.p95_ttft_ms > 0 ? 'latency' : 'failure';
+    setPendingUpdate(false);
+    setTrendMetric(defaultMetric);
+    setSliceState({ idx: null, kline: null, metric: defaultMetric, range: initRange });
+
+    const fallbackSub = `${formatMinutesAgo(shock.minutes_ago, shock.resolved_at)} 曾发生 ${formatShockDuration(shock.duration_seconds)} 波动 · ${shock.cause_label || causeLabel(shock.cause)}`;
+    const subtitle = sanitizeText(shock.headline) || fallbackSub;
+
+    if (shock.entity_kind === 'family' || (shock.family && !shock.model_ref)) {
+      const fam = shock.family || shock.entity_ref || shock.entity_display;
+      const matchedFam = data?.family_health?.find((f) => f.family.toLowerCase() === fam.toLowerCase());
+      setTrendTarget({
+        kind: 'family',
+        family: fam,
+        familyRow: matchedFam,
+        recentShock: shock,
+        model: '',
+        provider: '',
+        initialRange: initRange,
+        title: `${formatFamilyDisplay(shock.entity_display || fam)} · 震荡复盘`,
+        subtitle,
+      });
+    } else if (shock.model_ref) {
+      setTrendTarget({
+        kind: 'model',
+        model: shock.model_ref,
+        provider: shock.provider_ref ?? '',
+        recentShock: shock,
+        initialRange: initRange,
+        title: `${sanitizeText(shock.entity_display) || shock.model_ref} · 震荡复盘`,
+        subtitle,
+      });
+    } else if (shock.provider_ref) {
+      setTrendTarget({
+        kind: 'provider',
+        model: '',
+        provider: shock.provider_ref,
+        providerName: sanitizeText(shock.entity_display) || shock.provider_ref,
+        recentShock: shock,
+        initialRange: initRange,
+        title: `${sanitizeText(shock.entity_display) || shock.provider_ref} · 震荡复盘`,
+        subtitle,
+      });
+    } else {
+      setTrendTarget({
+        kind: 'platform',
+        model: '',
+        provider: '',
+        recentShock: shock,
+        initialRange: initRange,
+        title: `${sanitizeText(shock.entity_display) || '全站通道'} · 震荡复盘`,
+        subtitle,
+      });
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const openModelTrend = (row: ModelHealthRow, preferredMetric?: KlineMetric) => {
     trendOpenRef.current = true;
+    syncPhenomenonQueryParam(undefined);
     const defaultMetric: KlineMetric =
       preferredMetric ??
       (row.success_ratio < 0.96
@@ -394,6 +605,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
 
   const openModelByRef = (modelRef: string, preferredMetric: KlineMetric = 'failure') => {
     trendOpenRef.current = true;
+    syncPhenomenonQueryParam(undefined);
     const matched = data?.business_health?.model_health_grid?.find((m) => m.model_ref === modelRef);
     if (matched) {
       openModelTrend(matched, preferredMetric);
@@ -414,6 +626,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
 
   const openProviderTrend = (row: ProviderHealthRow) => {
     trendOpenRef.current = true;
+    syncPhenomenonQueryParam(undefined);
     const defaultMetric: KlineMetric =
       row.success_ratio < 0.97 || row.active_issue_count > 0 ? 'failure' : 'latency';
     setPendingUpdate(false);
@@ -433,6 +646,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
 
   const openProviderByRef = (providerRef: string, providerName: string, defaultMetric: KlineMetric = 'cache') => {
     trendOpenRef.current = true;
+    syncPhenomenonQueryParam(undefined);
     const matched = data?.business_health?.provider_health_grid?.find((p) => p.provider_ref === providerRef);
     setPendingUpdate(false);
     setTrendMetric(defaultMetric);
@@ -454,6 +668,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
 
   const openPlatformTrend = (metric: KlineMetric = 'failure') => {
     trendOpenRef.current = true;
+    syncPhenomenonQueryParam(undefined);
     setPendingUpdate(false);
     setTrendMetric(metric);
     setSliceState({ idx: null, kline: null, metric, range: '24h' });
@@ -475,6 +690,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
   const closeTrend = () => {
     const wasOpen = trendOpenRef.current;
     trendOpenRef.current = false;
+    syncPhenomenonQueryParam(undefined);
     setTrendTarget(null);
     setPendingUpdate(false);
     setSliceState({ idx: null, kline: null, metric: 'failure', range: '24h' });
@@ -531,6 +747,20 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
               实时 · 更新于 <span className="mono">{updatedClock}</span>
             </span>
           )}
+
+          {data?.early_warning?.telegram_enabled && (
+            <span
+              className="topbar-tg-pill"
+              title={`Telegram 主动预警已开启${
+                data.early_warning.last_push_at
+                  ? ` · 最近推送 ${formatClock(data.early_warning.last_push_at)}`
+                  : ''
+              }`}
+            >
+              <Bell size={11} />
+              <span>TG 预警</span>
+            </span>
+          )}
         </div>
 
         <div className="topbar-right">
@@ -582,6 +812,22 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
               health={data.business_health}
               kpis={data.kpis}
               onOpenPlatformTrend={openPlatformTrend}
+            />
+
+            {/* 近 30 分钟突发震荡记忆条 (invisible when calm) */}
+            <RecentShockBanner
+              shocks={data.recent_shocks ?? []}
+              dismissedKeys={dismissedShockKeys}
+              onDismiss={handleDismissShock}
+              onOpenShockTrend={openShockTrend}
+              onNotify={flash}
+            />
+
+            {/* 模型家族实时弹性条 */}
+            <FamilyHealthStrip
+              families={data.family_health ?? []}
+              earlyWarning={data.early_warning}
+              onSelectFamily={openFamilyTrend}
             />
 
             {/* Compact 3-Card Recoverable Ledger Strip (Wait Tax / Cache Gap / Hedge Sunk Cost) */}
@@ -685,6 +931,7 @@ export function ConsolePage({ actor, theme, onToggleTheme, onLogout }: ConsolePa
         open={Boolean(liveTrendTarget && liveTrendTarget.kind !== 'opportunity' && sliceState.idx !== null && sliceState.kline)}
         issue={liveTrendTarget?.issue ?? null}
         targetTitle={liveTrendTarget?.title ?? ''}
+        targetFamily={liveTrendTarget?.family}
         targetModel={liveTrendTarget?.model}
         targetProvider={liveTrendTarget?.provider}
         kline={sliceState.kline}

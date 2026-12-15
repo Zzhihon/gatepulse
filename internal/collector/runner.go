@@ -29,18 +29,26 @@ type Runner struct {
 	dispatcher *notify.Dispatcher
 	logger     *slog.Logger
 
-	mu           sync.RWMutex
-	runCtx       context.Context
-	lastPollOKAt time.Time
-	lastError    string
-	consecFails  int
-	lastSnap     *domain.PublicSnapshot
-	subscribers  map[chan string]struct{}
+	mu              sync.RWMutex
+	runCtx          context.Context
+	lastPollOKAt    time.Time
+	lastError       string
+	consecFails     int
+	lastSnap        *domain.PublicSnapshot
+	lastFastMetrics domain.MetricEvidence
+	lastPushByKey   map[string]pushRecord
+	subscribers     map[chan string]struct{}
 
 	backfillMu    sync.Mutex
 	backfillState BackfillStatus
 
 	oppWarmupStarted atomic.Bool
+}
+
+type pushRecord struct {
+	episodeID string
+	tier      string // "warning" | "critical"
+	sentAt    time.Time
 }
 
 func NewRunner(
@@ -57,15 +65,16 @@ func NewRunner(
 		logger = slog.Default()
 	}
 	return &Runner{
-		cfg:         cfg,
-		gateway:     gw,
-		metrics:     met,
-		logs:        lgs,
-		store:       st,
-		publisher:   pub,
-		dispatcher:  disp,
-		logger:      logger,
-		subscribers: make(map[chan string]struct{}),
+		cfg:           cfg,
+		gateway:       gw,
+		metrics:       met,
+		logs:          lgs,
+		store:         st,
+		publisher:     pub,
+		dispatcher:    disp,
+		logger:        logger,
+		lastPushByKey: make(map[string]pushRecord),
+		subscribers:   make(map[chan string]struct{}),
 	}
 }
 
@@ -167,6 +176,17 @@ func (r *Runner) LatestPublicSnapshot() *domain.PublicSnapshot {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.lastSnap
+}
+
+// LatestFastMetrics returns the latest VictoriaMetrics/Prometheus fast precursor snapshot
+// cached on the most recent poll cycle (safe copy, zero extra VM queries per page load).
+func (r *Runner) LatestFastMetrics() domain.MetricEvidence {
+	if r == nil {
+		return domain.MetricEvidence{}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return cloneMetricEvidence(r.lastFastMetrics)
 }
 
 // SupportsSessionSamples reports whether the configured gateway adapter supports session drilldown.
@@ -528,30 +548,67 @@ func (r *Runner) RunOnce(ctx context.Context, now time.Time) {
 		supplySnap, _ = r.store.LatestSupplySnapshot(ctx, r.gateway.ID())
 	}
 
-	// Read last 35m buckets from store for cliff & baseline comparison
+	// Read last 35m buckets from store for cliff, model/family TTFT slope, & baseline comparison
 	srcID := r.gateway.ID()
-	reqModel1m, _ := r.store.ListTrafficBuckets1m(ctx, srcID, domain.GrainRequestModel, now.Add(-5*time.Minute), now)
+	reqModel1m, _ := r.store.ListTrafficBuckets1m(ctx, srcID, domain.GrainRequestModel, now.Add(-35*time.Minute), now)
 	attProv1m, _ := r.store.ListTrafficBuckets1m(ctx, srcID, domain.GrainAttemptModelProvider, now.Add(-35*time.Minute), now)
 	attKey1m, _ := r.store.ListTrafficBuckets1m(ctx, srcID, domain.GrainAttemptModelKey, now.Add(-35*time.Minute), now)
 
+	// Always query lightweight VictoriaMetrics/Prometheus fast precursors when configured,
+	// even before PG 5m failure ratios cross 15%.
+	var fastEv domain.MetricEvidence
+	if r.metrics != nil {
+		if fp, ok := r.metrics.(ports.FastPrecursorAdapter); ok {
+			if ev, err := fp.FastPrecursors(ctx); err == nil {
+				fastEv = ev
+			} else {
+				r.logger.Debug("metrics fast precursors query failed", "err", err)
+			}
+		}
+	}
+	r.mu.Lock()
+	r.lastFastMetrics = cloneMetricEvidence(fastEv)
+	r.mu.Unlock()
+
 	// Anomaly-triggered error summary + optional Metrics & Loki supplementary evidence
-	hasAnyAnomaly := false
-	for _, b := range attProv1m {
-		if !b.BucketAt.Before(now.Add(-5*time.Minute)) && b.Eligible >= 10 && b.FailureRatio() >= 0.15 {
-			hasAnyAnomaly = true
-			break
+	now5mCut := now.Add(-5 * time.Minute)
+	hasAnyAnomaly := fastEv.ExhaustedBurst2m >= 3 || fastEv.CooldownBurst3m >= 4
+	if !hasAnyAnomaly {
+		for _, b := range attProv1m {
+			if !b.BucketAt.Before(now5mCut) && b.Eligible >= 10 &&
+				(b.FailureRatio() >= 0.15 || domain.EstimatePercentileMs(b.LatencyHistogram, 0.95) >= 25000) {
+				hasAnyAnomaly = true
+				break
+			}
+		}
+	}
+	if !hasAnyAnomaly {
+		for _, b := range reqModel1m {
+			if !b.BucketAt.Before(now5mCut) && (b.Exhausted >= 3 ||
+				(b.Eligible >= 10 && b.FailureRatio() >= 0.10) ||
+				domain.EstimatePercentileMs(b.TTFTHistogram, 0.95) >= 25000) {
+				hasAnyAnomaly = true
+				break
+			}
 		}
 	}
 	var errSummary []domain.ErrorSignature
-	var metricEv domain.MetricEvidence
+	metricEv := fastEv
 	var logEv []domain.LogEvidence
 	if hasAnyAnomaly {
-		errSummary, _ = r.gateway.ErrorSummary(ctx, domain.Window{From: now.Add(-5 * time.Minute), To: now})
+		errSummary, _ = r.gateway.ErrorSummary(ctx, domain.Window{From: now5mCut, To: now})
 		if r.metrics != nil {
-			metricEv, _ = r.metrics.Evidence(ctx, domain.EntityRef{SourceID: srcID, Kind: "proxy"}, domain.Window{From: now.Add(-5 * time.Minute), To: now})
+			if fullEv, err := r.metrics.Evidence(ctx, domain.EntityRef{SourceID: srcID, Kind: "proxy"}, domain.Window{From: now5mCut, To: now}); err == nil {
+				fullEv.ExhaustedBurst2m = fastEv.ExhaustedBurst2m
+				fullEv.CooldownBurst3m = fastEv.CooldownBurst3m
+				fullEv.CooldownsByProvider = fastEv.CooldownsByProvider
+				fullEv.FastFaultsByProvider = fastEv.FastFaultsByProvider
+				fullEv.Available = fullEv.Available || fastEv.Available
+				metricEv = fullEv
+			}
 		}
 		if r.logs != nil && metricEv.ProxyFaultRatio >= 0.40 {
-			logEv, _ = r.logs.Evidence(ctx, domain.EntityRef{SourceID: srcID, Kind: "proxy"}, domain.Window{From: now.Add(-5 * time.Minute), To: now}, []domain.LogEvidenceKind{domain.LogKindProxyFailure})
+			logEv, _ = r.logs.Evidence(ctx, domain.EntityRef{SourceID: srcID, Kind: "proxy"}, domain.Window{From: now5mCut, To: now}, []domain.LogEvidenceKind{domain.LogKindProxyFailure})
 		}
 	}
 
@@ -604,22 +661,35 @@ func (r *Runner) RunOnce(ctx context.Context, now time.Time) {
 		RecentResolved: recentResolved,
 	})
 
+	// Persist all updated phenomena first, tracking active families for family-first push dedup
+	activeFamilies := make(map[string]bool)
+	for _, p := range existingActive {
+		if p.EntityKind == "family" && p.EntityRef != "" {
+			activeFamilies[p.EntityRef] = true
+		}
+	}
+	persisted := make([]domain.Phenomenon, 0, len(evalOut.Phenomena))
 	for _, p := range evalOut.Phenomena {
-		prev, hadPrev := existingActive[p.Fingerprint]
 		if err := r.store.UpsertPhenomenon(ctx, p); err != nil {
 			r.logger.Warn("upsert phenomenon failed", "id", p.ID, "err", err)
 			continue
 		}
-		// Enqueue ordered notification on degraded penetration or recovery
-		if r.dispatcher != nil && !p.Silenced && !p.SingleUserLoop {
-			shouldFire := p.Lifecycle == domain.LifecycleDegraded &&
-				p.AffectedUsers >= int64(r.cfg.Notify.MinAffectedUsers) &&
-				(!hadPrev || prev.Lifecycle != domain.LifecycleDegraded)
-			shouldResolve := p.Lifecycle == domain.LifecycleResolved && hadPrev && prev.Lifecycle == domain.LifecycleDegraded
-			if shouldFire {
-				_ = r.dispatcher.Enqueue(ctx, p, 1, "firing", r.cfg.Server.PublicBaseURL)
-			} else if shouldResolve {
-				_ = r.dispatcher.Enqueue(ctx, p, 2, "resolved", r.cfg.Server.PublicBaseURL)
+		if p.EntityKind == "family" && p.EntityRef != "" {
+			activeFamilies[p.EntityRef] = p.Lifecycle != domain.LifecycleResolved
+		}
+		persisted = append(persisted, p)
+	}
+
+	// Process family phenomena before child model/provider phenomena so family-first dedup is deterministic
+	if r.dispatcher != nil && len(r.dispatcher.Channels()) > 0 {
+		for _, p := range persisted {
+			if p.EntityKind == "family" {
+				r.enqueuePushIfEligible(ctx, p, activeFamilies, now)
+			}
+		}
+		for _, p := range persisted {
+			if p.EntityKind != "family" {
+				r.enqueuePushIfEligible(ctx, p, activeFamilies, now)
 			}
 		}
 	}
@@ -653,11 +723,15 @@ func (r *Runner) PublishPublicStatus(ctx context.Context, now time.Time, reqMode
 	if r.publisher == nil || !r.cfg.PublicStatus.Enabled {
 		return nil
 	}
+	cut5m := now.Add(-5 * time.Minute)
 	if reqModel1m == nil {
-		reqModel1m, _ = r.store.ListTrafficBuckets1m(ctx, r.gateway.ID(), domain.GrainRequestModel, now.Add(-5*time.Minute), now)
+		reqModel1m, _ = r.store.ListTrafficBuckets1m(ctx, r.gateway.ID(), domain.GrainRequestModel, cut5m, now)
 	}
 	aggByModel := make(map[string]domain.TrafficBucket)
 	for _, b := range reqModel1m {
+		if b.BucketAt.Before(cut5m) {
+			continue
+		}
 		cur := aggByModel[b.ModelRef]
 		cur.ModelRef = b.ModelRef
 		cur.Eligible += b.Eligible
@@ -837,4 +911,155 @@ func (r *Runner) recordPollError(err error) {
 	r.lastError = err.Error()
 	r.consecFails++
 	r.logger.Warn("gateway poll failed", "consecutive_failures", r.consecFails, "err", err)
+}
+
+func (r *Runner) enqueuePushIfEligible(ctx context.Context, p domain.Phenomenon, activeFamilies map[string]bool, now time.Time) {
+	if r.dispatcher == nil || p.Silenced || p.SingleUserLoop || p.Cause == domain.CauseCallerQuotaOrBilling {
+		return
+	}
+	channels := r.dispatcher.Channels()
+	if len(channels) == 0 {
+		return
+	}
+
+	// Anti-zombie rule: on LifecycleResolved, ONLY send resolved (seq=3) to channels where a firing
+	// notification for this episode_id was actually delivered (sent / degraded).
+	if p.Lifecycle == domain.LifecycleResolved {
+		for _, ch := range channels {
+			_ = r.store.DropStaleFiringOutbox(ctx, p.EpisodeID, ch, 3)
+			hasFired, err := r.store.HasOutboxForEpisode(ctx, p.EpisodeID, ch, []string{"sent", "degraded"})
+			if err == nil && hasFired {
+				_ = r.dispatcher.EnqueueAt(ctx, p, 3, "resolved", "resolved", r.cfg.Server.PublicBaseURL, []string{ch}, now)
+			}
+		}
+		return
+	}
+
+	cooldownMin := r.cfg.Notify.CooldownMinutes
+	if cooldownMin <= 0 {
+		cooldownMin = 15
+	}
+	cooldown := time.Duration(cooldownMin) * time.Minute
+
+	// Family-first dedup: suppress child model/provider pushes when the parent family is active
+	// or fired within cooldown, unless the child is a confirmed balance/quota fact.
+	if p.EntityKind != "family" {
+		fam := p.Family
+		if fam == "" && p.ModelRef != "" {
+			fam = domain.ModelFamily(p.ModelRef)
+		}
+		isConfirmedAccountFact := p.Confidence == domain.ConfidenceConfirmed &&
+			(p.Cause == domain.CauseBalanceZero || p.Cause == domain.CauseBalancePaused || p.Cause == domain.CauseQuotaConfirmed)
+		if fam != "" && !isConfirmedAccountFact {
+			if activeFamilies[fam] || r.withinCooldown("family:"+fam, now, cooldown) {
+				return
+			}
+		}
+	}
+
+	minUsers := r.cfg.Notify.MinAffectedUsers
+	if minUsers < 1 {
+		minUsers = 1
+	}
+
+	isRed := p.Cause == domain.CauseFamilyOutage ||
+		p.Cause == domain.CausePoolExhausted ||
+		p.Cause == domain.CauseModelSupply ||
+		p.Cause == domain.CauseProxyEgress ||
+		p.ConfirmedFact ||
+		(!p.FailoverRescue && p.Lifecycle == domain.LifecycleDegraded &&
+			((p.AffectedUsers >= int64(minUsers) && p.FailureRatio >= 0.30) ||
+				(p.FailedRequests >= 15 && p.FailureRatio >= 0.40)))
+
+	isYellow := !isRed && ((p.EntityKind == "family" && p.Cause == domain.CauseFamilyPrecursor) ||
+		(!p.FailoverRescue && p.Cause == domain.CauseLatencyDegradation && p.EligibleRequests >= 15 && p.P95TTFTMs >= 25000) ||
+		(p.Lifecycle == domain.LifecycleDegraded &&
+			((!p.FailoverRescue && (p.Cause == domain.CauseProviderOutage || p.Cause == domain.CauseAuthFailure || p.Cause == domain.CauseSuspectedQuota)) ||
+				(p.FailoverRescue && p.FailedRequests >= 20 && (p.Cause == domain.CauseSuspectedQuota || p.Cause == domain.CauseAuthFailure)))))
+
+	if !isRed && !isYellow {
+		return
+	}
+
+	prev, hasPrev := r.getLastPush(p.Fingerprint)
+
+	// Fixed deterministic outbox sequence per episode:
+	//   seq=1: Yellow precursor, seq=2: Red critical, seq=3: Green resolved.
+	// Combined with INSERT OR IGNORE on (episode_id, channel, seq), this guarantees:
+	//   - Yellow -> Red always upgrades cleanly (even across process restarts)
+	//   - Restarting while an episode is ongoing never duplicates an already-sent Red or Yellow push.
+	if isRed {
+		if hasPrev && prev.episodeID == p.EpisodeID && prev.tier == "critical" {
+			return
+		}
+		escalatingFromYellow := hasPrev && prev.episodeID == p.EpisodeID && prev.tier == "warning"
+		if !escalatingFromYellow && hasPrev && prev.tier == "critical" && now.Sub(prev.sentAt) < cooldown {
+			return
+		}
+		if err := r.dispatcher.EnqueueAt(ctx, p, 2, "firing", "critical", r.cfg.Server.PublicBaseURL, channels, now); err == nil {
+			r.recordPush(p, "critical", now)
+		}
+		return
+	}
+
+	// Yellow precursor push: once per episode (seq=1), never after Red already fired, respects per-key cooldown
+	if hasPrev && prev.episodeID == p.EpisodeID {
+		return
+	}
+	if episodeAlreadyFired, _ := r.store.HasOutboxForEpisode(ctx, p.EpisodeID, "", []string{"pending", "sent", "degraded"}); episodeAlreadyFired {
+		return
+	}
+	if hasPrev && now.Sub(prev.sentAt) < cooldown {
+		return
+	}
+	if err := r.dispatcher.EnqueueAt(ctx, p, 1, "firing", "precursor", r.cfg.Server.PublicBaseURL, channels, now); err == nil {
+		r.recordPush(p, "warning", now)
+	}
+}
+
+func (r *Runner) getLastPush(key string) (pushRecord, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rec, ok := r.lastPushByKey[key]
+	return rec, ok
+}
+
+func (r *Runner) withinCooldown(key string, now time.Time, cooldown time.Duration) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rec, ok := r.lastPushByKey[key]
+	if !ok {
+		return false
+	}
+	return now.Sub(rec.sentAt) < cooldown
+}
+
+func (r *Runner) recordPush(p domain.Phenomenon, tier string, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastPushByKey == nil {
+		r.lastPushByKey = make(map[string]pushRecord)
+	}
+	rec := pushRecord{episodeID: p.EpisodeID, tier: tier, sentAt: now}
+	r.lastPushByKey[p.Fingerprint] = rec
+	if p.EntityKind == "family" && p.EntityRef != "" {
+		r.lastPushByKey["family:"+p.EntityRef] = rec
+	}
+}
+
+func cloneMetricEvidence(in domain.MetricEvidence) domain.MetricEvidence {
+	cp := in
+	if len(in.CooldownsByProvider) > 0 {
+		cp.CooldownsByProvider = make(map[string]int64, len(in.CooldownsByProvider))
+		for k, v := range in.CooldownsByProvider {
+			cp.CooldownsByProvider[k] = v
+		}
+	}
+	if len(in.FastFaultsByProvider) > 0 {
+		cp.FastFaultsByProvider = make(map[string]int64, len(in.FastFaultsByProvider))
+		for k, v := range in.FastFaultsByProvider {
+			cp.FastFaultsByProvider[k] = v
+		}
+	}
+	return cp
 }

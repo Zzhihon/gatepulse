@@ -103,6 +103,34 @@ func TestSQLitePhenomenonFeedbackOutboxAndPruning(t *testing.T) {
 		t.Fatalf("expected only sequence=2 due after drop, got %+v err=%v", due, err)
 	}
 
+	// HasOutboxForEpisode & LastSentOutbox checks
+	hasPending, err := st.HasOutboxForEpisode(ctx, "ep_1", "srenautix", []string{"pending"})
+	if err != nil || !hasPending {
+		t.Fatalf("expected HasOutboxForEpisode(pending)=true, got %v err=%v", hasPending, err)
+	}
+	hasSentBefore, err := st.HasOutboxForEpisode(ctx, "ep_1", "srenautix", []string{"sent", "degraded"})
+	if err != nil || hasSentBefore {
+		t.Fatalf("expected HasOutboxForEpisode(sent)=false before send, got %v err=%v", hasSentBefore, err)
+	}
+	sentAt := now.Add(2 * time.Second)
+	if err := st.MarkOutboxResult(ctx, "ob_2", "sent", "", sentAt); err != nil {
+		t.Fatalf("MarkOutboxResult: %v", err)
+	}
+	hasSentAfter, err := st.HasOutboxForEpisode(ctx, "ep_1", "srenautix", []string{"sent", "degraded"})
+	if err != nil || !hasSentAfter {
+		t.Fatalf("expected HasOutboxForEpisode(sent)=true after send, got %v err=%v", hasSentAfter, err)
+	}
+	// Resolved (seq=3) only row MUST NOT count as firing in HasOutboxForEpisode (sequence < 3)
+	_ = st.EnqueueOutbox(ctx, ports.OutboxItem{ID: "ob_res_only", EpisodeID: "ep_res_only", Channel: "telegram", Sequence: 3, Status: "sent", PayloadJSON: `{}`, NextAttempt: sentAt.Add(time.Second), CreatedAt: sentAt.Add(time.Second)})
+	hasResOnly, err := st.HasOutboxForEpisode(ctx, "ep_res_only", "telegram", []string{"sent", "degraded"})
+	if err != nil || hasResOnly {
+		t.Fatalf("seq=3 resolved item must not match HasOutboxForEpisode (sequence < 3), got %v err=%v", hasResOnly, err)
+	}
+	lastTG, err := st.LastSentOutbox(ctx, "telegram")
+	if err != nil || lastTG == nil || lastTG.ID != "ob_res_only" {
+		t.Fatalf("expected LastSentOutbox(telegram)=ob_res_only, got %+v err=%v", lastTG, err)
+	}
+
 	// Status override must reject unbounded expiration
 	if err := st.CreateStatusOverride(ctx, domain.StatusOverride{ID: "ov_bad", ModelSlug: "glm-5", State: domain.PublicOperational, StartsAt: now}); err == nil {
 		t.Fatalf("expected error on permanent status override without ends_at")

@@ -109,3 +109,66 @@ func TestStageTimingsQueriesQuantilesAndGracefullyDegrades(t *testing.T) {
 		t.Fatalf("expected graceful unavailable on empty series, got res=%+v err=%v", resEmpty, err)
 	}
 }
+
+func TestFastPrecursorsQueriesAllThreeMetricsAndDegradesSafely(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(q, "cchp_gateway_requests_exhausted_total"):
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"14.2"]}]}}`))
+		case strings.Contains(q, "cchp_gateway_key_cooldown_transitions_total"):
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[
+				{"metric":{"provider_id":"prov-cm"},"value":[1700000000,"4.1"]},
+				{"metric":{"provider_id":"prov-routex"},"value":[1700000000,"2.9"]},
+				{"metric":{"provider_id":"prov-zero"},"value":[1700000000,"0"]}
+			]}}`))
+		case strings.Contains(q, "cchp_gateway_upstream_attempts_total"):
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[
+				{"metric":{"provider_id":"prov-cm"},"value":[1700000000,"11"]},
+				{"metric":{"provider_id":"prov-nan"},"value":[1700000000,"NaN"]}
+			]}}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := New(config.MetricsConfig{Enabled: true, URL: srv.URL})
+	ev, err := adapter.FastPrecursors(context.Background())
+	if err != nil {
+		t.Fatalf("FastPrecursors unexpected error: %v", err)
+	}
+	if !ev.Available || ev.ExhaustedBurst2m != 14 || ev.CooldownBurst3m != 7 {
+		t.Fatalf("unexpected fast precursor totals: %+v", ev)
+	}
+	if ev.CooldownsByProvider["prov-cm"] != 4 || ev.CooldownsByProvider["prov-routex"] != 3 {
+		t.Fatalf("unexpected cooldowns_by_provider: %+v", ev.CooldownsByProvider)
+	}
+	if _, exists := ev.CooldownsByProvider["prov-zero"]; exists {
+		t.Fatalf("expected zero-count provider omitted from cooldowns_by_provider")
+	}
+	if ev.FastFaultsByProvider["prov-cm"] != 11 {
+		t.Fatalf("unexpected fast_faults_by_provider: %+v", ev.FastFaultsByProvider)
+	}
+
+	// Missing series still reports Available=true with zero counts
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+	}))
+	defer emptySrv.Close()
+	evEmpty, err := New(config.MetricsConfig{Enabled: true, URL: emptySrv.URL}).FastPrecursors(context.Background())
+	if err != nil || !evEmpty.Available || evEmpty.ExhaustedBurst2m != 0 || evEmpty.CooldownBurst3m != 0 {
+		t.Fatalf("expected empty series Available=true with zeros, got ev=%+v err=%v", evEmpty, err)
+	}
+
+	// Upstream 500 degrades safely to Available=false
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer errSrv.Close()
+	evErr, err := New(config.MetricsConfig{Enabled: true, URL: errSrv.URL}).FastPrecursors(context.Background())
+	if err == nil || evErr.Available {
+		t.Fatalf("expected Available=false and error on HTTP 500, got ev=%+v err=%v", evErr, err)
+	}
+}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/Zzhihon/gatepulse/internal/collector"
 	"github.com/Zzhihon/gatepulse/internal/config"
+	"github.com/Zzhihon/gatepulse/internal/detector"
 	"github.com/Zzhihon/gatepulse/internal/domain"
 	"github.com/Zzhihon/gatepulse/internal/ports"
 )
@@ -228,7 +229,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	now5mCut := now.Add(-6 * time.Minute)
 	baseStartCut := now.Add(-36 * time.Minute)
 
-	phenomena, _ := s.store.ListPhenomena(ctx, true, 100)
+	phenomena, _ := s.store.ListPhenomena(ctx, true, 200)
 	// Fetch 35m attempt_model_provider & request_model buckets once: [now-36m, now-6m) for 30m baseline, [now-6m, now+1m) for 5m live metrics.
 	attProvBuckets, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, domain.GrainAttemptModelProvider, baseStartCut, now.Add(time.Minute))
 	attKeyBuckets, _ := s.store.ListTrafficBuckets1m(ctx, s.sourceID, domain.GrainAttemptModelKey, now5mCut, now.Add(time.Minute))
@@ -572,6 +573,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	businessHealth.ProviderHealthGrid = buildProviderHealthGrid(attProvBuckets, activeEnriched, provNames, provMeta, provDir, now5mCut)
 	businessHealth.Sparklines = buildBusinessSparklines(reqBuckets5m6h, reqBuckets35m, attProvBuckets, now)
 
+	var fastMetrics domain.MetricEvidence
+	if s.runner != nil {
+		fastMetrics = s.runner.LatestFastMetrics()
+	}
+	familyHealth := detector.ComputeFamilyHealth(now, reqBuckets35m, attProvBuckets, supplySnap, fastMetrics, activeEnriched)
+	recentShocks := buildRecentShocks(resolvedFeed, now)
+	earlyWarning := s.buildEarlyWarningStatus(ctx, activeEnriched, recentShocks, fastMetrics)
+
 	// Request-level KPI totals (5m window)
 	var totalReq, totalFail, totalRescued int64
 	for _, b := range reqBuckets35m {
@@ -610,6 +619,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 			"single_user_loops": len(singleUserFeed),
 		},
 		"business_health":  businessHealth,
+		"family_health":    nonNilSlice(familyHealth),
+		"recent_shocks":    nonNilSlice(recentShocks),
+		"early_warning":    earlyWarning,
 		"ranked_issues":    nonNilSlice(rankedIssues),
 		"hot_feed":         nonNilSlice(hotFeed),
 		"supply_feed":      nonNilSlice(supplyFeed),
@@ -1077,6 +1089,24 @@ func normalizePhenomenonPresentation(p *domain.Phenomenon) {
 	if p == nil {
 		return
 	}
+	if p.Family == "" {
+		if p.EntityKind == "family" {
+			p.Family = p.EntityRef
+		} else if p.ModelRef != "" {
+			p.Family = domain.ModelFamily(p.ModelRef)
+		}
+	}
+	if !p.IsPrecursor {
+		p.IsPrecursor = p.Cause == domain.CauseFamilyPrecursor ||
+			(p.Cause == domain.CauseLatencyDegradation && p.Lifecycle == domain.LifecycleEmerging)
+	}
+	if p.Lifecycle == domain.LifecycleResolved && p.ResolutionKind == "" {
+		if strings.Contains(p.Summary, "[quiet_retired]") {
+			p.ResolutionKind = "quiet_retired"
+		} else {
+			p.ResolutionKind = "recovered"
+		}
+	}
 	if p.AffectedUsers == 1 && p.FailedRequests > 0 {
 		p.DominantUserShare = 1.0
 	}
@@ -1291,4 +1321,201 @@ func (s *Server) handleStartBackfill(w http.ResponseWriter, r *http.Request, _ s
 		return
 	}
 	writeJSON(w, http.StatusAccepted, st)
+}
+
+func buildRecentShocks(resolvedFeed []domain.Phenomenon, now time.Time) []domain.RecentShock {
+	const (
+		shockWindow = 45 * time.Minute
+		dedupWindow = 15 * time.Minute
+		maxShocks   = 5
+	)
+
+	isEligible := func(p domain.Phenomenon) bool {
+		if p.Lifecycle != domain.LifecycleResolved || p.ResolvedAt == nil {
+			return false
+		}
+		age := now.Sub(*p.ResolvedAt)
+		if age > shockWindow || age < -2*time.Minute {
+			return false
+		}
+		if p.SingleUserLoop || p.Cause == domain.CauseCallerQuotaOrBilling {
+			return false
+		}
+		if p.ResolutionKind == "quiet_retired" && (p.DurationSeconds > 3600 || p.FailedRequests < 5) {
+			return false
+		}
+		return p.EntityKind == "family" ||
+			p.EntityKind == "model" ||
+			p.Cause == domain.CausePoolExhausted ||
+			p.Cause == domain.CauseFamilyOutage ||
+			p.Cause == domain.CauseFamilyPrecursor ||
+			p.Cause == domain.CauseModelSupply ||
+			p.Cause == domain.CauseProxyEgress ||
+			p.ConfirmedFact ||
+			(p.FailedRequests >= 8 && p.FailureRatio >= 0.15) ||
+			p.P95TTFTMs >= 25000
+	}
+
+	// Index qualifying family shocks first so child provider shocks within the same 15m window deduplicate cleanly.
+	famShocks := make(map[string][]time.Time)
+	qualifying := make([]domain.Phenomenon, 0, len(resolvedFeed))
+	for _, p := range resolvedFeed {
+		if !isEligible(p) {
+			continue
+		}
+		qualifying = append(qualifying, p)
+		if p.EntityKind == "family" && p.EntityRef != "" && p.ResolvedAt != nil {
+			famShocks[p.EntityRef] = append(famShocks[p.EntityRef], p.ResolvedAt.UTC())
+		}
+	}
+
+	coveredByFamily := func(fam string, resolvedAt time.Time) bool {
+		if fam == "" {
+			return false
+		}
+		for _, fRes := range famShocks[fam] {
+			diff := resolvedAt.Sub(fRes)
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= dedupWindow {
+				return true
+			}
+		}
+		return false
+	}
+
+	shocks := make([]domain.RecentShock, 0, len(qualifying))
+	for _, p := range qualifying {
+		resAt := p.ResolvedAt.UTC()
+		fam := p.Family
+		if fam == "" && p.EntityKind == "family" {
+			fam = p.EntityRef
+		} else if fam == "" && p.ModelRef != "" {
+			fam = domain.ModelFamily(p.ModelRef)
+		}
+		if p.EntityKind == "provider" && coveredByFamily(fam, resAt) {
+			continue
+		}
+
+		severity := "warning"
+		if p.Cause == domain.CauseFamilyOutage ||
+			p.Cause == domain.CausePoolExhausted ||
+			p.Cause == domain.CauseModelSupply ||
+			p.Cause == domain.CauseProxyEgress ||
+			p.ConfirmedFact ||
+			(p.FailureRatio >= 0.25 && p.FailedRequests >= 10) {
+			severity = "critical"
+		}
+
+		minsAgo := int(math.Round(now.Sub(resAt).Minutes()))
+		if minsAgo < 0 {
+			minsAgo = 0
+		}
+		resKind := p.ResolutionKind
+		if resKind == "" {
+			resKind = "recovered"
+		}
+		durSec := p.DurationSeconds
+		if durSec <= 0 && resAt.After(p.OpenedAt) {
+			durSec = int64(resAt.Sub(p.OpenedAt).Seconds())
+		}
+
+		shocks = append(shocks, domain.RecentShock{
+			ID:               p.ID,
+			EntityKind:       p.EntityKind,
+			EntityRef:        p.EntityRef,
+			EntityDisplay:    p.EntityDisplay,
+			Family:           fam,
+			ModelRef:         p.ModelRef,
+			ProviderRef:      p.ProviderRef,
+			Cause:            string(p.Cause),
+			CauseLabel:       p.Cause.LabelZH(),
+			Headline:         p.Headline,
+			Severity:         severity,
+			OpenedAt:         p.OpenedAt.UTC(),
+			ResolvedAt:       resAt,
+			DurationSeconds:  durSec,
+			MinutesAgo:       minsAgo,
+			PeakFailureRatio: p.FailureRatio,
+			FailedRequests:   p.FailedRequests,
+			AffectedUsers:    p.AffectedUsers,
+			P95TTFTMs:        p.P95TTFTMs,
+			ResolutionKind:   resKind,
+			PublicDraft:      p.PublicDraft,
+		})
+	}
+
+	sort.Slice(shocks, func(i, j int) bool {
+		if (shocks[i].Severity == "critical") != (shocks[j].Severity == "critical") {
+			return shocks[i].Severity == "critical"
+		}
+		if (shocks[i].EntityKind == "family") != (shocks[j].EntityKind == "family") {
+			return shocks[i].EntityKind == "family"
+		}
+		if !shocks[i].ResolvedAt.Equal(shocks[j].ResolvedAt) {
+			return shocks[i].ResolvedAt.After(shocks[j].ResolvedAt)
+		}
+		return shocks[i].ID < shocks[j].ID
+	})
+	if len(shocks) > maxShocks {
+		shocks = shocks[:maxShocks]
+	}
+	return nonNilSlice(shocks)
+}
+
+func (s *Server) buildEarlyWarningStatus(
+	ctx context.Context,
+	activeEnriched []domain.Phenomenon,
+	recentShocks []domain.RecentShock,
+	fastMetrics domain.MetricEvidence,
+) domain.EarlyWarningStatus {
+	var precursors, criticals int
+	for _, p := range activeEnriched {
+		if p.Lifecycle == domain.LifecycleResolved || p.SingleUserLoop || p.Cause == domain.CauseCallerQuotaOrBilling {
+			continue
+		}
+		if p.IsPrecursor || p.Cause == domain.CauseFamilyPrecursor ||
+			(p.Cause == domain.CauseLatencyDegradation && p.Lifecycle == domain.LifecycleEmerging) {
+			precursors++
+			continue
+		}
+		if p.Lifecycle == domain.LifecycleDegraded ||
+			p.Cause == domain.CauseFamilyOutage ||
+			p.Cause == domain.CausePoolExhausted ||
+			p.Cause == domain.CauseModelSupply ||
+			p.Cause == domain.CauseProxyEgress ||
+			p.ConfirmedFact {
+			criticals++
+		}
+	}
+
+	st := domain.EarlyWarningStatus{
+		TelegramEnabled: s.cfg.Notify.Telegram.Enabled &&
+			strings.TrimSpace(s.cfg.Notify.Telegram.BotToken) != "" &&
+			strings.TrimSpace(s.cfg.Notify.Telegram.ChatID) != "",
+		FastMetricsAvailable: fastMetrics.Available,
+		ExhaustedBurst2m:     fastMetrics.ExhaustedBurst2m,
+		CooldownBurst3m:      fastMetrics.CooldownBurst3m,
+		ActivePrecursors:     precursors,
+		ActiveCriticals:      criticals,
+		RecentShocksCount:    len(recentShocks),
+	}
+
+	if s.store != nil {
+		lastItem, err := s.store.LastSentOutbox(ctx, "telegram")
+		if err == nil && lastItem == nil {
+			lastItem, err = s.store.LastSentOutbox(ctx, "")
+		}
+		if err == nil && lastItem != nil {
+			ts := lastItem.NextAttempt
+			if ts.IsZero() {
+				ts = lastItem.CreatedAt
+			}
+			tsUTC := ts.UTC()
+			st.LastPushAt = &tsUTC
+			st.LastPushStatus = lastItem.Status
+		}
+	}
+	return st
 }

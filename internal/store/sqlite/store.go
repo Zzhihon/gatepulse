@@ -1146,7 +1146,7 @@ func (s *Store) ListPhenomena(ctx context.Context, includeResolved bool, limit i
 	}
 	q := `SELECT payload_json FROM phenomena WHERE state IN ('emerging', 'degraded') ORDER BY hot_score DESC, updated_at DESC LIMIT ?`
 	if includeResolved {
-		q = `SELECT payload_json FROM phenomena ORDER BY CASE WHEN state IN ('emerging','degraded') THEN 0 ELSE 1 END, hot_score DESC, updated_at DESC LIMIT ?`
+		q = `SELECT payload_json FROM phenomena ORDER BY CASE WHEN state IN ('emerging','degraded') THEN 0 ELSE 1 END, CASE WHEN state IN ('emerging','degraded') THEN hot_score ELSE 0 END DESC, COALESCE(resolved_at, updated_at) DESC, updated_at DESC LIMIT ?`
 	}
 	rows, err := s.reader.QueryContext(ctx, q, limit)
 	if err != nil {
@@ -1703,6 +1703,70 @@ func (s *Store) DropStaleFiringOutbox(ctx context.Context, episodeID, channel st
 		WHERE episode_id = ? AND channel = ? AND sequence < ? AND status = 'pending'
 	`, episodeID, channel, resolvedSeq)
 	return err
+}
+
+func (s *Store) HasOutboxForEpisode(ctx context.Context, episodeID, channel string, statuses []string) (bool, error) {
+	if episodeID == "" || len(statuses) == 0 {
+		return false, nil
+	}
+	placeholders := make([]string, len(statuses))
+	args := make([]any, 0, len(statuses)+2)
+	args = append(args, episodeID)
+	var chanClause string
+	if channel != "" {
+		chanClause = " AND channel = ?"
+		args = append(args, channel)
+	}
+	for i, st := range statuses {
+		placeholders[i] = "?"
+		args = append(args, st)
+	}
+	q := fmt.Sprintf(
+		`SELECT 1 FROM notification_outbox WHERE episode_id = ?%s AND sequence < 3 AND status IN (%s) LIMIT 1`,
+		chanClause, strings.Join(placeholders, ","),
+	)
+	var one int
+	err := s.reader.QueryRowContext(ctx, q, args...).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Store) LastSentOutbox(ctx context.Context, channel string) (*ports.OutboxItem, error) {
+	var row *sql.Row
+	if channel != "" {
+		row = s.reader.QueryRowContext(ctx, `
+			SELECT id, episode_id, channel, sequence, status, payload_json, attempts, next_attempt, last_error, created_at
+			FROM notification_outbox
+			WHERE status IN ('sent', 'degraded') AND channel = ?
+			ORDER BY next_attempt DESC, created_at DESC, sequence DESC
+			LIMIT 1
+		`, channel)
+	} else {
+		row = s.reader.QueryRowContext(ctx, `
+			SELECT id, episode_id, channel, sequence, status, payload_json, attempts, next_attempt, last_error, created_at
+			FROM notification_outbox
+			WHERE status IN ('sent', 'degraded')
+			ORDER BY next_attempt DESC, created_at DESC, sequence DESC
+			LIMIT 1
+		`)
+	}
+	var it ports.OutboxItem
+	var nextTS, createdTS int64
+	err := row.Scan(&it.ID, &it.EpisodeID, &it.Channel, &it.Sequence, &it.Status, &it.PayloadJSON, &it.Attempts, &nextTS, &it.LastError, &createdTS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	it.NextAttempt = time.Unix(nextTS, 0).UTC()
+	it.CreatedAt = time.Unix(createdTS, 0).UTC()
+	return &it, nil
 }
 
 func (s *Store) AppendAuditLog(ctx context.Context, entry domain.AuditLog) error {

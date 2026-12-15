@@ -1,0 +1,405 @@
+package collector
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Zzhihon/gatepulse/internal/config"
+	"github.com/Zzhihon/gatepulse/internal/domain"
+	"github.com/Zzhihon/gatepulse/internal/notify"
+	"github.com/Zzhihon/gatepulse/internal/ports"
+	"github.com/Zzhihon/gatepulse/internal/store/sqlite"
+)
+
+type scriptedGateway struct {
+	id      string
+	mu      sync.Mutex
+	traffic func(w domain.Window) []domain.TrafficBucket
+	supply  domain.SupplySnapshot
+}
+
+func (g *scriptedGateway) ID() string { return g.id }
+func (g *scriptedGateway) Capabilities(context.Context) (ports.Capabilities, error) {
+	return ports.Capabilities{RequestHealth: true, AttemptHealth: true, DistinctUsers: true}, nil
+}
+func (g *scriptedGateway) Traffic(_ context.Context, w domain.Window) ([]domain.TrafficBucket, error) {
+	g.mu.Lock()
+	fn := g.traffic
+	g.mu.Unlock()
+	if fn == nil {
+		return nil, nil
+	}
+	return fn(w), nil
+}
+func (g *scriptedGateway) TopUsers(context.Context, domain.Window) ([]domain.UserErrorEntry, error) {
+	return nil, nil
+}
+func (g *scriptedGateway) Supply(context.Context) (domain.SupplySnapshot, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.supply, nil
+}
+func (g *scriptedGateway) ErrorSummary(context.Context, domain.Window) ([]domain.ErrorSignature, error) {
+	return nil, nil
+}
+
+type scriptedFastMetrics struct {
+	mu sync.Mutex
+	ev domain.MetricEvidence
+}
+
+func (m *scriptedFastMetrics) Evidence(context.Context, domain.EntityRef, domain.Window) (domain.MetricEvidence, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ev, nil
+}
+
+func (m *scriptedFastMetrics) FastPrecursors(context.Context) (domain.MetricEvidence, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ev, nil
+}
+
+// TestTwoTierTelegramLifecycleAntiZombieAndFamilyDedup validates:
+// 1. Retiring 43 stale 28h zombies sends ZERO resolved notifications.
+// 2. Yellow precursor (17:36) -> Red escalation (17:40, bypassing 15m cooldown) -> Green resolved (18:01)
+//    lifecycle delivers exact Chinese plain-text Telegram messages with sanitized PublicDraft on Red.
+// 3. Family-first dedup suppresses child provider/model spam for the same family.
+// 4. Per-key cooldown suppresses duplicate Yellow alerts within 15m.
+func TestTwoTierTelegramLifecycleAntiZombieAndFamilyDedup(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "ew.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Mock Telegram Bot API
+	var tgMu sync.Mutex
+	var tgMessages []string
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			ChatID string `json:"chat_id"`
+			Text   string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		tgMu.Lock()
+		tgMessages = append(tgMessages, payload.Text)
+		tgMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tgSrv.Close()
+
+	t1736 := time.Date(2026, 12, 15, 17, 36, 0, 0, time.UTC)
+	histBase10s := []int64{0, 0, 0, 0, 0, 20, 80, 0, 0, 0}  // ~9.7s
+	histSpike35s := []int64{0, 0, 0, 0, 0, 0, 20, 74, 6, 0} // 35.0s
+
+	// Seed 43 stale 28h zombies with ZERO prior outbox rows
+	for i := 0; i < 43; i++ {
+		fp := domain.PhenomenonFingerprint("cchp-prod", "provider", fmt.Sprintf("prov-stale-%02d", i), "glm-5", "upstream_availability")
+		if err := st.UpsertPhenomenon(ctx, domain.Phenomenon{
+			ID: fmt.Sprintf("ph_zombie_%02d", i), Fingerprint: fp, EpisodeID: fmt.Sprintf("ep_zombie_%02d", i),
+			SourceID: "cchp-prod", EntityKind: "provider", EntityRef: fmt.Sprintf("prov-stale-%02d", i),
+			EntityDisplay: fmt.Sprintf("glm-5 @ stale-%02d", i), ModelRef: "glm-5", ProviderRef: fmt.Sprintf("prov-stale-%02d", i),
+			Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseProviderOutage, Confidence: domain.ConfidenceSuspected,
+			AffectedUsers: 5, FailedRequests: 25, FailureRatio: 0.60,
+			OpenedAt: t1736.Add(-28 * time.Hour), UpdatedAt: t1736.Add(-28 * time.Hour),
+		}); err != nil {
+			t.Fatalf("seed zombie %d: %v", i, err)
+		}
+	}
+
+	// Seed 25m healthy baseline [17:06, 17:31) in store so 35m TTFT baseline is present immediately
+	var baseBuckets []domain.TrafficBucket
+	for m := 30; m >= 6; m-- {
+		ts := t1736.Add(-time.Duration(m) * time.Minute)
+		baseBuckets = append(baseBuckets,
+			domain.TrafficBucket{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainRequestModel,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "all",
+				Eligible: 25, Succeeded: 25, Failed: 0,
+				TTFTHistogram: histBase10s, LatencyHistogram: histBase10s,
+			},
+			domain.TrafficBucket{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-cm",
+				Eligible: 12, Succeeded: 12, Failed: 0,
+				TTFTHistogram: histBase10s, LatencyHistogram: histBase10s,
+			},
+			domain.TrafficBucket{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-routex",
+				Eligible: 13, Succeeded: 13, Failed: 0,
+				TTFTHistogram: histBase10s, LatencyHistogram: histBase10s,
+			},
+		)
+	}
+	if err := st.UpsertTrafficBuckets1m(ctx, baseBuckets); err != nil {
+		t.Fatalf("seed baseline buckets: %v", err)
+	}
+
+	gw := &scriptedGateway{
+		id: "cchp-prod",
+		supply: domain.SupplySnapshot{
+			SourceID: "cchp-prod", CollectedAt: t1736,
+			Providers: []domain.SupplyProvider{
+				{ProviderRef: "prov-cm", ProviderName: "聪明API", ProviderEnabled: true},
+				{ProviderRef: "prov-routex", ProviderName: "routex", ProviderEnabled: true},
+			},
+			Keys: []domain.SupplyKeyState{
+				{ProviderRef: "prov-cm", ProviderName: "聪明API", ProviderEnabled: true, KeyRef: "k-cm", KeyName: "cm-01", Status: "active"},
+				{ProviderRef: "prov-routex", ProviderName: "routex", ProviderEnabled: true, KeyRef: "k-rx", KeyName: "rx-01", Status: "active"},
+			},
+		},
+	}
+	met := &scriptedFastMetrics{}
+
+	cfg := config.Default()
+	cfg.Gateway.Type = "cchp"
+	cfg.PublicStatus.Enabled = false
+	cfg.Server.PublicBaseURL = "https://pulse.example.test"
+	cfg.Notify.CooldownMinutes = 15
+	cfg.Notify.MinAffectedUsers = 3
+	cfg.Notify.Telegram = config.TelegramConfig{
+		Enabled:  true,
+		BotToken: "test-bot-token",
+		ChatID:   "-100999",
+		APIBase:  tgSrv.URL,
+	}
+
+	tgNotifier := notify.NewTelegramNotifier(cfg.Notify.Telegram)
+	disp := notify.NewDispatcher(st, tgNotifier)
+	runner := NewRunner(cfg, gw, met, nil, st, nil, disp, nil)
+
+	// --- Phase A (17:36): Healthy traffic -> retires all 43 zombies with ZERO Telegram messages ---
+	gw.traffic = func(w domain.Window) []domain.TrafficBucket {
+		ts := w.To.Add(-time.Minute)
+		return []domain.TrafficBucket{
+			{SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainRequestModel, OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "all", Eligible: 30, Succeeded: 30, TTFTHistogram: histBase10s, LatencyHistogram: histBase10s},
+			{SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider, OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-cm", Eligible: 15, Succeeded: 15, TTFTHistogram: histBase10s, LatencyHistogram: histBase10s},
+			{SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider, OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-routex", Eligible: 15, Succeeded: 15, TTFTHistogram: histBase10s, LatencyHistogram: histBase10s},
+		}
+	}
+	met.ev = domain.MetricEvidence{Available: true}
+	runner.RunOnce(ctx, t1736)
+
+	tgMu.Lock()
+	if len(tgMessages) != 0 {
+		t.Fatalf("retiring 43 never-fired zombies MUST send ZERO Telegram messages, got %d: %v", len(tgMessages), tgMessages)
+	}
+	tgMu.Unlock()
+
+	activeAfterRetire, _ := st.ListPhenomena(ctx, false, 100)
+	if len(activeAfterRetire) != 0 {
+		t.Fatalf("expected all 43 stale zombies retired on first tick, still active=%d", len(activeAfterRetire))
+	}
+
+	// --- Phase B (17:37 & 17:38): Yellow Precursor (TTFT 35s + 8% fail + VM cooldowns) ---
+	// Both GPT family precursor AND prov-cm latency precursor trigger; family-first dedup MUST send ONLY 1 Yellow message!
+	t1737 := t1736.Add(time.Minute)
+	gw.traffic = func(w domain.Window) []domain.TrafficBucket {
+		ts := w.To.Add(-time.Minute)
+		return []domain.TrafficBucket{
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainRequestModel,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "all",
+				Eligible: 50, Succeeded: 46, Failed: 4, AffectedUsers: 2, TimedOut: 4,
+				TTFTHistogram: histSpike35s, LatencyHistogram: histSpike35s,
+			},
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-cm",
+				Eligible: 25, Succeeded: 23, Failed: 2, AffectedUsers: 2, TimedOut: 2,
+				TTFTHistogram: histSpike35s, LatencyHistogram: histSpike35s,
+			},
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-routex",
+				Eligible: 25, Succeeded: 23, Failed: 2, AffectedUsers: 1,
+				TTFTHistogram: histBase10s, LatencyHistogram: histBase10s,
+			},
+		}
+	}
+	met.ev = domain.MetricEvidence{
+		Available:       true,
+		CooldownBurst3m: 5,
+		CooldownsByProvider: map[string]int64{
+			"prov-cm":     3,
+			"prov-routex": 2,
+		},
+	}
+	runner.RunOnce(ctx, t1737)
+	// Repeat 1 minute later (still Yellow): MUST NOT spam a duplicate Yellow message!
+	runner.RunOnce(ctx, t1737.Add(time.Minute))
+
+	tgMu.Lock()
+	if len(tgMessages) != 1 {
+		t.Fatalf("expected exactly 1 Yellow precursor message (family-first dedup + once per episode), got %d: %v", len(tgMessages), tgMessages)
+	}
+	yellowMsg := tgMessages[0]
+	tgMu.Unlock()
+	if !strings.Contains(yellowMsg, "🟡 [GatePulse 早鸟预警 · 先兆]") || !strings.Contains(yellowMsg, "GPT 全系") || !strings.Contains(yellowMsg, "https://pulse.example.test/?phenomenon=") {
+		t.Fatalf("unexpected Yellow Telegram message format: %q", yellowMsg)
+	}
+	if !runner.LatestFastMetrics().Available || runner.LatestFastMetrics().CooldownBurst3m != 5 {
+		t.Fatalf("expected LatestFastMetrics cached on runner, got %+v", runner.LatestFastMetrics())
+	}
+
+	// --- Phase C (17:40 — only 3m later, inside 15m cooldown!): Escalation to Red (20002 exhausted=18) ---
+	// Escalation Yellow -> Red MUST bypass cooldown and suppress child gpt-5.4 / prov-cm / prov-routex pushes!
+	t1740 := t1736.Add(4 * time.Minute)
+	gw.traffic = func(w domain.Window) []domain.TrafficBucket {
+		ts := w.To.Add(-time.Minute)
+		return []domain.TrafficBucket{
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainRequestModel,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "all",
+				Eligible: 30, Succeeded: 8, Failed: 22, Exhausted: 18,
+				AffectedUsers: 4, AffectedOrgs: 2, TimedOut: 12, AuthFailed: 10,
+				TTFTHistogram: histSpike35s, LatencyHistogram: histSpike35s,
+			},
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-cm",
+				Eligible: 16, Succeeded: 2, Failed: 14, AffectedUsers: 3, TimedOut: 14,
+			},
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-routex",
+				Eligible: 14, Succeeded: 2, Failed: 12, AffectedUsers: 3, AuthFailed: 12,
+			},
+		}
+	}
+	met.ev = domain.MetricEvidence{
+		Available:        true,
+		ExhaustedBurst2m: 18,
+		CooldownBurst3m:  7,
+		CooldownsByProvider: map[string]int64{
+			"prov-cm":     4,
+			"prov-routex": 3,
+		},
+	}
+	runner.RunOnce(ctx, t1740)
+	// Next minute still Red -> MUST NOT duplicate Red message
+	runner.RunOnce(ctx, t1740.Add(time.Minute))
+
+	tgMu.Lock()
+	if len(tgMessages) != 2 {
+		t.Fatalf("expected exactly 2 Telegram messages after Yellow->Red escalation (family dedup suppressing child spam), got %d: %v", len(tgMessages), tgMessages)
+	}
+	redMsg := tgMessages[1]
+	tgMu.Unlock()
+	if !strings.Contains(redMsg, "🔴 [GatePulse 穿透告警 · 影响用户]") ||
+		!strings.Contains(redMsg, "📋 可直接转发群公告（已脱敏）：") ||
+		!strings.Contains(redMsg, "GPT 系列模型") {
+		t.Fatalf("unexpected Red Telegram message format: %q", redMsg)
+	}
+	if strings.Contains(redMsg, "聪明API") || strings.Contains(redMsg, "routex") {
+		t.Fatalf("Red family Telegram message should not leak internal provider names in public draft: %q", redMsg)
+	}
+
+	// --- Phase D (17:46..17:56): Traffic recovers cleanly across 5 healthy windows -> sends Green Resolved! ---
+	gw.traffic = func(w domain.Window) []domain.TrafficBucket {
+		ts := w.To.Add(-time.Minute)
+		return []domain.TrafficBucket{
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainRequestModel,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "all",
+				Eligible: 40, Succeeded: 40, Failed: 0, Exhausted: 0,
+				TTFTHistogram: histBase10s, LatencyHistogram: histBase10s,
+			},
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-cm",
+				Eligible: 20, Succeeded: 20, Failed: 0,
+				TTFTHistogram: histBase10s, LatencyHistogram: histBase10s,
+			},
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-routex",
+				Eligible: 20, Succeeded: 20, Failed: 0,
+				TTFTHistogram: histBase10s, LatencyHistogram: histBase10s,
+			},
+		}
+	}
+	met.ev = domain.MetricEvidence{Available: true}
+	// Run enough 1m ticks past the 5m sliding window so 5 consecutive healthy windows complete recovery
+	tRecStart := t1740.Add(6 * time.Minute)
+	for i := 0; i < 6; i++ {
+		runner.RunOnce(ctx, tRecStart.Add(time.Duration(i)*time.Minute))
+	}
+
+	tgMu.Lock()
+	if len(tgMessages) != 3 {
+		t.Fatalf("expected exactly 3 Telegram messages (Yellow -> Red -> Resolved), got %d: %v", len(tgMessages), tgMessages)
+	}
+	resolvedMsg := tgMessages[2]
+	tgMu.Unlock()
+	if !strings.Contains(resolvedMsg, "✅ [GatePulse 已恢复]") ||
+		!strings.Contains(resolvedMsg, "持续约 ") ||
+		!strings.Contains(resolvedMsg, "查看复盘: https://pulse.example.test/?phenomenon=") {
+		t.Fatalf("unexpected Resolved Telegram message format: %q", resolvedMsg)
+	}
+
+	// Verify LastSentOutbox recorded the latest Telegram push cleanly
+	lastSent, err := st.LastSentOutbox(ctx, "telegram")
+	if err != nil || lastSent == nil || lastSent.Sequence != 3 || lastSent.Status != "sent" {
+		t.Fatalf("expected LastSentOutbox seq=3 sent, got %+v err=%v", lastSent, err)
+	}
+
+	// --- Phase E: Cooldown verification — a brand-new Yellow precursor within 15m of last push MUST be suppressed ---
+	tFlap := tRecStart.Add(7 * time.Minute) // still inside 15m cooldown from 17:40 Red push!
+	gw.traffic = func(w domain.Window) []domain.TrafficBucket {
+		ts := w.To.Add(-time.Minute)
+		return []domain.TrafficBucket{
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainRequestModel,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "all",
+				Eligible: 40, Succeeded: 37, Failed: 3, AffectedUsers: 2, TimedOut: 3,
+				TTFTHistogram: histSpike35s, LatencyHistogram: histSpike35s,
+			},
+			{
+				SourceID: "cchp-prod", BucketAt: ts, Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-5.4", ProviderRef: "prov-cm",
+				Eligible: 20, Succeeded: 18, Failed: 2,
+				TTFTHistogram: histSpike35s, LatencyHistogram: histSpike35s,
+			},
+		}
+	}
+	runner.RunOnce(ctx, tFlap)
+	tgMu.Lock()
+	if len(tgMessages) != 3 {
+		t.Fatalf("expected cooldown to suppress rapid Yellow re-fire within 15m, got %d messages: %v", len(tgMessages), tgMessages)
+	}
+	tgMu.Unlock()
+
+	// --- Phase F: Confirmed child balance/quota fact bypasses family-first dedup even while GPT family is active ---
+	tConfirmed := tFlap.Add(time.Minute)
+	balChecked := tConfirmed.Add(-time.Minute)
+	gw.mu.Lock()
+	gw.supply.Keys = append(gw.supply.Keys, domain.SupplyKeyState{
+		ProviderRef: "prov-cm", ProviderName: "聪明API", ProviderEnabled: true,
+		KeyRef: "k-cm-zero", KeyName: "cm-zero-01", Status: "active",
+		BalanceStatus: "ok", BalanceAmount: "0.00", BalanceUnit: "USD", BalanceCheckedAt: &balChecked,
+		ActiveSuppressionReason: "balance_exhausted",
+	})
+	gw.mu.Unlock()
+	runner.RunOnce(ctx, tConfirmed)
+	tgMu.Lock()
+	if len(tgMessages) != 4 || !strings.Contains(tgMessages[3], "余额耗尽") {
+		t.Fatalf("expected confirmed child balance_exhausted to bypass family-first dedup, got %d messages: %v", len(tgMessages), tgMessages)
+	}
+	tgMu.Unlock()
+}

@@ -12,6 +12,7 @@ import type {
   OpportunityWindow,
   OverviewResponse,
   P0InsightsResponse,
+  PhenomenonDetailResponse,
   RequestWaterfallResponse,
   SessionMode,
   SessionSort,
@@ -54,14 +55,18 @@ export const api = {
 
   overview: () => apiFetch<OverviewResponse>('/api/overview'),
 
-  kline: (params: { model?: string; provider?: string; range: KlineRange; metric: KlineMetric }) => {
+  kline: (params: { model?: string; provider?: string; family?: string; range: KlineRange; metric: KlineMetric }) => {
     const qs = new URLSearchParams();
     if (params.model) qs.set('model', params.model);
     if (params.provider) qs.set('provider', params.provider);
+    if (params.family) qs.set('family', params.family);
     qs.set('range', params.range);
     qs.set('metric', params.metric);
     return apiFetch<KlineResponse>(`/api/kline?${qs.toString()}`);
   },
+
+  phenomenon: (phenomenonId: string) =>
+    apiFetch<PhenomenonDetailResponse>(`/api/phenomena/${encodeURIComponent(phenomenonId)}`),
 
   explain: (phenomenonId: string) =>
     apiFetch<ExplanationResponse>(`/api/phenomena/${encodeURIComponent(phenomenonId)}/explain`, {

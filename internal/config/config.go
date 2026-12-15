@@ -291,8 +291,14 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.LLM.FallbackModels = list
 		}
 	}
+	if v := os.Getenv("GATEPULSE_TELEGRAM_ENABLED"); v != "" {
+		cfg.Notify.Telegram.Enabled = strings.EqualFold(v, "true") || v == "1"
+	}
 	if v := os.Getenv("GATEPULSE_TELEGRAM_BOT_TOKEN"); v != "" {
 		cfg.Notify.Telegram.BotToken = v
+	}
+	if v := os.Getenv("GATEPULSE_TELEGRAM_CHAT_ID"); v != "" {
+		cfg.Notify.Telegram.ChatID = v
 	}
 	if v := os.Getenv("GATEPULSE_SRENAUTIX_TOKEN"); v != "" {
 		cfg.Notify.SreNautix.BearerToken = v

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,20 +22,52 @@ import (
 // - labels + starts_at (truncated to whole seconds) remain identical between firing and resolved.
 // - status is strictly "firing" or "resolved".
 func BuildNotification(p domain.Phenomenon, seq int, status string, baseURL string) ports.Notification {
+	return BuildNotificationWithTier(p, seq, status, "", baseURL)
+}
+
+// BuildNotificationWithTier builds a Notification with an explicit early-warning tier
+// ("precursor" | "critical" | "resolved") while preserving SreNautix identity invariants.
+func BuildNotificationWithTier(p domain.Phenomenon, seq int, status, tier, baseURL string) ports.Notification {
 	st := "firing"
 	if status == "resolved" {
 		st = "resolved"
 	}
+
+	resolvedTier := strings.TrimSpace(tier)
+	if st == "resolved" {
+		resolvedTier = "resolved"
+	} else if resolvedTier == "" {
+		if p.Cause == domain.CauseFamilyOutage ||
+			p.Cause == domain.CausePoolExhausted ||
+			p.Cause == domain.CauseModelSupply ||
+			p.Cause == domain.CauseProxyEgress ||
+			p.ConfirmedFact ||
+			(p.AffectedUsers >= 5 && p.FailureRatio >= 0.50) ||
+			(p.Lifecycle == domain.LifecycleDegraded && ((p.AffectedUsers >= 3 && p.FailureRatio >= 0.30) || (p.FailedRequests >= 15 && p.FailureRatio >= 0.40))) {
+			resolvedTier = "critical"
+		} else {
+			resolvedTier = "precursor"
+		}
+	}
+
 	severity := "warning"
-	if p.AffectedUsers >= 5 && p.FailureRatio >= 0.50 {
+	if resolvedTier == "critical" || (st == "resolved" && ((p.AffectedUsers >= 5 && p.FailureRatio >= 0.50) ||
+		p.Cause == domain.CauseFamilyOutage || p.Cause == domain.CausePoolExhausted || p.Cause == domain.CauseModelSupply || p.Cause == domain.CauseProxyEgress || p.ConfirmedFact)) {
 		severity = "critical"
 	}
+
 	alertName := "GatePulseProviderDegraded"
 	switch p.Cause {
 	case domain.CauseSuspectedQuota, domain.CauseQuotaConfirmed, domain.CauseBalanceZero, domain.CauseBalancePaused:
 		alertName = "GatePulseQuotaExhausted"
 	case domain.CauseModelSupply:
 		alertName = "GatePulseModelSupplyIncident"
+	case domain.CausePoolExhausted:
+		alertName = "GatePulsePoolExhausted"
+	case domain.CauseFamilyPrecursor, domain.CauseFamilyOutage:
+		alertName = "GatePulseFamilyHealth"
+	case domain.CauseLatencyDegradation:
+		alertName = "GatePulseLatencyDegradation"
 	case domain.CauseProxyEgress:
 		alertName = "GatePulseProxyEgressFailure"
 	case domain.CauseAuthFailure:
@@ -50,23 +84,56 @@ func BuildNotification(p domain.Phenomenon, seq int, status string, baseURL stri
 		endsAt = &t
 	}
 
+	durSec := p.DurationSeconds
+	if durSec <= 0 && !p.OpenedAt.IsZero() {
+		endRef := p.UpdatedAt
+		if endsAt != nil {
+			endRef = *endsAt
+		} else if endRef.IsZero() {
+			endRef = time.Now().UTC()
+		}
+		if endRef.After(p.OpenedAt) {
+			durSec = int64(endRef.Sub(p.OpenedAt).Seconds())
+		}
+	}
+
+	fam := p.Family
+	if fam == "" {
+		if p.EntityKind == "family" {
+			fam = p.EntityRef
+		} else if p.ModelRef != "" {
+			fam = domain.ModelFamily(p.ModelRef)
+		}
+	}
+
+	resKind := p.ResolutionKind
+	if st == "resolved" && resKind == "" {
+		resKind = "recovered"
+	}
+
 	labels := map[string]string{
 		"source":      "gatepulse",
 		"gateway_id":  p.SourceID,
 		"entity_kind": p.EntityKind,
 		"entity_id":   p.EntityRef,
 		"model":       p.ModelRef,
+		"family":      fam,
 		"cause_group": p.Cause.Family(),
 	}
 	annotations := map[string]string{
-		"summary":        p.Headline,
-		"description":    p.Summary,
-		"classification": string(p.Cause),
-		"confidence":     string(p.Confidence),
-		"cause_score":    fmt.Sprintf("%d", p.CauseScore),
-		"affected_users": fmt.Sprintf("%d", p.AffectedUsers),
-		"rescued_ratio":  fmt.Sprintf("%.2f", p.RescuedRatio),
-		"phenomenon_id":  p.ID,
+		"summary":          p.Headline,
+		"description":      p.Summary,
+		"classification":   string(p.Cause),
+		"confidence":       string(p.Confidence),
+		"cause_score":      fmt.Sprintf("%d", p.CauseScore),
+		"affected_users":   fmt.Sprintf("%d", p.AffectedUsers),
+		"rescued_ratio":    fmt.Sprintf("%.2f", p.RescuedRatio),
+		"phenomenon_id":    p.ID,
+		"public_draft":     p.PublicDraft,
+		"tier":             resolvedTier,
+		"p95_ttft_ms":      fmt.Sprintf("%d", p.P95TTFTMs),
+		"duration_seconds": fmt.Sprintf("%d", durSec),
+		"resolution_kind":  resKind,
 	}
 	genURL := strings.TrimRight(baseURL, "/") + "/?phenomenon=" + p.ID
 	if baseURL == "" {
@@ -192,16 +259,7 @@ func (n *TelegramNotifier) Send(ctx context.Context, msg ports.Notification) (po
 	if !n.cfg.Enabled || n.cfg.BotToken == "" || n.cfg.ChatID == "" {
 		return ports.DeliveryReceipt{StatusCode: 200}, nil
 	}
-	icon := "🔴"
-	if msg.Status == "resolved" {
-		icon = "✅"
-	} else if msg.Severity == "warning" {
-		icon = "🟠"
-	}
-	text := fmt.Sprintf("%s [GatePulse · %s]\n%s\n\n%s", icon, strings.ToUpper(msg.Status), msg.Headline, msg.Summary)
-	if msg.GeneratorURL != "" {
-		text += "\n\n查看详情: " + msg.GeneratorURL
-	}
+	text := formatTelegramPlainText(msg)
 	body, _ := json.Marshal(map[string]any{
 		"chat_id":                  n.cfg.ChatID,
 		"text":                     text,
@@ -227,6 +285,75 @@ func (n *TelegramNotifier) Send(ctx context.Context, msg ports.Notification) (po
 		return ports.DeliveryReceipt{StatusCode: resp.StatusCode}, fmt.Errorf("telegram http %d: %s", resp.StatusCode, string(b))
 	}
 	return ports.DeliveryReceipt{StatusCode: resp.StatusCode, Accepted: 1}, nil
+}
+
+func formatTelegramPlainText(msg ports.Notification) string {
+	tier := ""
+	publicDraft := ""
+	durSec := int64(0)
+	if msg.Annotations != nil {
+		tier = strings.TrimSpace(msg.Annotations["tier"])
+		publicDraft = strings.TrimSpace(msg.Annotations["public_draft"])
+		if rawDur := strings.TrimSpace(msg.Annotations["duration_seconds"]); rawDur != "" {
+			if parsed, err := strconv.ParseInt(rawDur, 10, 64); err == nil && parsed > 0 {
+				durSec = parsed
+			}
+		}
+	}
+	if durSec <= 0 && msg.EndsAt != nil && !msg.StartsAt.IsZero() && msg.EndsAt.After(msg.StartsAt) {
+		durSec = int64(msg.EndsAt.Sub(msg.StartsAt).Seconds())
+	}
+
+	if msg.Status == "resolved" || tier == "resolved" {
+		footer := fmt.Sprintf("持续约 %s", formatDurationZH(durSec))
+		if msg.GeneratorURL != "" {
+			footer += " · 查看复盘: " + msg.GeneratorURL
+		}
+		return fmt.Sprintf("✅ [GatePulse 已恢复]\n%s\n\n%s\n%s", msg.Headline, msg.Summary, footer)
+	}
+
+	if tier == "critical" || (tier == "" && msg.Severity == "critical") {
+		var sb strings.Builder
+		sb.WriteString("🔴 [GatePulse 穿透告警 · 影响用户]\n")
+		sb.WriteString(msg.Headline)
+		sb.WriteString("\n\n")
+		sb.WriteString(msg.Summary)
+		if publicDraft != "" {
+			sb.WriteString("\n\n📋 可直接转发群公告（已脱敏）：\n")
+			sb.WriteString(publicDraft)
+		}
+		if msg.GeneratorURL != "" {
+			sb.WriteString("\n\n查看详情: ")
+			sb.WriteString(msg.GeneratorURL)
+		}
+		return sb.String()
+	}
+
+	var sb strings.Builder
+	sb.WriteString("🟡 [GatePulse 早鸟预警 · 先兆]\n")
+	sb.WriteString(msg.Headline)
+	sb.WriteString("\n\n")
+	sb.WriteString(msg.Summary)
+	if msg.GeneratorURL != "" {
+		sb.WriteString("\n\n查看详情: ")
+		sb.WriteString(msg.GeneratorURL)
+	}
+	return sb.String()
+}
+
+func formatDurationZH(sec int64) string {
+	if sec < 60 {
+		return "<1 分钟"
+	}
+	if sec < 3600 {
+		return fmt.Sprintf("%d 分钟", (sec+30)/60)
+	}
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	if m == 0 {
+		return fmt.Sprintf("%d 小时", h)
+	}
+	return fmt.Sprintf("%d 小时 %d 分钟", h, m)
 }
 
 // GenericWebhookNotifier delivers JSON notifications to Feishu/DingTalk/custom webhooks.
@@ -284,11 +411,51 @@ func NewDispatcher(store ports.Store, notifiers ...ports.Notifier) *Dispatcher {
 	return &Dispatcher{store: store, notifiers: m}
 }
 
-func (d *Dispatcher) Enqueue(ctx context.Context, p domain.Phenomenon, seq int, status, baseURL string) error {
-	msg := BuildNotification(p, seq, status, baseURL)
-	raw, _ := json.Marshal(msg)
-	now := time.Now().UTC()
+func (d *Dispatcher) Channels() []string {
+	if d == nil {
+		return nil
+	}
+	out := make([]string, 0, len(d.notifiers))
 	for ch := range d.notifiers {
+		out = append(out, ch)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (d *Dispatcher) HasChannel(ch string) bool {
+	if d == nil {
+		return false
+	}
+	_, ok := d.notifiers[ch]
+	return ok
+}
+
+func (d *Dispatcher) Enqueue(ctx context.Context, p domain.Phenomenon, seq int, status, baseURL string) error {
+	return d.EnqueueAt(ctx, p, seq, status, "", baseURL, nil, time.Now().UTC())
+}
+
+// EnqueueAt persists an ordered outbox entry for the specified channels (or all registered channels when empty)
+// using an explicit tier ("precursor" | "critical" | "resolved") and deterministic timestamp.
+func (d *Dispatcher) EnqueueAt(ctx context.Context, p domain.Phenomenon, seq int, status, tier, baseURL string, channels []string, now time.Time) error {
+	if d == nil {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	msg := BuildNotificationWithTier(p, seq, status, tier, baseURL)
+	raw, _ := json.Marshal(msg)
+	targets := channels
+	if len(targets) == 0 {
+		targets = d.Channels()
+	}
+	for _, ch := range targets {
+		if _, ok := d.notifiers[ch]; !ok {
+			continue
+		}
 		if status == "resolved" {
 			// Prevent stale firing retries from reopening a resolved episode in SreNautix.
 			_ = d.store.DropStaleFiringOutbox(ctx, p.EpisodeID, ch, seq)

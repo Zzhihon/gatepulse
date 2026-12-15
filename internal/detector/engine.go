@@ -3,6 +3,7 @@ package detector
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 type EvalInput struct {
 	Now            time.Time
 	SourceID       string
-	ReqModel1m     []domain.TrafficBucket // last 5m per-minute request_model buckets
+	ReqModel1m     []domain.TrafficBucket // last 35m per-minute request_model buckets (5m live + 30m baseline)
 	AttemptProv1m  []domain.TrafficBucket // last 35m per-minute attempt_model_provider buckets
 	AttemptKey1m   []domain.TrafficBucket // last 35m per-minute attempt_model_key buckets
 	RollingPoolUse map[string]domain.Units
@@ -28,11 +29,13 @@ type EvalInput struct {
 	RecentResolved map[string]domain.Phenomenon // fingerprint -> resolved within 30m
 }
 
-// EvalOutput holds updated phenomena, timeline events, and newly detected cliff candidates.
+// EvalOutput holds updated phenomena, timeline events, newly detected cliff candidates,
+// and live model-family supply elasticity rollups.
 type EvalOutput struct {
 	Phenomena    []domain.Phenomenon
 	Events       []domain.PhenomenonEvent
 	CliffSamples []domain.CliffSample
+	FamilyHealth []domain.FamilyHealthRow
 }
 
 // Evaluate runs the deterministic phenomenon state machine and 6-cause classifier.
@@ -92,11 +95,18 @@ func Evaluate(in EvalInput) EvalOutput {
 		}
 	}
 
-	// Build 5m request_model aggregates for user experience & single-user detection
+	// Build 5m & 30m baseline request_model aggregates for UX, TTFT slope, pool exhaustion, and family health
 	reqModel5m := make(map[string]*aggBucket)
+	reqModelBase := make(map[string]*aggBucket)
+	reqModelEarlyBase := make(map[string]*aggBucket)
 	for _, b := range in.ReqModel1m {
 		if !b.BucketAt.Before(now5mCut) {
 			addBucketStr(reqModel5m, b.ModelRef, b)
+		} else if !b.BucketAt.Before(baseStartCut) {
+			addBucketStr(reqModelBase, b.ModelRef, b)
+			if b.BucketAt.Before(earlyEndCut) {
+				addBucketStr(reqModelEarlyBase, b.ModelRef, b)
+			}
 		}
 	}
 
@@ -105,6 +115,73 @@ func Evaluate(in EvalInput) EvalOutput {
 	for _, es := range in.ErrorSummary {
 		k := mpKey{model: es.ModelRef, prov: es.ProviderRef}
 		errByMP[k] = append(errByMP[k], es)
+	}
+
+	// --- Pass 0: Model-family health & supply elasticity (early warning + outage) ---
+	familyHealth, familyAgg5m := computeFamilyHealthFromAgg(
+		now, reqModel5m, reqModelBase, reqModelEarlyBase, modelPeers, keysByProvider, in.Metrics, nil,
+	)
+	out.FamilyHealth = familyHealth
+	familyHealthByName := make(map[string]domain.FamilyHealthRow, len(familyHealth))
+	for idx := range out.FamilyHealth {
+		f := out.FamilyHealth[idx]
+		familyHealthByName[f.Family] = f
+
+		isFamilyOutage := (f.FailureRatio5m >= 0.20 && f.Failed5m >= 8) ||
+			f.Exhausted5m >= 5 ||
+			(f.ActiveProviders >= 2 && f.DegradedProviders >= 2 && f.ElasticityRatio <= 0.40)
+		isFamilyPrecursor := !isFamilyOutage && (
+			(f.ActiveProviders >= 2 && f.DegradedProviders >= 1 && f.ElasticityRatio <= 0.60) ||
+				(f.Eligible5m >= 10 && f.P95TTFTMs >= 25000 && ((f.BaselineP95TTFTMs > 0 && f.TTFTSlopeRatio >= 2.2) || f.P95TTFTMs >= 45000)) ||
+				(f.FailureRatio5m >= 0.10 && f.Failed5m >= 5) ||
+				(f.CooldownTransitions3m >= 4 && f.ActiveProviders >= 2))
+
+		if !isFamilyOutage && !isFamilyPrecursor {
+			continue
+		}
+
+		famAgg := familyAgg5m[f.Family]
+		if famAgg == nil {
+			famAgg = &aggBucket{supplierCost: domain.ZeroUnits}
+		}
+		// Build a clean family-level primary bucket using non-caller failures so caller quotas never pollute family severity
+		primaryFam := *famAgg
+		primaryFam.eligible = f.Eligible5m
+		primaryFam.failed = f.Failed5m
+		primaryFam.exhausted = f.Exhausted5m
+		primaryFam.affectedUsers = f.AffectedUsers5m
+		primaryFam.localCallerLim = 0
+
+		cause := domain.CauseFamilyPrecursor
+		conf := domain.ConfidenceObserved
+		score := 68
+		if isFamilyOutage {
+			cause = domain.CauseFamilyOutage
+			conf = domain.ConfidenceSuspected
+			if f.Exhausted5m >= 5 {
+				conf = domain.ConfidenceConfirmed
+			}
+			score = 90
+		}
+
+		evItems := buildFamilyEvidence(f, isFamilyOutage)
+		p, evs := transitionPhenomenon(
+			in, seenFP, "family", f.Family, f.Family+" 全系", "", "", "", "",
+			cause, conf, score, &primaryFam, nil, evItems, nil, now,
+		)
+		if p != nil {
+			p.Family = f.Family
+			p.IsPrecursor = cause == domain.CauseFamilyPrecursor
+			if f.P95TTFTMs > 0 {
+				p.P95TTFTMs = f.P95TTFTMs
+				p.Headline = buildHeadline(*p)
+				p.Summary = buildSummary(*p)
+			}
+			out.FamilyHealth[idx].ActivePhenomenonID = p.ID
+			familyHealthByName[f.Family] = out.FamilyHealth[idx]
+			out.Phenomena = append(out.Phenomena, *p)
+			out.Events = append(out.Events, evs...)
+		}
 	}
 
 	// --- Pass 1: Model-wide supply incidents (Cause C) ---
@@ -141,6 +218,63 @@ func Evaluate(in EvalInput) EvalOutput {
 				out.Phenomena = append(out.Phenomena, *p)
 				out.Events = append(out.Events, evs...)
 			}
+		}
+	}
+
+	// --- Pass 1B: Gateway Pool Exhaustion (20002 / unassigned 503 restarting) ---
+	poolExhaustedModels := make(map[string]bool)
+	for model, rm := range reqModel5m {
+		var attemptProvFailed int64
+		for _, pAgg := range modelPeers[model] {
+			attemptProvFailed += pAgg.failed
+		}
+		nonCallerFail := rm.nonCallerFailed()
+		nonCallerRatio := 0.0
+		if rm.eligible > 0 {
+			nonCallerRatio = float64(nonCallerFail) / float64(rm.eligible)
+		}
+
+		var conf domain.Confidence
+		var score int
+		var evItems []domain.EvidenceItem
+		switch {
+		case rm.exhausted >= 5:
+			conf = domain.ConfidenceConfirmed
+			score = 95
+			evItems = []domain.EvidenceItem{
+				{
+					Code:   "gateway_pool_exhausted_20002",
+					Title:  "网关返回 20002 可用候选池耗尽",
+					Detail: fmt.Sprintf("近 5 分钟触发 %d 次候选池耗尽（总请求 %d 次，失败 %d 次，波及 %d 人）", rm.exhausted, rm.eligible, rm.failed, rm.affectedUsers),
+					Passed: true,
+					Points: 95,
+				},
+			}
+		case nonCallerFail >= 8 && nonCallerRatio >= 0.15 && nonCallerFail > attemptProvFailed+4 && float64(nonCallerFail-attemptProvFailed)/float64(nonCallerFail) >= 0.45:
+			conf = domain.ConfidenceSuspected
+			score = 80
+			unassigned := nonCallerFail - attemptProvFailed
+			evItems = []domain.EvidenceItem{
+				{
+					Code:   "gateway_unassigned_503",
+					Title:  "大量请求未命中上游即被网关拒绝（503/重启/无候选）",
+					Detail: fmt.Sprintf("5m 非调用方限额失败 %d 次，上游尝试仅失败 %d 次，未分配拒绝 %d 次（占比 %.0f%%）", nonCallerFail, attemptProvFailed, unassigned, 100*float64(unassigned)/float64(nonCallerFail)),
+					Passed: true,
+					Points: 80,
+				},
+			}
+		default:
+			continue
+		}
+
+		poolExhaustedModels[model] = true
+		p, evs := transitionPhenomenon(
+			in, seenFP, "model", model, model, model, "", "", "",
+			domain.CausePoolExhausted, conf, score, rm, rm, evItems, nil, now,
+		)
+		if p != nil {
+			out.Phenomena = append(out.Phenomena, *p)
+			out.Events = append(out.Events, evs...)
 		}
 	}
 
@@ -255,9 +389,16 @@ func Evaluate(in EvalInput) EvalOutput {
 
 	// --- Pass 4: Single-user loop & caller local quota/billing (Cause F) ---
 	for model, rm := range reqModel5m {
+		if poolExhaustedModels[model] {
+			continue
+		}
 		// Require meaningful single-user storm volume (>= 15 failures in 5m AND >= 10% failure ratio,
 		// OR an extreme burst >= 50 failures) so healthy 1-2% background errors never clutter the feed.
 		if rm.failed < 15 || (rm.failureRatio() < 0.10 && rm.failed < 50) {
+			continue
+		}
+		// Never blame supply/upstream/pool-exhaustion errors on a single user!
+		if rm.supplyFaultCount()*2 >= rm.failed {
 			continue
 		}
 		domShare := rm.dominantUserShare()
@@ -287,19 +428,29 @@ func Evaluate(in EvalInput) EvalOutput {
 		}
 	}
 
-	// --- Pass 5: Resolve active phenomena that have stayed healthy ---
+	// --- Pass 5: Resolve active phenomena that have stayed healthy or quiet-retire stale zombies ---
 	for fp, active := range in.ExistingActive {
 		if seenFP[fp] {
 			continue
 		}
-		// Check recovery hysteresis: need traffic or confirmed supply recovery (no auto-resolve on blind/missing data).
+		// Check recovery hysteresis: traffic-verified healing OR confirmed supply recovery OR 15m quiet retirement.
 		hasSample := false
 		healthy := false
-		if active.EntityKind == "provider" && active.ModelRef != "" {
+		recoveryNote := ""
+		if active.EntityKind == "family" {
+			if fRow, ok := familyHealthByName[active.EntityRef]; ok && fRow.Eligible5m >= 10 {
+				hasSample = true
+				healthy = fRow.FailureRatio5m <= 0.08 && fRow.Exhausted5m < 3 && fRow.ElasticityRatio >= 0.70
+				recoveryNote = "失败率 ≤ 8% 且供给弹性 ≥ 70%"
+			}
+		} else if active.EntityKind == "provider" && active.ModelRef != "" {
 			if cur := mpNow[mpKey{model: active.ModelRef, prov: active.ProviderRef}]; cur != nil && cur.eligible >= 10 {
 				hasSample = true
 				healthy = cur.failureRatio() <= 0.05
-			} else if active.ConfirmedFact {
+				if active.Cause == domain.CauseLatencyDegradation {
+					healthy = healthy && estimateTTFTorLatencyP95(cur) < 25000
+				}
+			} else if active.ConfirmedFact && active.ProviderRef != "" {
 				// Disabled/suppressed keys with 0 traffic recover only when suppression/pause clears.
 				stillSuppressed := hasActiveSupplyCondition(keysByProvider[active.ProviderRef], now)
 				if !stillSuppressed {
@@ -310,11 +461,33 @@ func Evaluate(in EvalInput) EvalOutput {
 		} else if active.ModelRef != "" {
 			if rm := reqModel5m[active.ModelRef]; rm != nil && rm.eligible >= 10 {
 				hasSample = true
-				healthy = rm.failureRatio() <= 0.05
+				healthy = rm.failureRatio() <= 0.05 && rm.exhausted < 3
 			}
 		}
 
 		if !hasSample {
+			// Keep genuinely suppressed/paused confirmed supply facts active while the key remains paused in DB.
+			if active.ConfirmedFact && active.ProviderRef != "" && hasActiveSupplyCondition(keysByProvider[active.ProviderRef], now) {
+				continue
+			}
+			// Auto-retire stale/quiet zombie phenomena after 15 minutes with no new anomalous traffic.
+			if now.Sub(active.UpdatedAt) >= 15*time.Minute {
+				updated := active
+				updated.Lifecycle = domain.LifecycleResolved
+				updated.ResolutionKind = "quiet_retired"
+				t := now
+				updated.ResolvedAt = &t
+				updated.UpdatedAt = now
+				out.Phenomena = append(out.Phenomena, updated)
+				out.Events = append(out.Events, domain.PhenomenonEvent{
+					ID:           fmt.Sprintf("ev_%s_qret_%d", updated.ID, now.Unix()),
+					PhenomenonID: updated.ID,
+					EpisodeID:    updated.EpisodeID,
+					Timestamp:    now,
+					Kind:         "resolved",
+					Summary:      "连续 15 分钟无新增异常流量（路由已切离或流量静默），自动归档为已收敛 [quiet_retired]",
+				})
+			}
 			continue
 		}
 		updated := active
@@ -328,15 +501,19 @@ func Evaluate(in EvalInput) EvalOutput {
 			}
 			if updated.ConsecutiveHealthy >= need {
 				updated.Lifecycle = domain.LifecycleResolved
+				updated.ResolutionKind = "recovered"
 				t := now
 				updated.ResolvedAt = &t
+				if recoveryNote == "" {
+					recoveryNote = "失败率 ≤ 5%"
+				}
 				out.Events = append(out.Events, domain.PhenomenonEvent{
 					ID:           fmt.Sprintf("ev_%s_res_%d", updated.ID, now.Unix()),
 					PhenomenonID: updated.ID,
 					EpisodeID:    updated.EpisodeID,
 					Timestamp:    now,
 					Kind:         "resolved",
-					Summary:      fmt.Sprintf("连续 %d 个有效窗口恢复正常（失败率 ≤ 5%%），自动归档为已恢复", need),
+					Summary:      fmt.Sprintf("连续 %d 个有效窗口恢复正常（%s），自动归档为已恢复", need, recoveryNote),
 				})
 			}
 			out.Phenomena = append(out.Phenomena, updated)
@@ -391,9 +568,56 @@ func classifyProviderFault(
 		return domain.CauseLocalSupplyCredit, domain.ConfidenceConfirmed, 95, ev, false
 	}
 
-	// Minimum anomaly gate before running heuristic inference
+	// Decoupled early latency-slope & stream-degradation precursor (triggers even when failureRatio < 15%).
+	checkLatencyPrecursor := func() (domain.CauseClass, domain.Confidence, int, []domain.EvidenceItem, bool) {
+		if cur.eligible < 10 {
+			return "", "", 0, nil, false
+		}
+		p95TTFT := estimateTTFTorLatencyP95(cur)
+		baseP95 := estimateTTFTorLatencyP95(base)
+		streamRatio := float64(cur.interrupted+cur.emptyOutput) / float64(cur.eligible)
+		slopeHit := p95TTFT >= 25000 && baseP95 > 0 && float64(p95TTFT) >= float64(baseP95)*2.2
+		absHit := p95TTFT >= 45000
+		streamHit := streamRatio >= 0.15
+		if !slopeHit && !absHit && !streamHit {
+			return "", "", 0, nil, false
+		}
+		var latEv []domain.EvidenceItem
+		if slopeHit {
+			ratio := float64(p95TTFT) / float64(baseP95)
+			latEv = append(latEv, domain.EvidenceItem{
+				Code:    "latency_ttft_slope",
+				Title:   "首字/响应 P95 延迟陡升（黄灯先兆）",
+				Detail:  fmt.Sprintf("当前 P95 达 %.1fs，较 30m 基线 %.1fs 抬升 %.1f 倍（5m 有效请求 %d 次，失败率 %.1f%%）", float64(p95TTFT)/1000, float64(baseP95)/1000, ratio, cur.eligible, cur.failureRatio()*100),
+				Passed:  true,
+				Points:  62,
+				MetricV: ratio,
+			})
+		} else if absHit {
+			latEv = append(latEv, domain.EvidenceItem{
+				Code:   "latency_ttft_high",
+				Title:  "首字/响应 P95 延迟严重偏高（黄灯先兆）",
+				Detail: fmt.Sprintf("当前 P95 达 %.1fs（≥ 45s 警戒线，5m 有效请求 %d 次，失败率 %.1f%%）", float64(p95TTFT)/1000, cur.eligible, cur.failureRatio()*100),
+				Passed: true,
+				Points: 62,
+			})
+		}
+		if streamHit {
+			latEv = append(latEv, domain.EvidenceItem{
+				Code:   "stream_degradation",
+				Title:  "流中断/空回复比例升高",
+				Detail: fmt.Sprintf("流中断 %d 次 + 空回复 %d 次，占有效请求 %.1f%%", cur.interrupted, cur.emptyOutput, streamRatio*100),
+				Passed: true,
+				Points: 60,
+			})
+		}
+		return domain.CauseLatencyDegradation, domain.ConfidenceObserved, 62, latEv, false
+	}
+
+	// Minimum anomaly gate before running failure-rate heuristic inference;
+	// if failure ratio is still low (<15%), check early latency-slope precursor instead of going blind.
 	if cur.eligible < 10 || cur.failed < 3 || cur.failureRatio() < 0.15 {
-		return "", "", 0, nil, false
+		return checkLatencyPrecursor()
 	}
 
 	// --- Priority E: Suspected upstream auth failure (401/403 >= 80%) ---
@@ -513,6 +737,10 @@ func classifyProviderFault(
 		return domain.CauseProviderOutage, domain.ConfidenceSuspected, 65, ev, isCliff
 	}
 
+	if latCause, latConf, latScore, latEv, latCliff := checkLatencyPrecursor(); latCause != "" {
+		return latCause, latConf, latScore, append(ev, latEv...), latCliff
+	}
+
 	p95 := domain.EstimatePercentileMs(cur.latencyHist, 0.95)
 	if p95 >= 30000 || (cur.eligible >= 10 && float64(cur.interrupted+cur.emptyOutput)/float64(cur.eligible) >= 0.15) {
 		ev = append(ev, domain.EvidenceItem{Code: "latency_or_stream", Title: "延迟/断流/空回复劣化", Detail: fmt.Sprintf("P95 耗时 %dms，流中断 %d 次，空回复 %d 次", p95, cur.interrupted, cur.emptyOutput), Passed: true, Points: 60})
@@ -554,10 +782,10 @@ func transitionPhenomenon(
 	if A > 0 {
 		q = float64(R) / float64(A)
 	}
-	p95TTFT := domain.EstimatePercentileMs(primary.ttftHist, 0.95)
+	p95TTFT := estimateTTFTorLatencyP95(primary)
 	if reqUX != nil {
-		if reqUX.ttftHist != nil {
-			p95TTFT = domain.EstimatePercentileMs(reqUX.ttftHist, 0.95)
+		if reqP95 := domain.EstimatePercentileMs(reqUX.ttftHist, 0.95); reqP95 > 0 {
+			p95TTFT = reqP95
 		}
 		if U == 0 {
 			U = reqUX.affectedUsers
@@ -570,7 +798,17 @@ func transitionPhenomenon(
 		D = 1.0
 	}
 
-	singleUser := U == 1 || D >= 0.80 || cause == domain.CauseSingleUserLoop
+	confirmedSupply := conf == domain.ConfidenceConfirmed && (cause.Family() == "quota_supply" || cause == domain.CausePoolExhausted || cause == domain.CauseAuthFailure)
+	supplyDominated := (primary.failed > 0 && float64(primary.supplyFaultCount())/float64(primary.failed) >= 0.50) ||
+		cause == domain.CauseModelSupply ||
+		cause == domain.CausePoolExhausted ||
+		cause == domain.CauseProxyEgress ||
+		cause == domain.CauseFamilyPrecursor ||
+		cause == domain.CauseFamilyOutage ||
+		confirmedSupply
+	singleUser := cause == domain.CauseSingleUserLoop ||
+		cause == domain.CauseCallerQuotaOrBilling ||
+		(!supplyDominated && (U == 1 || D >= 0.80))
 	rescuedHeavy := A >= 10 && q >= 0.80
 
 	// Check existing active or recently resolved (30m reopen window)
@@ -582,11 +820,13 @@ func transitionPhenomenon(
 		ph = existing
 		ph.ConsecutiveAbnormal++
 		ph.ConsecutiveHealthy = 0
+		ph.ResolutionKind = ""
 	} else if recent, ok := in.RecentResolved[fp]; ok && recent.ResolvedAt != nil && now.Sub(*recent.ResolvedAt) <= 30*time.Minute {
 		ph = recent
 		ph.EpisodeID = fmt.Sprintf("ep_%s_%d", fp[:8], now.Unix())
 		ph.Lifecycle = domain.LifecycleEmerging
 		ph.ResolvedAt = nil
+		ph.ResolutionKind = ""
 		ph.ConsecutiveAbnormal = 1
 		ph.ConsecutiveHealthy = 0
 		events = append(events, domain.PhenomenonEvent{
@@ -614,9 +854,14 @@ func transitionPhenomenon(
 	fastDegraded := N >= 30 && F >= 15 && p >= 0.60 && U >= 5 && D <= 0.50
 	normalDegraded := ph.ConsecutiveAbnormal >= 2 && N >= 30 && F >= 8 && p >= 0.20 && U >= 3
 	rescuedDegraded := A >= 10 && U >= 3 && q >= 0.80 && p >= 0.40
-	confirmedSupply := conf == domain.ConfidenceConfirmed && cause.Family() == "quota_supply"
+	severeSupplyDegraded := cause == domain.CausePoolExhausted ||
+		cause == domain.CauseFamilyOutage ||
+		cause == domain.CauseModelSupply ||
+		cause == domain.CauseProxyEgress ||
+		(supplyDominated && F >= 12 && p >= 0.35 && ph.ConsecutiveAbnormal >= 2)
 
-	if ph.Lifecycle == domain.LifecycleEmerging && (fastDegraded || normalDegraded || rescuedDegraded || confirmedSupply) {
+	if cause != domain.CauseFamilyPrecursor && ph.Lifecycle == domain.LifecycleEmerging &&
+		(fastDegraded || normalDegraded || rescuedDegraded || confirmedSupply || severeSupplyDegraded) {
 		ph.Lifecycle = domain.LifecycleDegraded
 	}
 
@@ -653,6 +898,11 @@ func transitionPhenomenon(
 	ph.ProviderRef = provRef
 	ph.KeyRef = keyRef
 	ph.PoolID = poolID
+	if entityKind == "family" {
+		ph.Family = entityRef
+	} else if modelRef != "" {
+		ph.Family = domain.ModelFamily(modelRef)
+	}
 	ph.Cause = cause
 	ph.Confidence = conf
 	ph.CauseScore = causeScore
@@ -661,6 +911,7 @@ func transitionPhenomenon(
 	ph.SingleUserLoop = singleUser
 	ph.FailoverRescue = rescuedHeavy
 	ph.ConfirmedFact = confirmedSupply
+	ph.IsPrecursor = cause == domain.CauseFamilyPrecursor || (cause == domain.CauseLatencyDegradation && ph.Lifecycle == domain.LifecycleEmerging)
 	ph.Silenced = isSilenced(in.Silences, entityKind, entityRef, modelRef, provRef, now)
 	ph.EligibleRequests = N
 	ph.FailedRequests = F
@@ -695,6 +946,26 @@ func transitionPhenomenon(
 func buildHeadline(p domain.Phenomenon) string {
 	causeLabel := p.Cause.LabelZH()
 	switch {
+	case p.Cause == domain.CauseFamilyPrecursor:
+		if p.P95TTFTMs > 0 {
+			return fmt.Sprintf("[先兆预警] %s · %s（失败率 %.1f%%，P95 首字 %.1fs）", p.EntityDisplay, causeLabel, p.FailureRatio*100, float64(p.P95TTFTMs)/1000)
+		}
+		return fmt.Sprintf("[先兆预警] %s · %s（失败率 %.1f%%）", p.EntityDisplay, causeLabel, p.FailureRatio*100)
+	case p.Cause == domain.CauseFamilyOutage:
+		if p.AffectedUsers > 0 {
+			return fmt.Sprintf("[家族波动 · 穿透 %d 人] %s · %s（失败率 %.1f%%）", p.AffectedUsers, p.EntityDisplay, causeLabel, p.FailureRatio*100)
+		}
+		return fmt.Sprintf("[家族波动] %s · %s（失败率 %.1f%%）", p.EntityDisplay, causeLabel, p.FailureRatio*100)
+	case p.Cause == domain.CausePoolExhausted:
+		if p.AffectedUsers > 0 {
+			return fmt.Sprintf("[候选耗尽 · 穿透 %d 人] %s · %s（失败率 %.1f%%）", p.AffectedUsers, p.EntityDisplay, causeLabel, p.FailureRatio*100)
+		}
+		return fmt.Sprintf("[候选耗尽] %s · %s（失败率 %.1f%%）", p.EntityDisplay, causeLabel, p.FailureRatio*100)
+	case p.Cause == domain.CauseLatencyDegradation && p.Lifecycle == domain.LifecycleEmerging:
+		if p.P95TTFTMs > 0 {
+			return fmt.Sprintf("[延迟先兆] %s · %s（P95 %.1fs，失败率 %.1f%%）", p.EntityDisplay, causeLabel, float64(p.P95TTFTMs)/1000, p.FailureRatio*100)
+		}
+		return fmt.Sprintf("[延迟先兆] %s · %s（失败率 %.1f%%）", p.EntityDisplay, causeLabel, p.FailureRatio*100)
 	case p.SingleUserLoop:
 		if p.AffectedUsers <= 0 {
 			return fmt.Sprintf("[单用户高频] %s · %s（失败率 %.1f%%）", p.EntityDisplay, causeLabel, p.FailureRatio*100)
@@ -718,23 +989,55 @@ func buildHeadline(p domain.Phenomenon) string {
 }
 
 func buildSummary(p domain.Phenomenon) string {
+	var extra string
+	if p.EntityKind == "family" && len(p.Evidence) > 0 {
+		parts := make([]string, 0, minInt(2, len(p.Evidence)))
+		for _, ev := range p.Evidence {
+			if ev.Detail != "" {
+				parts = append(parts, ev.Detail)
+			}
+			if len(parts) >= 2 {
+				break
+			}
+		}
+		if len(parts) > 0 {
+			extra = " 触发依据：" + strings.Join(parts, "；") + "。"
+		}
+	}
 	if p.AffectedUsers <= 0 && p.AffectedOrgs <= 0 {
-		return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），暂未归属到具体用户；判定：%s（置信度：%s，证据分 %d/100）。",
-			p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore)
+		return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），暂未归属到具体用户；判定：%s（置信度：%s，证据分 %d/100）。%s",
+			p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore, extra)
 	}
 	if p.AffectedUsers <= 0 {
-		return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），波及 %d 个组织（暂未归属到具体用户）；判定：%s（置信度：%s，证据分 %d/100）。",
-			p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AffectedOrgs, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore)
+		return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），波及 %d 个组织（暂未归属到具体用户）；判定：%s（置信度：%s，证据分 %d/100）。%s",
+			p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AffectedOrgs, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore, extra)
 	}
-	return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），波及 %d 个独立用户 / %d 个组织；判定：%s（置信度：%s，证据分 %d/100）。",
-		p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AffectedUsers, p.AffectedOrgs, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore)
+	return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），波及 %d 个独立用户 / %d 个组织；判定：%s（置信度：%s，证据分 %d/100）。%s",
+		p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AffectedUsers, p.AffectedOrgs, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore, extra)
 }
 
 // buildSanitizedPublicDraft generates a ready-to-copy user announcement with ZERO provider/key/balance/user-count leaks.
 func buildSanitizedPublicDraft(p domain.Phenomenon) string {
+	if p.EntityKind == "family" {
+		fam := p.EntityRef
+		if fam == "" {
+			fam = p.Family
+		}
+		if fam == "" {
+			fam = "部分"
+		}
+		subject := fam + " 系列模型"
+		if p.Cause == domain.CauseFamilyPrecursor {
+			return fmt.Sprintf("【服务状态同步】监测到 %s 当前上游响应变慢或线路承压，我们已提前介入调度备用通道，整体服务暂可用。如遇响应偏慢可稍候重试或临时切换其他系列模型。", subject)
+		}
+		return fmt.Sprintf("【服务状态同步】监测到 %s 当前出现较大范围上游响应波动，我们正在紧急扩容与切换可用线路，恢复后将第一时间同步。期间建议优先切换其他系列模型继续使用。", subject)
+	}
 	model := p.ModelRef
 	if model == "" {
 		model = "部分模型服务"
+	}
+	if p.Cause == domain.CausePoolExhausted {
+		return fmt.Sprintf("【服务状态同步】监测到 %s 当前上游并发通道紧张，部分请求可能出现暂时不可用，我们正在紧急补充与调度可用线路，恢复后将第一时间同步。期间建议可临时切换其他可用模型。", model)
 	}
 	if p.FailoverRescue {
 		return fmt.Sprintf("【服务状态同步】%s 个别上游线路正在波动，系统已自动切换备用通道，当前整体可用性正常。", model)
@@ -773,6 +1076,25 @@ type aggBucket struct {
 	supplierCost     domain.Units
 	ttftHist         []int64
 	latencyHist      []int64
+}
+
+func (a *aggBucket) supplyFaultCount() int64 {
+	if a == nil {
+		return 0
+	}
+	return a.timedOut + a.upstream5xx + a.authFailed + a.upstreamLimited +
+		a.transportFailed + a.paymentFailed + a.localSupplyLim + a.exhausted
+}
+
+func (a *aggBucket) nonCallerFailed() int64 {
+	if a == nil {
+		return 0
+	}
+	f := a.failed - a.localCallerLim
+	if f < 0 {
+		return 0
+	}
+	return f
 }
 
 func (a *aggBucket) failureRatio() float64 {
@@ -940,4 +1262,377 @@ func shortUUIDFallback(ref string) string {
 		return "#" + ref[:8]
 	}
 	return ref
+}
+
+func estimateTTFTorLatencyP95(a *aggBucket) int {
+	if a == nil {
+		return 0
+	}
+	if v := domain.EstimatePercentileMs(a.ttftHist, 0.95); v > 0 {
+		return v
+	}
+	return domain.EstimatePercentileMs(a.latencyHist, 0.95)
+}
+
+func estimateTTFTorLatencyP50(a *aggBucket) int {
+	if a == nil {
+		return 0
+	}
+	if v := domain.EstimatePercentileMs(a.ttftHist, 0.50); v > 0 {
+		return v
+	}
+	return domain.EstimatePercentileMs(a.latencyHist, 0.50)
+}
+
+// ComputeFamilyHealth computes sorted model-family supply elasticity, TTFT slope, and early-warning posture
+// from raw 1m request_model + attempt_model_provider buckets, supply snapshot, and VictoriaMetrics fast signals.
+// Exported so httpapi/server.go and detector.Evaluate share one deterministic calculation.
+func ComputeFamilyHealth(
+	now time.Time,
+	reqModel1m []domain.TrafficBucket,
+	attemptProv1m []domain.TrafficBucket,
+	supply *domain.SupplySnapshot,
+	metrics domain.MetricEvidence,
+	activePhenomena []domain.Phenomenon,
+) []domain.FamilyHealthRow {
+	anchor := now.UTC().Truncate(time.Minute)
+	cut5m := anchor.Add(-5 * time.Minute)
+	baseStart := cut5m.Add(-30 * time.Minute)
+	earlyEnd := cut5m.Add(-10 * time.Minute)
+
+	keysByProvider := make(map[string][]domain.SupplyKeyState)
+	if supply != nil {
+		for _, k := range supply.Keys {
+			keysByProvider[k.ProviderRef] = append(keysByProvider[k.ProviderRef], k)
+		}
+	}
+
+	reqModel5m := make(map[string]*aggBucket)
+	reqModelBase := make(map[string]*aggBucket)
+	reqModelEarlyBase := make(map[string]*aggBucket)
+	for _, b := range reqModel1m {
+		if !b.BucketAt.Before(cut5m) {
+			addBucketStr(reqModel5m, b.ModelRef, b)
+		} else if !b.BucketAt.Before(baseStart) {
+			addBucketStr(reqModelBase, b.ModelRef, b)
+			if b.BucketAt.Before(earlyEnd) {
+				addBucketStr(reqModelEarlyBase, b.ModelRef, b)
+			}
+		}
+	}
+
+	modelPeers := make(map[string]map[string]*aggBucket)
+	for _, b := range attemptProv1m {
+		if !b.BucketAt.Before(cut5m) {
+			if modelPeers[b.ModelRef] == nil {
+				modelPeers[b.ModelRef] = make(map[string]*aggBucket)
+			}
+			addBucketStr(modelPeers[b.ModelRef], b.ProviderRef, b)
+		}
+	}
+
+	rows, _ := computeFamilyHealthFromAgg(anchor, reqModel5m, reqModelBase, reqModelEarlyBase, modelPeers, keysByProvider, metrics, activePhenomena)
+	return rows
+}
+
+func computeFamilyHealthFromAgg(
+	now time.Time,
+	reqModel5m map[string]*aggBucket,
+	reqModelBase map[string]*aggBucket,
+	reqModelEarlyBase map[string]*aggBucket,
+	modelPeers map[string]map[string]*aggBucket,
+	keysByProvider map[string][]domain.SupplyKeyState,
+	metrics domain.MetricEvidence,
+	activePhenomena []domain.Phenomenon,
+) ([]domain.FamilyHealthRow, map[string]*aggBucket) {
+	type famAcc struct {
+		models     map[string]struct{}
+		req5m      *aggBucket
+		reqBase    *aggBucket
+		reqEarly   *aggBucket
+		affectedU  int64
+		providers  map[string]*aggBucket
+	}
+	byFam := make(map[string]*famAcc)
+	getFam := func(fam string) *famAcc {
+		a := byFam[fam]
+		if a == nil {
+			a = &famAcc{
+				models:    make(map[string]struct{}),
+				req5m:     &aggBucket{supplierCost: domain.ZeroUnits},
+				reqBase:   &aggBucket{supplierCost: domain.ZeroUnits},
+				reqEarly:  &aggBucket{supplierCost: domain.ZeroUnits},
+				providers: make(map[string]*aggBucket),
+			}
+			byFam[fam] = a
+		}
+		return a
+	}
+
+	for model, rm := range reqModel5m {
+		fam := domain.ModelFamily(model)
+		if fam == "" || rm.eligible <= 0 {
+			continue
+		}
+		fa := getFam(fam)
+		fa.models[model] = struct{}{}
+		mergeAggInto(fa.req5m, rm)
+		if rm.nonCallerFailed() > 0 {
+			fa.affectedU += rm.affectedUsers
+		}
+	}
+	for model, base := range reqModelBase {
+		fam := domain.ModelFamily(model)
+		if fam == "" {
+			continue
+		}
+		if fa, ok := byFam[fam]; ok {
+			mergeAggInto(fa.reqBase, base)
+		}
+	}
+	for model, eb := range reqModelEarlyBase {
+		fam := domain.ModelFamily(model)
+		if fam == "" {
+			continue
+		}
+		if fa, ok := byFam[fam]; ok {
+			mergeAggInto(fa.reqEarly, eb)
+		}
+	}
+	for model, peers := range modelPeers {
+		fam := domain.ModelFamily(model)
+		if fam == "" {
+			continue
+		}
+		for provRef, pAgg := range peers {
+			if provRef == "" || pAgg.eligible <= 0 {
+				continue
+			}
+			fa := getFam(fam)
+			fa.models[model] = struct{}{}
+			dst := fa.providers[provRef]
+			if dst == nil {
+				dst = &aggBucket{supplierCost: domain.ZeroUnits}
+				fa.providers[provRef] = dst
+			}
+			mergeAggInto(dst, pAgg)
+		}
+	}
+
+	activeFamPh := make(map[string]string)
+	for _, p := range activePhenomena {
+		if p.Lifecycle == domain.LifecycleResolved {
+			continue
+		}
+		if p.EntityKind == "family" && p.EntityRef != "" {
+			activeFamPh[p.EntityRef] = p.ID
+			getFam(p.EntityRef)
+		}
+	}
+
+	rows := make([]domain.FamilyHealthRow, 0, len(byFam))
+	agg5mOut := make(map[string]*aggBucket, len(byFam))
+	for fam, fa := range byFam {
+		models := make([]string, 0, len(fa.models))
+		for m := range fa.models {
+			models = append(models, m)
+		}
+		sort.Strings(models)
+
+		elig := fa.req5m.eligible
+		failed := fa.req5m.nonCallerFailed()
+		exhausted := fa.req5m.exhausted
+		failRatio := 0.0
+		if elig > 0 {
+			failRatio = math.Round((float64(failed)/float64(elig))*10000) / 10000
+		}
+
+		p50TTFT := estimateTTFTorLatencyP50(fa.req5m)
+		p95TTFT := estimateTTFTorLatencyP95(fa.req5m)
+		baseP95 := estimateTTFTorLatencyP95(fa.reqBase)
+		if earlyP95 := estimateTTFTorLatencyP95(fa.reqEarly); fa.reqEarly.eligible >= 10 && earlyP95 > 0 && (baseP95 == 0 || earlyP95 < baseP95) {
+			baseP95 = earlyP95
+		}
+		ttftSlope := 0.0
+		if baseP95 > 0 && p95TTFT > 0 {
+			ttftSlope = math.Round((float64(p95TTFT)/float64(baseP95))*100) / 100
+		}
+
+		var activeProv, healthyProv, degradedProv int
+		var cooldown3m int64
+		for provRef, pAgg := range fa.providers {
+			activeProv++
+			cd := metrics.CooldownsByProvider[provRef]
+			ff := metrics.FastFaultsByProvider[provRef]
+			cooldown3m += cd
+			p95Prov := estimateTTFTorLatencyP95(pAgg)
+			isDegraded := (pAgg.eligible >= 5 && pAgg.failureRatio() >= 0.25) ||
+				(pAgg.eligible >= 10 && p95Prov >= 30000) ||
+				hasActiveSupplyCondition(keysByProvider[provRef], now) ||
+				cd >= 5 ||
+				(ff >= 10 && pAgg.failureRatio() >= 0.15)
+			if isDegraded {
+				degradedProv++
+			} else {
+				healthyProv++
+			}
+		}
+		elasticity := 1.0
+		if activeProv > 0 {
+			elasticity = math.Round((float64(healthyProv)/float64(activeProv))*10000) / 10000
+		}
+
+		outageFail := failRatio >= 0.20 && failed >= 8
+		outageExh := exhausted >= 5
+		outageElast := activeProv >= 2 && degradedProv >= 2 && elasticity <= 0.40
+
+		preElast := activeProv >= 2 && degradedProv >= 1 && elasticity <= 0.60
+		preTTFT := elig >= 10 && p95TTFT >= 25000 && ((baseP95 > 0 && ttftSlope >= 2.2) || p95TTFT >= 45000)
+		preFail := failRatio >= 0.10 && failed >= 5
+		preCool := cooldown3m >= 4 && activeProv >= 2
+
+		reasons := make([]string, 0, 4)
+		if outageExh {
+			reasons = append(reasons, fmt.Sprintf("5m 候选池耗尽 20002 达 %d 次", exhausted))
+		}
+		if outageFail {
+			reasons = append(reasons, fmt.Sprintf("5m 失败率 %.1f%%（%d/%d 次）", failRatio*100, failed, elig))
+		} else if preFail {
+			reasons = append(reasons, fmt.Sprintf("5m 失败率抬升至 %.1f%%（%d/%d 次）", failRatio*100, failed, elig))
+		}
+		if outageElast {
+			reasons = append(reasons, fmt.Sprintf("可用通道跌至 %d/%d（供给弹性 %.0f%%）", healthyProv, activeProv, elasticity*100))
+		} else if preElast {
+			reasons = append(reasons, fmt.Sprintf("供给弹性收窄至 %.0f%%（%d/%d 通道受损）", elasticity*100, degradedProv, activeProv))
+		}
+		if preTTFT {
+			if baseP95 > 0 && ttftSlope >= 2.2 {
+				reasons = append(reasons, fmt.Sprintf("首字 P95 TTFT 抬升至 %.1fs（基线 %.1fs 的 %.1f 倍）", float64(p95TTFT)/1000, float64(baseP95)/1000, ttftSlope))
+			} else {
+				reasons = append(reasons, fmt.Sprintf("首字 P95 TTFT 恶化至 %.1fs", float64(p95TTFT)/1000))
+			}
+		}
+		if preCool {
+			reasons = append(reasons, fmt.Sprintf("近 3m 触发 %d 次密钥冷却切换（VictoriaMetrics 先兆）", cooldown3m))
+		}
+
+		status := "healthy"
+		switch {
+		case outageExh || outageElast || (failRatio >= 0.35 && failed >= 8):
+			status = "outage"
+		case outageFail:
+			status = "degraded"
+		case preElast || preTTFT || preFail || preCool:
+			status = "precursor"
+		}
+
+		rows = append(rows, domain.FamilyHealthRow{
+			Family:                fam,
+			Status:                status,
+			Models:                models,
+			ActiveProviders:       activeProv,
+			HealthyProviders:      healthyProv,
+			DegradedProviders:     degradedProv,
+			ElasticityRatio:       elasticity,
+			Eligible5m:            elig,
+			Failed5m:              failed,
+			Exhausted5m:           exhausted,
+			FailureRatio5m:        failRatio,
+			AffectedUsers5m:       fa.affectedU,
+			P50TTFTMs:             p50TTFT,
+			P95TTFTMs:             p95TTFT,
+			BaselineP95TTFTMs:     baseP95,
+			TTFTSlopeRatio:        ttftSlope,
+			CooldownTransitions3m: cooldown3m,
+			ActivePhenomenonID:    activeFamPh[fam],
+			PrecursorReasons:      reasons,
+		})
+		agg5mOut[fam] = fa.req5m
+	}
+
+	statusRank := func(st string) int {
+		switch st {
+		case "outage":
+			return 3
+		case "degraded":
+			return 2
+		case "precursor":
+			return 1
+		default:
+			return 0
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if ri, rj := statusRank(rows[i].Status), statusRank(rows[j].Status); ri != rj {
+			return ri > rj
+		}
+		if rows[i].FailureRatio5m != rows[j].FailureRatio5m {
+			return rows[i].FailureRatio5m > rows[j].FailureRatio5m
+		}
+		if rows[i].Eligible5m != rows[j].Eligible5m {
+			return rows[i].Eligible5m > rows[j].Eligible5m
+		}
+		return rows[i].Family < rows[j].Family
+	})
+	return rows, agg5mOut
+}
+
+func buildFamilyEvidence(f domain.FamilyHealthRow, isOutage bool) []domain.EvidenceItem {
+	items := make([]domain.EvidenceItem, 0, len(f.PrecursorReasons)+1)
+	pts := 35
+	if isOutage {
+		pts = 50
+	}
+	for i, reason := range f.PrecursorReasons {
+		items = append(items, domain.EvidenceItem{
+			Code:   fmt.Sprintf("family_signal_%d", i+1),
+			Title:  fmt.Sprintf("%s 全系供给信号", f.Family),
+			Detail: reason,
+			Passed: true,
+			Points: pts,
+		})
+	}
+	if len(items) == 0 {
+		items = append(items, domain.EvidenceItem{
+			Code:   "family_elasticity",
+			Title:  fmt.Sprintf("%s 全系供给弹性承压", f.Family),
+			Detail: fmt.Sprintf("健康通道 %d/%d（弹性 %.0f%%），5m 失败率 %.1f%%", f.HealthyProviders, f.ActiveProviders, f.ElasticityRatio*100, f.FailureRatio5m*100),
+			Passed: true,
+			Points: pts,
+		})
+	}
+	return items
+}
+
+func mergeAggInto(dst, src *aggBucket) {
+	if dst == nil || src == nil {
+		return
+	}
+	dst.eligible += src.eligible
+	dst.succeeded += src.succeeded
+	dst.failed += src.failed
+	if src.affectedUsers > dst.affectedUsers {
+		dst.affectedUsers = src.affectedUsers
+	}
+	if src.affectedOrgs > dst.affectedOrgs {
+		dst.affectedOrgs = src.affectedOrgs
+	}
+	dst.largestUserFail += src.largestUserFail
+	dst.authFailed += src.authFailed
+	dst.paymentFailed += src.paymentFailed
+	dst.upstreamLimited += src.upstreamLimited
+	dst.localSupplyLim += src.localSupplyLim
+	dst.localCallerLim += src.localCallerLim
+	dst.upstream5xx += src.upstream5xx
+	dst.transportFailed += src.transportFailed
+	dst.timedOut += src.timedOut
+	dst.interrupted += src.interrupted
+	dst.emptyOutput += src.emptyOutput
+	dst.attemptFaultReqs += src.attemptFaultReqs
+	dst.rescued += src.rescued
+	dst.exhausted += src.exhausted
+	dst.unknownCost += src.unknownCost
+	dst.supplierCost = domain.AddUnits(dst.supplierCost, src.supplierCost)
+	dst.ttftHist = mergeHist(dst.ttftHist, src.ttftHist)
+	dst.latencyHist = mergeHist(dst.latencyHist, src.latencyHist)
 }

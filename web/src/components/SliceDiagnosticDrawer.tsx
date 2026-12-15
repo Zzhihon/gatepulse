@@ -19,9 +19,11 @@ import {
   formatBalanceDisplay,
   formatBucketWindow,
   formatCredits,
+  formatFamilyDisplay,
   formatLatencyMs,
   formatMetricValue,
   formatPct,
+  issueSpecialBadges,
   keyStateInfo,
   parseCredits,
   prevalenceInfo,
@@ -33,6 +35,7 @@ interface SliceDiagnosticDrawerProps {
   open: boolean;
   issue: Phenomenon | null;
   targetTitle: string;
+  targetFamily?: string;
   targetModel?: string;
   targetProvider?: string;
   kline: KlineResponse | null;
@@ -49,6 +52,7 @@ export function SliceDiagnosticDrawer({
   open,
   issue,
   targetTitle,
+  targetFamily,
   targetModel,
   targetProvider,
   kline,
@@ -182,12 +186,22 @@ export function SliceDiagnosticDrawer({
             <div className="drawer-badges">
               <span className="badge badge-cobalt">时段 {windowLabel}</span>
               {issue && prev && <span className={`badge badge-${prev.cls}`}>{prev.label}</span>}
+              {issue &&
+                issueSpecialBadges(issue).map((b) => (
+                  <span key={b.label} className={`badge badge-${b.cls}`}>
+                    {b.label}
+                  </span>
+                ))}
               {issue && <span className="badge badge-neutral">{causeLabel(issue.cause)}</span>}
             </div>
             <h2 className="drawer-title">{issue ? displayIssueTitle(issue) : targetTitle}</h2>
             <div className="drawer-subtitle mono">
-              {issue?.model_ref || targetModel || '全站聚合'}
-              {provName ? ` @ ${provName}` : ''}
+              {issue?.entity_kind === 'family'
+                ? formatFamilyDisplay(issue.family || issue.entity_ref)
+                : targetFamily
+                  ? formatFamilyDisplay(targetFamily)
+                  : issue?.model_ref || targetModel || '全站聚合'}
+              {issue?.entity_kind !== 'family' && !targetFamily && provName ? ` @ ${provName}` : ''}
               {issue?.episode_id ? ` · ${issue.episode_id}` : ''}
             </div>
           </div>

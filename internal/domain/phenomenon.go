@@ -28,6 +28,9 @@ const (
 	CauseSuspectedQuota       CauseClass = "suspected_subscription_exhaustion"
 	CausePossibleQuota        CauseClass = "possible_quota_pressure"
 	CauseModelSupply          CauseClass = "model_supply_incident"
+	CausePoolExhausted        CauseClass = "gateway_pool_exhausted"
+	CauseFamilyPrecursor      CauseClass = "family_supply_precursor"
+	CauseFamilyOutage         CauseClass = "family_supply_outage"
 	CauseProviderOutage       CauseClass = "provider_outage"
 	CauseProxyEgress          CauseClass = "proxy_egress_failure"
 	CauseAuthFailure          CauseClass = "upstream_auth_failure"
@@ -46,6 +49,10 @@ func (c CauseClass) Family() string {
 		return "quota_supply"
 	case CauseModelSupply, CauseProviderOutage:
 		return "upstream_availability"
+	case CausePoolExhausted:
+		return "pool_exhaustion"
+	case CauseFamilyPrecursor, CauseFamilyOutage:
+		return "family_health"
 	case CauseProxyEgress:
 		return "egress"
 	case CauseAuthFailure:
@@ -80,6 +87,12 @@ func (c CauseClass) LabelZH() string {
 		return "疑似：订阅额度承压"
 	case CauseModelSupply:
 		return "疑似：模型多上游大面积异常"
+	case CausePoolExhausted:
+		return "网关可用候选耗尽（20002 / 503）"
+	case CauseFamilyPrecursor:
+		return "模型家族供给弹性预警（先兆）"
+	case CauseFamilyOutage:
+		return "模型家族大面积波动"
 	case CauseProviderOutage:
 		return "疑似：单供应商上游故障"
 	case CauseProxyEgress:
@@ -239,6 +252,9 @@ type Phenomenon struct {
 	PrevalenceLevel      string                `json:"prevalence_level,omitempty"` // widespread | frequent | localized | isolated
 	PrevalenceScore      float64               `json:"prevalence_score,omitempty"` // 0..100 unified ranking score
 	ImpactDomain         string                `json:"impact_domain,omitempty"`    // experience | latency | quota | cost | auth
+	Family               string                `json:"family,omitempty"`
+	IsPrecursor          bool                  `json:"is_precursor,omitempty"`
+	ResolutionKind       string                `json:"resolution_kind,omitempty"` // recovered | quiet_retired
 }
 
 // PhenomenonFingerprint computes the deterministic identity hash (excludes volatile counts/timestamps/text).
