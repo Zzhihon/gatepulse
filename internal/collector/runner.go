@@ -461,6 +461,7 @@ func (r *Runner) Run(ctx context.Context) {
 	if r.cfg.Gateway.Type == "demo" {
 		r.warmupOpportunities24h(ctx, 0)
 	} else {
+		go r.repairRecent5mFrom1m(ctx)
 		go r.warmupOpportunities24h(ctx, 150*time.Millisecond)
 	}
 	r.RunOnce(ctx, time.Now().UTC())
@@ -520,8 +521,14 @@ func (r *Runner) RunOnce(ctx context.Context, now time.Time) {
 		return
 	}
 
-	// Materialize 5m bucket rollup idempotently
-	r.rollup5m(ctx, buckets, now.Add(-5*time.Minute).Truncate(5*time.Minute))
+	// Materialize completed 5m buckets idempotently from persisted telemetry_1m rows so partial hotWin
+	// slices never overwrite a completed 5m slot down to a single trailing minute.
+	rollupTo := now.Truncate(5 * time.Minute)
+	rollupFrom := now.Add(-10 * time.Minute).Truncate(5 * time.Minute)
+	if r.cfg.Gateway.Type == "demo" {
+		rollupFrom = now.Add(-35 * time.Minute).Truncate(5 * time.Minute)
+	}
+	r.rollup5mWindow(ctx, rollupFrom, rollupTo)
 
 	// Poll trailing 15m opportunity & cache-truth 5m buckets (aligned to 5m start so older 5m slots stay complete
 	// and late-settling hedge_lost costs get updated idempotently).
@@ -815,8 +822,63 @@ func (r *Runner) computePoolConsumption(ctx context.Context, srcID string, pr do
 	return sum
 }
 
-func (r *Runner) rollup5m(ctx context.Context, buckets []domain.TrafficBucket, slot5m time.Time) {
+var allTrafficGrains = []domain.Grain{
+	domain.GrainRequestModel,
+	domain.GrainRequestModelProvider,
+	domain.GrainAttemptModelProvider,
+	domain.GrainAttemptModelKey,
+}
+
+// repairRecent5mFrom1m heals completed 5m rollup buckets within the 48h telemetry_1m retention window
+// on startup (idempotent upsert from authoritative persisted 1m rows).
+func (r *Runner) repairRecent5mFrom1m(ctx context.Context) {
+	now := time.Now().UTC()
+	end := now.Truncate(5 * time.Minute)
+	start := now.Add(-46 * time.Hour).Truncate(5 * time.Minute)
+	var total int
+	for cur := start; cur.Before(end); cur = cur.Add(6 * time.Hour) {
+		if ctx.Err() != nil {
+			return
+		}
+		chunkEnd := cur.Add(6 * time.Hour)
+		if chunkEnd.After(end) {
+			chunkEnd = end
+		}
+		total += r.rollup5mWindow(ctx, cur, chunkEnd)
+	}
+	if total > 0 {
+		r.logger.Info("repaired recent telemetry_5m rollups from telemetry_1m", "source_id", r.gateway.ID(), "rows", total)
+		r.broadcast("tick")
+	}
+}
+
+// rollup5mWindow aggregates persisted 1m buckets across all grains for completed 5m slots in [from, to)
+// and upserts them into telemetry_5m.
+func (r *Runner) rollup5mWindow(ctx context.Context, from, to time.Time) int {
+	from = from.UTC().Truncate(5 * time.Minute)
+	to = to.UTC().Truncate(5 * time.Minute)
+	if !from.Before(to) {
+		return 0
+	}
+	srcID := r.gateway.ID()
+	var written int
+	for _, grain := range allTrafficGrains {
+		b1m, err := r.store.ListTrafficBuckets1m(ctx, srcID, grain, from, to)
+		if err != nil {
+			r.logger.Warn("rollup5m list 1m buckets failed", "grain", grain, "err", err)
+			continue
+		}
+		if len(b1m) == 0 {
+			continue
+		}
+		written += r.rollup5mBuckets(ctx, b1m, from, to)
+	}
+	return written
+}
+
+func (r *Runner) rollup5mBuckets(ctx context.Context, buckets []domain.TrafficBucket, from, to time.Time) int {
 	type key struct {
+		slot  int64
 		grain domain.Grain
 		org   string
 		model string
@@ -825,10 +887,12 @@ func (r *Runner) rollup5m(ctx context.Context, buckets []domain.TrafficBucket, s
 	}
 	agg := make(map[key]*domain.TrafficBucket)
 	for _, b := range buckets {
-		if b.BucketAt.Before(slot5m) || !b.BucketAt.Before(slot5m.Add(5*time.Minute)) {
+		ts := b.BucketAt.UTC()
+		if ts.Before(from) || !ts.Before(to) {
 			continue
 		}
-		k := key{grain: b.Grain, org: b.OrgRef, model: b.ModelRef, prov: b.ProviderRef, kref: b.KeyRef}
+		slot5m := ts.Truncate(5 * time.Minute)
+		k := key{slot: slot5m.Unix(), grain: b.Grain, org: b.OrgRef, model: b.ModelRef, prov: b.ProviderRef, kref: b.KeyRef}
 		dst := agg[k]
 		if dst == nil {
 			cp := b
@@ -864,6 +928,7 @@ func (r *Runner) rollup5m(ctx context.Context, buckets []domain.TrafficBucket, s
 		dst.TimedOut += b.TimedOut
 		dst.Interrupted += b.Interrupted
 		dst.EmptyOutput += b.EmptyOutput
+		dst.FallbackCount += b.FallbackCount
 		dst.AttemptFaultRequests += b.AttemptFaultRequests
 		dst.Rescued += b.Rescued
 		dst.Exhausted += b.Exhausted
@@ -882,13 +947,17 @@ func (r *Runner) rollup5m(ctx context.Context, buckets []domain.TrafficBucket, s
 		dst.LatencyHistogram = mergeHistSlice(dst.LatencyHistogram, b.LatencyHistogram)
 	}
 	if len(agg) == 0 {
-		return
+		return 0
 	}
 	out := make([]domain.TrafficBucket, 0, len(agg))
 	for _, v := range agg {
 		out = append(out, *v)
 	}
-	_ = r.store.UpsertTrafficBuckets5m(ctx, out)
+	if err := r.store.UpsertTrafficBuckets5m(ctx, out); err != nil {
+		r.logger.Warn("rollup5m upsert failed", "rows", len(out), "err", err)
+		return 0
+	}
+	return len(out)
 }
 
 func mergeHistSlice(dst, src []int64) []int64 {
