@@ -4,12 +4,12 @@
 --   1. table_select_count = 0 and public_table_grants = 0
 --      (gatepulse_reader has ZERO SELECT on any business table/view, and PUBLIC
 --      has ZERO SELECT on pulse_read.authorized_orgs)
---   2. all 12 pulse_read.* functions (error_summary_v1, opportunity_5m_v1,
---      opportunity_5m_v2, p0_insights_v1, request_attempts_v1,
---      sample_opportunity_sessions_v1, sample_sessions_v1, supply_v1,
---      top_users_v1, traffic_5m_backfill_v1, traffic_v1, traffic_v2) have
---      EXECUTE=true for gatepulse_reader and false for PUBLIC
---      (function_count = 12, reader_exec_count = 12, public_exec_count = 0)
+--   2. all 13 pulse_read.* functions (error_summary_v1, impact_5m_v1,
+--      opportunity_5m_v1, opportunity_5m_v2, p0_insights_v1,
+--      request_attempts_v1, sample_opportunity_sessions_v1, sample_sessions_v1,
+--      supply_v1, top_users_v1, traffic_5m_backfill_v1, traffic_v1, traffic_v2)
+--      have EXECUTE=true for gatepulse_reader and false for PUBLIC
+--      (function_count = 13, reader_exec_count = 13, public_exec_count = 0)
 --   3. role attributes: rolsuper=false, rolbypassrls=false, rolconnlimit=2
 
 SELECT
@@ -66,6 +66,7 @@ DECLARE
     v_missing_funcs     text;
     v_expected_funcs    text[] := ARRAY[
         'error_summary_v1',
+        'impact_5m_v1',
         'opportunity_5m_v1',
         'opportunity_5m_v2',
         'p0_insights_v1',
@@ -126,7 +127,7 @@ BEGIN
     JOIN pg_namespace AS n ON n.oid = p.pronamespace
     WHERE n.nspname = 'pulse_read';
 
-    IF v_func_count <> 12 OR v_reader_exec <> 12 OR v_public_exec <> 0 THEN
+    IF v_func_count <> 13 OR v_reader_exec <> 13 OR v_public_exec <> 0 THEN
         RAISE EXCEPTION 'unexpected pulse_read function privileges: function_count=%, reader_exec_count=%, public_exec_count=%',
             v_func_count, v_reader_exec, v_public_exec;
     END IF;

@@ -32,6 +32,7 @@ import {
   formatCredits,
   formatDurationSec,
   formatFamilyDisplay,
+  formatIssueUserImpact,
   formatLatencyMs,
   formatMetricValue,
   formatPct,
@@ -541,6 +542,7 @@ function FaultEventTrendView({
   const hoveredCandle = hoverIdx !== null && candles[hoverIdx] ? candles[hoverIdx] : null;
   const hoveredValid = hoveredCandle ? isCandleValidForMetric(hoveredCandle, metric) : false;
   const prev = issue ? prevalenceInfo(issue.prevalence_level) : null;
+  const issueUserImpact = issue ? formatIssueUserImpact(issue) : null;
   const specialBadges = issue ? issueSpecialBadges(issue) : [];
   const famStatus = familyRow ? familyStatusInfo(familyRow.status) : null;
 
@@ -681,14 +683,31 @@ function FaultEventTrendView({
             </div>
           </div>
 
-          <div className="summary-tile">
-            <div className="summary-label">波及人数与异常请求</div>
+          <div className="summary-tile" title={issueUserImpact?.tooltip}>
+            <div className="summary-label">
+              {issueUserImpact?.isRescuedZero ? '用户影响与容灾兜底' : '波及人数与异常请求'}
+            </div>
             <div className="summary-val mono">
-              <span className={peakUsers >= 5 ? 'text-crit' : ''}>{peakUsers} 人</span>
+              {issueUserImpact ? (
+                <span
+                  className={
+                    issueUserImpact.isRescuedZero
+                      ? 'text-ok'
+                      : issueUserImpact.isCrit
+                        ? 'text-crit'
+                        : ''
+                  }
+                >
+                  {issueUserImpact.primary}
+                </span>
+              ) : (
+                <span className={peakUsers >= 5 ? 'text-crit' : ''}>{peakUsers} 人</span>
+              )}
               <span className="text-muted"> · </span>
               <span>{totalFailed.toLocaleString()} 次</span>
             </div>
             <div className="summary-sub mono">
+              {issueUserImpact?.detail ? `${issueUserImpact.detail} · ` : ''}
               窗口总请求 {totalReqs.toLocaleString()} 次
               {latest && (latest.rpm ?? 0) > 0 ? ` · 当前 ${formatRPM(latest.rpm)}` : ''}
             </div>

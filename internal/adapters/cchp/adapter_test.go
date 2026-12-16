@@ -661,3 +661,60 @@ func TestOpportunity5mV2FallbackToV1OnUndefinedFunction(t *testing.T) {
 		t.Fatalf("expected 42501 fallback to v1, got len=%d err=%v capable=%v", len(out), err, c.OpportunityV2Capable())
 	}
 }
+
+func TestParsePublishedBalanceDetectsPeriodicQuotaWindow(t *testing.T) {
+	// 1. Real MiniMax 5h quota window exhausted payload (unit="%" amount="0" quotaWindows[].exceeded=true)
+	var ks domain.SupplyKeyState
+	parsePublishedBalance(
+		`{"unit":"%","amount":"0","source":"minimax","status":"ok","unlimited":false,"quotaWindows":[{"window":"5h","exceeded":true,"resetsAt":"2026-12-16T12:00:00Z","usedPercent":"100"}]}`,
+		&ks,
+	)
+	if !ks.QuotaWindowExceeded || ks.QuotaWindowLabel != "5h" || ks.QuotaWindowResetsAt == nil {
+		t.Fatalf("expected QuotaWindowExceeded=true label=5h resetsAt!=nil, got %+v", ks)
+	}
+	if ks.QuotaWindowResetsAt.UTC().Format(time.RFC3339) != "2026-12-16T12:00:00Z" {
+		t.Fatalf("unexpected resetsAt: %v", ks.QuotaWindowResetsAt)
+	}
+
+	// 2. Unit="%" remaining 0 without quotaWindows still flags QuotaWindowExceeded (not prepaid cash zero)
+	var ksPct domain.SupplyKeyState
+	parsePublishedBalance(`{"unit":"%","amount":"0","status":"ok","unlimited":false}`, &ksPct)
+	if !ksPct.QuotaWindowExceeded {
+		t.Fatalf("expected percentage 0 remaining to flag QuotaWindowExceeded, got %+v", ksPct)
+	}
+
+	// 3. True prepaid USD zero balance stays non-quota cash zero
+	var ksCash domain.SupplyKeyState
+	parsePublishedBalance(`{"unit":"USD","amountUsd":"0.00","status":"ok","unlimited":false}`, &ksCash)
+	if ksCash.QuotaWindowExceeded || ksCash.BalanceAmount != "0.00" || ksCash.BalanceUnit != "USD" {
+		t.Fatalf("expected USD 0.00 cash balance without QuotaWindowExceeded, got %+v", ksCash)
+	}
+}
+
+func TestCollectImpact5mRowsScansAllScopes(t *testing.T) {
+	rows := &fakeSupplyRows{
+		rows: [][]any{
+			{"platform", "", "", "", int64(18), int64(4), int64(5), int64(2), int64(1), int64(148), int64(150), int64(0), int64(0)},
+			{"family", "DeepSeek", "", "", int64(4), int64(1), int64(0), int64(0), int64(0), int64(0), int64(0), int64(0), int64(0)},
+			{"request_model", "GPT", "gpt-6.1-terra", "", int64(1), int64(1), int64(1), int64(1), int64(1), int64(148), int64(148), int64(0), int64(0)},
+			{"attempt_model_provider", "", "deepseek-v4.1-flash-1214", "prov-minimax", int64(1), int64(1), int64(1), int64(0), int64(0), int64(16), int64(16), int64(4), int64(4)},
+		},
+	}
+	got, err := collectImpact5mRows(rows)
+	if err != nil {
+		t.Fatalf("collectImpact5mRows error: %v", err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("expected 4 impact rows, got %d", len(got))
+	}
+	idx := domain.BuildImpact5mIndex(got)
+	if !idx.Available || idx.Platform == nil || idx.Platform.ActiveUsers != 18 || idx.Platform.UnrescuedUsers != 2 {
+		t.Fatalf("unexpected platform impact: %+v", idx.Platform)
+	}
+	if m := idx.ByModel["gpt-6.1-terra"]; m.ActiveUsers != 1 || m.UnrescuedUsers != 1 || m.LargestUserFailures != 148 {
+		t.Fatalf("unexpected model impact: %+v", m)
+	}
+	if mp := idx.ByModelProvider[domain.ModelProviderKey{ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "prov-minimax"}]; mp.TouchedUsers != 1 || mp.UnrescuedUsers != 0 || mp.FaultRequests != 4 || mp.RescuedRequests != 4 {
+		t.Fatalf("unexpected provider impact: %+v", mp)
+	}
+}

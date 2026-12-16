@@ -2,10 +2,12 @@ import { useMemo, useState } from 'react';
 import {
   ArrowRightLeft,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   ClipboardCheck,
   LayoutGrid,
   List,
+  ShieldCheck,
   Sparkles,
   Table2,
   TrendingDown,
@@ -29,6 +31,7 @@ import {
   displayIssueTitle,
   formatBalanceDisplay,
   formatDurationSec,
+  formatIssueUserImpact,
   formatLatencyMs,
   formatOpportunityBillCompact,
   formatOpportunityTitle,
@@ -38,10 +41,16 @@ import {
   formatUSD,
   impactDomainLabel,
   isRawUUID,
+  isRescuedIssue,
   issueSpecialBadges,
   opportunityTaxInfo,
   prevalenceInfo,
 } from '../utils/format';
+import {
+  buildSurfaceIssueSections,
+  groupIssuesForDisplay,
+  type IssueGroup,
+} from '../utils/issueGroups';
 import { TrafficClientsPanel } from './TrafficClientsPanel';
 import { TuningCheckpointsPanel } from './TuningCheckpointsPanel';
 
@@ -83,6 +92,7 @@ type SurfaceMode = 'leaderboard' | 'heatmap';
 const HIGH_SIGNAL_LEVELS = new Set(['widespread', 'frequent', 'localized']);
 
 function isProminentIssue(it: Phenomenon): boolean {
+  if (isRescuedIssue(it)) return false;
   if (HIGH_SIGNAL_LEVELS.has(it.prevalence_level ?? '')) return true;
   if (it.entity_kind === 'family') return true;
   if (it.is_precursor) return true;
@@ -137,10 +147,26 @@ export function HotIssueSurface({
   onOpenPlatformTrend,
 }: HotIssueSurfaceProps) {
   const [viewMode, setViewMode] = useState<SurfaceMode>('leaderboard');
+  const [rescuedExpandedOverride, setRescuedExpandedOverride] = useState<boolean | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+
+  const toggleGroup = (groupKey: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  };
+
+  const allActiveSections = useMemo(
+    () => buildSurfaceIssueSections(activeIssues),
+    [activeIssues],
+  );
+
+  const penetratingActive = useMemo(
+    () => activeIssues.filter((it) => !isRescuedIssue(it)),
+    [activeIssues],
+  );
 
   const highSignalIssues = useMemo(
-    () => activeIssues.filter(isProminentIssue),
-    [activeIssues],
+    () => penetratingActive.filter(isProminentIssue),
+    [penetratingActive],
   );
 
   const focusOpportunities = useMemo(() => {
@@ -176,27 +202,43 @@ export function HotIssueSurface({
     activeTab === 'focus' &&
     highSignalIssues.length === 0 &&
     focusOpportunities.length === 0 &&
-    activeIssues.length > 0;
+    allActiveSections.rescuedRawCount === 0 &&
+    penetratingActive.length > 0;
 
   const hiddenIsolatedCount =
     activeTab === 'focus' && highSignalIssues.length > 0
-      ? Math.max(0, activeIssues.length - highSignalIssues.length)
+      ? Math.max(0, penetratingActive.length - highSignalIssues.length)
       : 0;
+
+  const focusPenetratingItems = useMemo(() => {
+    if (highSignalIssues.length > 0) return highSignalIssues;
+    if (focusOpportunities.length === 0 && allActiveSections.rescuedRawCount === 0) {
+      return penetratingActive.slice(0, 5);
+    }
+    return [];
+  }, [highSignalIssues, focusOpportunities.length, allActiveSections.rescuedRawCount, penetratingActive]);
+
+  const focusPenetratingGroups = useMemo(
+    () => groupIssuesForDisplay(focusPenetratingItems),
+    [focusPenetratingItems],
+  );
 
   const faultItems = useMemo(() => {
     if (activeTab === 'resolved') return resolvedIssues;
     if (activeTab === 'faults') return activeIssues;
-    if (activeTab === 'focus') {
-      if (highSignalIssues.length > 0) return highSignalIssues;
-      if (focusOpportunities.length === 0) return activeIssues.slice(0, 5);
-      return [];
-    }
+    if (activeTab === 'focus') return focusPenetratingItems;
     return [];
-  }, [activeTab, activeIssues, resolvedIssues, highSignalIssues, focusOpportunities.length]);
+  }, [activeTab, activeIssues, resolvedIssues, focusPenetratingItems]);
 
   const isResolved = activeTab === 'resolved';
   const showViewToggle = activeTab === 'faults' || activeTab === 'resolved';
   const focusBadgeCount = highSignalIssues.length + focusOpportunities.length;
+
+  // Rescued section defaults collapsed whenever penetrating faults exist; auto-expands when zero penetrating faults exist in 'faults' tab.
+  const isRescuedExpanded = (hasPenetrating: boolean) => {
+    if (rescuedExpandedOverride !== null) return rescuedExpandedOverride;
+    return !hasPenetrating && activeTab === 'faults';
+  };
 
   const findMatchingOpportunity = (modelRef: string, providerRef: string, keyRef: string) =>
     opportunities.find(
@@ -207,14 +249,20 @@ export function HotIssueSurface({
         o.key_ref === keyRef,
     );
 
-  const renderFaultRow = (issue: Phenomenon, idx: number, resolved: boolean) => {
+  const renderFaultRow = (
+    issue: Phenomenon,
+    idx: number,
+    resolved: boolean,
+    group?: IssueGroup,
+  ) => {
     const rank = idx + 1;
     const prev = prevalenceInfo(issue.prevalence_level);
     const specialBadges = issueSpecialBadges(issue);
+    const isRescued = !resolved && isRescuedIssue(issue);
     const isPrecursor = Boolean(issue.is_precursor || issue.cause === 'family_supply_precursor');
     const isCritCause =
       issue.cause === 'gateway_pool_exhausted' || issue.cause === 'family_supply_outage';
-    const effectivePrevCls: 'crit' | 'warn' | 'cobalt' | 'neutral' =
+    const effectivePrevCls: 'crit' | 'warn' | 'cobalt' | 'ok' | 'neutral' =
       prev.cls === 'neutral'
         ? isCritCause
           ? 'crit'
@@ -233,39 +281,64 @@ export function HotIssueSurface({
               : prev.label
         : prev.label;
     const score = Math.max(8, Math.min(100, Math.round(issue.prevalence_score ?? issue.hot_score ?? 25)));
-    const rankCls = resolved
+    const rankCls = resolved || isRescued
       ? ''
-      : effectivePrevCls === 'crit' || isCritCause || (rank <= 2 && isProminentIssue(issue))
+      : effectivePrevCls === 'crit' || (rank <= 2 && effectivePrevCls === 'warn')
         ? 'top-crit'
         : effectivePrevCls === 'warn' || effectivePrevCls === 'cobalt' || isPrecursor
           ? 'top-warn'
           : '';
-    const failCls =
-      issue.failure_ratio >= 0.4 ? 'text-crit' : issue.failure_ratio >= 0.12 ? 'text-warn' : 'text-muted';
+    const failCls = isRescued
+      ? 'text-muted'
+      : issue.failure_ratio >= 0.4
+        ? 'text-crit'
+        : issue.failure_ratio >= 0.12
+          ? 'text-warn'
+          : 'text-muted';
     const latMs = issue.p95_latency_ms || issue.p95_ttft_ms;
     const subtitle = formatBalanceDisplay(displayIssueSubtitle(issue));
     const isQuietRetired = resolved && issue.resolution_kind === 'quiet_retired';
     const rowToneCls = resolved
       ? ''
-      : isCritCause
-        ? 'is-family-crit'
-        : isPrecursor
-          ? 'is-precursor'
-          : '';
+      : isRescued
+        ? 'is-rescued'
+        : isCritCause
+          ? 'is-family-crit'
+          : isPrecursor
+            ? 'is-precursor'
+            : '';
 
-    return (
-      <button
-        key={issue.id}
-        type="button"
-        className={`lb-row ${rowToneCls}`}
-        onClick={() => onSelectIssue(issue)}
-      >
+    const userImpact = formatIssueUserImpact(issue);
+    const hasFoldedChildren = Boolean(group && group.kind !== 'single' && group.children.length > 0);
+    const isGroupOpen = Boolean(group && expandedGroups[group.key]);
+    const rowTitle =
+      group && group.kind === 'provider' && group.providerLabel
+        ? `${group.providerLabel} · ${issue.model_ref || displayIssueTitle(issue)}`
+        : displayIssueTitle(issue);
+
+    const subMetricParts: string[] = [];
+    if (userImpact.detail) {
+      subMetricParts.push(userImpact.detail);
+    }
+    subMetricParts.push(`失败 ${issue.failed_requests}/${issue.eligible_requests}`);
+    if (latMs > 0) {
+      subMetricParts.push(formatLatencyMs(latMs));
+    }
+
+    const rowInner = (
+      <>
         <span className={`lb-rank ${rankCls}`}>#{rank}</span>
 
         <div className="lb-prev-col">
           <span
             className={`badge badge-${isQuietRetired ? 'neutral' : resolved ? 'ok' : effectivePrevCls}`}
-            title={isQuietRetired ? '流量自然回落后静默归档' : undefined}
+            title={
+              isQuietRetired
+                ? '流量自然回落后静默归档'
+                : isRescued
+                  ? '上游通道异常已由网关容灾自动切流兜底，用户侧 0 报错'
+                  : undefined
+            }
           >
             {isQuietRetired ? '静默退潮' : resolved ? '已恢复' : effectivePrevLabel}
           </span>
@@ -279,9 +352,24 @@ export function HotIssueSurface({
 
         <div className="lb-main-col">
           <div className="lb-title-line">
-            <span className="lb-title" title={displayIssueTitle(issue)}>
-              {displayIssueTitle(issue)}
+            <span className="lb-title" title={rowTitle}>
+              {rowTitle}
             </span>
+            {hasFoldedChildren && group && (
+              <button
+                type="button"
+                className={`lb-group-toggle ${isGroupOpen ? 'is-open' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleGroup(group.key);
+                }}
+                aria-expanded={isGroupOpen}
+                title={isGroupOpen ? '收起关联子项' : '展开查看该分组下全部异常'}
+              >
+                <span>{group.foldedLabel}</span>
+                {isGroupOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+              </button>
+            )}
             {specialBadges.map((b) => (
               <span key={b.label} className={`badge badge-${b.cls} lb-domain-tag`}>
                 {b.label}
@@ -290,7 +378,7 @@ export function HotIssueSurface({
             <span className="badge badge-neutral lb-domain-tag">
               {impactDomainLabel(issue.impact_domain)}
             </span>
-            {issue.failover_rescued && (
+            {issue.failover_rescued && issue.rescued_ratio > 0 && (
               <span className="badge badge-cobalt lb-domain-tag">
                 容灾 {formatPct(issue.rescued_ratio, 0)}
               </span>
@@ -301,18 +389,23 @@ export function HotIssueSurface({
           </div>
         </div>
 
-        <div className="lb-metric-col">
+        <div className="lb-metric-col" title={userImpact.tooltip}>
           <div className="lb-metric-primary mono">
-            <span className={issue.affected_users >= 5 ? 'text-crit' : ''}>
-              {issue.affected_users} 人
+            <span
+              className={
+                userImpact.isRescuedZero
+                  ? 'text-ok'
+                  : userImpact.isCrit
+                    ? 'text-crit'
+                    : ''
+              }
+            >
+              {userImpact.primary}
             </span>
             <span className="text-muted">·</span>
             <span className={failCls}>{formatPct(issue.failure_ratio, 1)}</span>
           </div>
-          <div className="lb-metric-sub mono">
-            失败 {issue.failed_requests}/{issue.eligible_requests}
-            {latMs > 0 ? ` · ${formatLatencyMs(latMs)}` : ''}
-          </div>
+          <div className="lb-metric-sub mono">{subMetricParts.join(' · ')}</div>
         </div>
 
         <div className="lb-right-col">
@@ -323,7 +416,117 @@ export function HotIssueSurface({
             趋势 <ChevronRight size={12} />
           </span>
         </div>
-      </button>
+      </>
+    );
+
+    if (!hasFoldedChildren || !group) {
+      return (
+        <button
+          key={issue.id}
+          type="button"
+          className={`lb-row ${rowToneCls}`}
+          onClick={() => onSelectIssue(issue)}
+        >
+          {rowInner}
+        </button>
+      );
+    }
+
+    return (
+      <div key={group.key} className="lb-group">
+        <div
+          role="button"
+          tabIndex={0}
+          className={`lb-row ${rowToneCls} is-group-parent`}
+          onClick={() => onSelectIssue(issue)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onSelectIssue(issue);
+            }
+          }}
+        >
+          {rowInner}
+        </div>
+        {isGroupOpen && (
+          <div className="lb-children-list" role="region" aria-label="展开的同源子项">
+            {group.children.map((child) => {
+              const childImpact = formatIssueUserImpact(child);
+              const childSub = formatBalanceDisplay(displayIssueSubtitle(child));
+              return (
+                <button
+                  key={child.id}
+                  type="button"
+                  className="lb-child-row"
+                  onClick={() => onSelectIssue(child)}
+                >
+                  <div className="lb-child-main">
+                    <span className="lb-child-title mono">{displayIssueTitle(child)}</span>
+                    <span className="badge badge-neutral lb-domain-tag">
+                      {impactDomainLabel(child.impact_domain)}
+                    </span>
+                    <span className="lb-child-sub" title={childSub}>
+                      {childSub}
+                    </span>
+                  </div>
+                  <div className="lb-child-meta mono" title={childImpact.tooltip}>
+                    <span className={childImpact.isRescuedZero ? 'text-ok' : ''}>
+                      {childImpact.primary}
+                    </span>
+                    {childImpact.detail ? <span className="text-muted">· {childImpact.detail}</span> : null}
+                    <span className="text-muted">·</span>
+                    <span>{formatPct(child.failure_ratio, 1)}</span>
+                    <span className="text-muted">
+                      ({child.failed_requests}/{child.eligible_requests})
+                    </span>
+                    <span className="lb-cta">
+                      趋势 <ChevronRight size={11} />
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderRescuedSection = (hasPenetrating: boolean) => {
+    if (allActiveSections.rescued.length === 0) return null;
+    const expanded = isRescuedExpanded(hasPenetrating);
+    return (
+      <div className="rescued-section">
+        <button
+          type="button"
+          className={`rescued-section-toggle ${expanded ? 'is-open' : ''}`}
+          onClick={() => setRescuedExpandedOverride(!expanded)}
+          aria-expanded={expanded}
+        >
+          <span className="rescued-toggle-left">
+            <ShieldCheck size={13} className="text-ok" />
+            <span>
+              已容灾兜底 · 渠道隐患 ({allActiveSections.rescuedRawCount})
+            </span>
+            {allActiveSections.rescuedProviderSummary && (
+              <span className="rescued-toggle-summary">
+                {allActiveSections.rescuedProviderSummary}（用户侧 0 报错）
+              </span>
+            )}
+          </span>
+          <span className="rescued-toggle-cta">
+            {expanded ? '收起' : '展开'}
+            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          </span>
+        </button>
+        {expanded && (
+          <div className="lb-list rescued-list">
+            {allActiveSections.rescued.map((grp, idx) =>
+              renderFaultRow(grp.primary, idx, false, grp),
+            )}
+          </div>
+        )}
+      </div>
     );
   };
 
@@ -840,7 +1043,9 @@ export function HotIssueSurface({
           </div>
         )
       ) : activeTab === 'focus' ? (
-        faultItems.length === 0 && focusOpportunities.length === 0 ? (
+        focusPenetratingGroups.length === 0 &&
+        allActiveSections.rescued.length === 0 &&
+        focusOpportunities.length === 0 ? (
           <div className="calm-empty">
             <div className="calm-empty-icon">
               <CheckCircle2 size={22} />
@@ -864,12 +1069,12 @@ export function HotIssueSurface({
           </div>
         ) : (
           <div className="surface-body-scroll">
-            {faultItems.length > 0 && (
+            {focusPenetratingGroups.length > 0 && (
               <>
-                {focusOpportunities.length > 0 && (
+                {(focusOpportunities.length > 0 || allActiveSections.rescued.length > 0) && (
                   <div className="focus-section-divider">
-                    <span>显性故障 · 优先止血 ({faultItems.length})</span>
-                    {activeIssues.length > faultItems.length && (
+                    <span>穿透用户 · 优先止血 ({focusPenetratingItems.length})</span>
+                    {activeIssues.length > focusPenetratingItems.length && (
                       <button
                         type="button"
                         className="btn-ghost-link"
@@ -881,10 +1086,21 @@ export function HotIssueSurface({
                   </div>
                 )}
                 <div className="lb-list">
-                  {faultItems.map((issue, idx) => renderFaultRow(issue, idx, false))}
+                  {focusPenetratingGroups.map((grp, idx) =>
+                    renderFaultRow(grp.primary, idx, false, grp),
+                  )}
                 </div>
               </>
             )}
+
+            {focusPenetratingGroups.length === 0 && allActiveSections.rescued.length > 0 && (
+              <div className="focus-calm-bar">
+                <CheckCircle2 size={14} className="text-ok" />
+                <span>当前无穿透用户的显性报错，以下通道波动均已由容灾自动兜底</span>
+              </div>
+            )}
+
+            {renderRescuedSection(focusPenetratingGroups.length > 0)}
 
             {focusOpportunities.length > 0 && (
               <>
@@ -934,9 +1150,34 @@ export function HotIssueSurface({
       ) : (
         <div className="surface-body-scroll">
           {viewMode === 'leaderboard' ? (
-            <div className="lb-list">
-              {faultItems.map((issue, idx) => renderFaultRow(issue, idx, isResolved))}
-            </div>
+            isResolved ? (
+              <div className="lb-list">
+                {faultItems.map((issue, idx) => renderFaultRow(issue, idx, true))}
+              </div>
+            ) : (
+              <>
+                {allActiveSections.penetrating.length > 0 ? (
+                  <>
+                    {allActiveSections.rescued.length > 0 && (
+                      <div className="focus-section-divider">
+                        <span>穿透用户 · 优先止血 ({allActiveSections.penetratingRawCount})</span>
+                      </div>
+                    )}
+                    <div className="lb-list">
+                      {allActiveSections.penetrating.map((grp, idx) =>
+                        renderFaultRow(grp.primary, idx, false, grp),
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <div className="focus-calm-bar">
+                    <CheckCircle2 size={14} className="text-ok" />
+                    <span>当前无穿透用户报错，以下为已由容灾自动兜底的渠道隐患</span>
+                  </div>
+                )}
+                {renderRescuedSection(allActiveSections.penetrating.length > 0)}
+              </>
+            )
           ) : (
             <HeatmapView items={faultItems} resolved={isResolved} onSelectIssue={onSelectIssue} />
           )}
@@ -992,9 +1233,12 @@ function HeatmapView({
           ? 'heat-warn'
           : effCls === 'cobalt'
             ? 'heat-cobalt'
-            : 'heat-stone';
+            : effCls === 'ok'
+              ? 'heat-ok'
+              : 'heat-stone';
     const weight = Math.max(0.85, (issue.prevalence_score ?? issue.hot_score ?? 35) / 50);
     const isQuietRetired = resolved && issue.resolution_kind === 'quiet_retired';
+    const userImpact = formatIssueUserImpact(issue);
 
     return (
       <button
@@ -1030,8 +1274,11 @@ function HeatmapView({
         </div>
 
         <div className="tm-foot">
-          <span className="mono">
-            波及 {issue.affected_users} 人 · {formatDurationSec(issue.duration_seconds)}
+          <span className="mono" title={userImpact.tooltip}>
+            {userImpact.isRescuedZero
+              ? `${userImpact.primary}${userImpact.detail ? ` · ${userImpact.detail}` : ''}`
+              : `波及 ${userImpact.primary}`}{' '}
+            · {formatDurationSec(issue.duration_seconds)}
           </span>
           <span className="tm-cta">趋势 ›</span>
         </div>
@@ -1059,6 +1306,7 @@ function HeatmapView({
           <span><i className="legend-swatch sw-crit" />普遍热点</span>
           <span><i className="legend-swatch sw-warn" />较常见</span>
           <span><i className="legend-swatch sw-cobalt" />局部波动</span>
+          <span><i className="legend-swatch sw-ok" />已容灾</span>
           <span><i className="legend-swatch sw-stone" />个别偶发</span>
         </div>
         <span>点击色块进入趋势时间轴</span>

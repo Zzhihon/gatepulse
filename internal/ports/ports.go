@@ -66,6 +66,13 @@ type OpportunitySessionSampleAdapter interface {
 	SampleOpportunitySessions(ctx context.Context, w domain.Window, kind, model, provider, key, sortBy string, limit int) ([]domain.SessionSample, error)
 }
 
+// Impact5mAdapter is an optional GatewayAdapter capability returning exact 5-minute
+// deduplicated user/org impact across platform, family, model, and provider scopes
+// (e.g. CCHP pulse_read.impact_5m_v1).
+type Impact5mAdapter interface {
+	Impact5m(ctx context.Context, w domain.Window) ([]domain.Impact5mRow, error)
+}
+
 // OpportunityStore defines persistence for 5-minute opportunity & cache-truth buckets.
 type OpportunityStore interface {
 	UpsertOpportunityBuckets5m(ctx context.Context, buckets []domain.OpportunityBucket) error

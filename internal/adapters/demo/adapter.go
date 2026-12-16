@@ -17,6 +17,7 @@ var (
 	_ ports.RequestWaterfallAdapter         = (*Adapter)(nil)
 	_ ports.OpportunitySessionSampleAdapter = (*Adapter)(nil)
 	_ ports.StageTimingsAdapter             = (*Adapter)(nil)
+	_ ports.Impact5mAdapter                 = (*Adapter)(nil)
 )
 
 // Adapter generates deterministic, realistic multi-scenario gateway telemetry so
@@ -232,6 +233,73 @@ func (a *Adapter) Traffic(_ context.Context, w domain.Window) ([]domain.TrafficB
 		)
 	}
 	return out, nil
+}
+
+func (a *Adapter) Impact5m(_ context.Context, _ domain.Window) ([]domain.Impact5mRow, error) {
+	return []domain.Impact5mRow{
+		{
+			Scope: "platform", ActiveUsers: 42, ActiveOrgs: 9,
+			TouchedUsers: 17, UnrescuedUsers: 16, UnrescuedOrgs: 5,
+			LargestUserFailures: 20, TotalFailures: 180,
+		},
+		{
+			Scope: "family", Family: "GLM", ActiveUsers: 22, ActiveOrgs: 5,
+			TouchedUsers: 14, UnrescuedUsers: 14, UnrescuedOrgs: 4,
+			LargestUserFailures: 20, TotalFailures: 165,
+		},
+		{
+			Scope: "family", Family: "Claude", ActiveUsers: 18, ActiveOrgs: 4,
+			TouchedUsers: 2, UnrescuedUsers: 2, UnrescuedOrgs: 1,
+			LargestUserFailures: 5, TotalFailures: 10,
+		},
+		{
+			Scope: "family", Family: "GPT", ActiveUsers: 12, ActiveOrgs: 3,
+			TouchedUsers: 1, UnrescuedUsers: 0, UnrescuedOrgs: 0,
+			LargestUserFailures: 0, TotalFailures: 0,
+		},
+		{
+			Scope: "family", Family: "DeepSeek", ActiveUsers: 10, ActiveOrgs: 3,
+			TouchedUsers: 1, UnrescuedUsers: 0, UnrescuedOrgs: 0,
+		},
+		{
+			Scope: "request_model", Family: "GLM", ModelRef: "glm-5",
+			ActiveUsers: 22, ActiveOrgs: 5,
+			TouchedUsers: 14, UnrescuedUsers: 14, UnrescuedOrgs: 4,
+			LargestUserFailures: 20, TotalFailures: 165,
+		},
+		{
+			Scope: "request_model", Family: "Claude", ModelRef: "claude-sonnet-4-6",
+			ActiveUsers: 18, ActiveOrgs: 4,
+			TouchedUsers: 2, UnrescuedUsers: 2, UnrescuedOrgs: 1,
+			LargestUserFailures: 5, TotalFailures: 10,
+		},
+		{
+			Scope: "request_model", Family: "GPT", ModelRef: "gpt-5.2",
+			ActiveUsers: 12, ActiveOrgs: 3,
+			TouchedUsers: 1, UnrescuedUsers: 1, UnrescuedOrgs: 1,
+			LargestUserFailures: 225, TotalFailures: 230,
+		},
+		{
+			Scope: "request_model", Family: "DeepSeek", ModelRef: "deepseek-v4",
+			ActiveUsers: 10, ActiveOrgs: 3,
+			TouchedUsers: 1, UnrescuedUsers: 1, UnrescuedOrgs: 1,
+			LargestUserFailures: 5, TotalFailures: 5,
+		},
+		{
+			Scope: "attempt_model_provider", ModelRef: "glm-5", ProviderRef: "prov-zhipu-coding",
+			ActiveUsers: 16, ActiveOrgs: 4,
+			TouchedUsers: 14, UnrescuedUsers: 14, UnrescuedOrgs: 4,
+			LargestUserFailures: 20, TotalFailures: 165,
+			FaultRequests: 165, RescuedRequests: 10,
+		},
+		{
+			Scope: "attempt_model_provider", ModelRef: "claude-sonnet-4-6", ProviderRef: "prov-anthropic-pool-a",
+			ActiveUsers: 12, ActiveOrgs: 3,
+			TouchedUsers: 9, UnrescuedUsers: 0, UnrescuedOrgs: 0,
+			LargestUserFailures: 20, TotalFailures: 120,
+			FaultRequests: 120, RescuedRequests: 110,
+		},
+	}, nil
 }
 
 func (a *Adapter) TopUsers(_ context.Context, w domain.Window) ([]domain.UserErrorEntry, error) {

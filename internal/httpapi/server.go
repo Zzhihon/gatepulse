@@ -221,10 +221,15 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	var lastErr string
 	var stale bool
 	var pubSnap *domain.PublicSnapshot
+	var fastMetrics domain.MetricEvidence
+	var impact5m []domain.Impact5mRow
 	if s.runner != nil {
 		lastOK, lastErr, stale = s.runner.Status()
 		pubSnap = s.runner.LatestPublicSnapshot()
+		fastMetrics = s.runner.LatestFastMetrics()
+		impact5m = s.runner.LatestImpact5m()
 	}
+	impactIdx := domain.BuildImpact5mIndex(impact5m)
 
 	now5mCut := now.Add(-6 * time.Minute)
 	baseStartCut := now.Add(-36 * time.Minute)
@@ -309,6 +314,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	var matrix []matrixRow
 	for k, b := range agg {
 		meta := provMeta[k.p]
+		affUsers := b.AffectedUsers
+		if exP, ok := impactIdx.ByModelProvider[domain.ModelProviderKey{ModelRef: k.m, ProviderRef: k.p}]; ok {
+			affUsers = exP.UnrescuedUsers
+		}
 		matrix = append(matrix, matrixRow{
 			ModelRef:        k.m,
 			ProviderRef:     k.p,
@@ -317,7 +326,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 			Succeeded:       b.Succeeded,
 			Failed:          b.Failed,
 			FailureRatio:    b.FailureRatio(),
-			AffectedUsers:   b.AffectedUsers,
+			AffectedUsers:   affUsers,
 			RescuedRatio:    b.RescuedRatio(),
 			P95LatencyMs:    domain.EstimatePercentileMs(b.LatencyHistogram, 0.95),
 			SupplierCredits: b.SupplierCostUnits.FormatCredits(2),
@@ -541,7 +550,19 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 		}
 		p.PeerProviders = nonNilSlice(peers)
 		if p.Lifecycle != domain.LifecycleResolved {
+			if p.ActiveUsers5m == 0 && impactIdx.Available {
+				if p.EntityKind == "family" {
+					if exF, ok := impactIdx.ByFamily[p.EntityRef]; ok {
+						p.ActiveUsers5m = exF.ActiveUsers
+					}
+				} else if p.ModelRef != "" {
+					if exM, ok := impactIdx.ByModel[p.ModelRef]; ok {
+						p.ActiveUsers5m = exM.ActiveUsers
+					}
+				}
+			}
 			p.PrevalenceLevel, p.PrevalenceScore, p.ImpactDomain = classifyPrevalence(p)
+			p.ImpactTier = classifyImpactTier(p)
 		}
 		return p
 	}
@@ -550,6 +571,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	for _, raw := range phenomena {
 		p := enrichPhenomenon(raw)
 		if p.Lifecycle == domain.LifecycleResolved {
+			if p.ResolutionKind == "superseded" {
+				continue
+			}
 			resolvedFeed = append(resolvedFeed, p)
 			continue
 		}
@@ -558,7 +582,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 			singleUserFeed = append(singleUserFeed, p)
 			continue
 		}
-		if p.FailoverRescue {
+		if p.FailoverRescue || p.ImpactTier == "rescued" {
 			supplyFeed = append(supplyFeed, p)
 			continue
 		}
@@ -569,17 +593,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	}
 	sort.Slice(supplyFeed, func(i, j int) bool { return supplyFeed[i].SupplyRisk > supplyFeed[j].SupplyRisk })
 	rankedIssues := buildRankedIssues(activeEnriched)
-	businessHealth := buildBusinessHealth(reqBuckets35m, attProvBuckets, activeEnriched, now5mCut)
-	businessHealth.ProviderHealthGrid = buildProviderHealthGrid(attProvBuckets, activeEnriched, provNames, provMeta, provDir, now5mCut)
+	businessHealth := buildBusinessHealth(reqBuckets35m, attProvBuckets, rankedIssues, now5mCut, impact5m)
+	businessHealth.ProviderHealthGrid = buildProviderHealthGrid(attProvBuckets, rankedIssues, provNames, provMeta, provDir, now5mCut)
 	businessHealth.Sparklines = buildBusinessSparklines(reqBuckets5m6h, reqBuckets35m, attProvBuckets, now)
 
-	var fastMetrics domain.MetricEvidence
-	if s.runner != nil {
-		fastMetrics = s.runner.LatestFastMetrics()
-	}
-	familyHealth := detector.ComputeFamilyHealth(now, reqBuckets35m, attProvBuckets, supplySnap, fastMetrics, activeEnriched)
+	familyHealth := detector.ComputeFamilyHealth(now, reqBuckets35m, attProvBuckets, supplySnap, fastMetrics, rankedIssues, impact5m)
 	recentShocks := buildRecentShocks(resolvedFeed, now)
-	earlyWarning := s.buildEarlyWarningStatus(ctx, activeEnriched, recentShocks, fastMetrics)
+	earlyWarning := s.buildEarlyWarningStatus(ctx, rankedIssues, recentShocks, fastMetrics)
 
 	// Request-level KPI totals (5m window)
 	var totalReq, totalFail, totalRescued int64
@@ -1101,11 +1121,16 @@ func normalizePhenomenonPresentation(p *domain.Phenomenon) {
 			(p.Cause == domain.CauseLatencyDegradation && p.Lifecycle == domain.LifecycleEmerging)
 	}
 	if p.Lifecycle == domain.LifecycleResolved && p.ResolutionKind == "" {
-		if strings.Contains(p.Summary, "[quiet_retired]") {
+		if strings.Contains(p.Summary, "[superseded]") {
+			p.ResolutionKind = "superseded"
+		} else if strings.Contains(p.Summary, "[quiet_retired]") {
 			p.ResolutionKind = "quiet_retired"
 		} else {
 			p.ResolutionKind = "recovered"
 		}
+	}
+	if !p.HasExactImpact && p.UserVisibleAffectedUsers == 0 && p.AffectedUsers > 0 && !(p.EntityKind == "provider" && p.FailoverRescue && p.RescuedRatio >= 0.99) {
+		p.UserVisibleAffectedUsers = p.AffectedUsers
 	}
 	if p.AffectedUsers == 1 && p.FailedRequests > 0 {
 		p.DominantUserShare = 1.0
@@ -1236,6 +1261,13 @@ func formatBalanceDisplay(meta domain.SupplyKeyState) string {
 		if meta.BalanceUnlimited {
 			return "不限额"
 		}
+		if meta.QuotaWindowExceeded {
+			win := strings.TrimSpace(meta.QuotaWindowLabel)
+			if win == "" {
+				win = "周期"
+			}
+			return win + " 额度已满"
+		}
 		if meta.BalanceAmount != "" {
 			if meta.BalanceUnit != "" {
 				return meta.BalanceAmount + " " + meta.BalanceUnit
@@ -1339,6 +1371,9 @@ func buildRecentShocks(resolvedFeed []domain.Phenomenon, now time.Time) []domain
 			return false
 		}
 		if p.SingleUserLoop || p.Cause == domain.CauseCallerQuotaOrBilling {
+			return false
+		}
+		if p.ResolutionKind == "superseded" {
 			return false
 		}
 		if p.ResolutionKind == "quiet_retired" && (p.DurationSeconds > 3600 || p.FailedRequests < 5) {

@@ -10,7 +10,7 @@ import type {
 } from '../types/api';
 
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-const LEGACY_PREFIX_RE = /^(?:\[(?:穿透\s*\d+\s*人|容灾救回[^\]]*|已救回[^\]]*|单用户[^\]]*|供给[^\]]*|家族[^\]]*|早鸟[^\]]*|先兆[^\]]*|候选耗尽[^\]]*)\]\s*)+/;
+const LEGACY_PREFIX_RE = /^(?:\[(?:穿透\s*\d+\s*人|容灾救回[^\]]*|已救回[^\]]*|已容灾[^\]]*|单用户[^\]]*|供给[^\]]*|家族[^\]]*|早鸟[^\]]*|延迟先兆[^\]]*|先兆[^\]]*|候选耗尽[^\]]*)\]\s*)+/;
 const ZERO_SHARE_ONE_USER_RE = /[（(]\s*仅\s*1\s*人\s*[，,]\s*占比\s*0+(?:\.0+)?%\s*[）)]/g;
 const ZERO_USER_CLAUSE_RE = /[（(]\s*仅\s*0\s*人(?:[^）)]*)[）)]/g;
 const ZERO_SHARE_TRAIL_RE = /[，,]\s*(?:单用户)?占比\s*0+(?:\.0+)?%/g;
@@ -696,7 +696,11 @@ export function displayIssueTitle(p: Phenomenon): string {
 export function displayIssueSubtitle(p: Phenomenon): string {
   const prov = resolveIssueProviderName(p);
   const title = displayIssueTitle(p);
-  const cause = causeLabel(p.cause);
+  let cause = causeLabel(p.cause);
+  if (p.cause === 'confirmed_quota_exhaustion' && p.quota_window_label) {
+    const resetText = p.quota_resets_at ? `（${formatShortTime(p.quota_resets_at)} 重置）` : '';
+    cause = `${p.quota_window_label} 周期额度已打满${resetText}`;
+  }
 
   let text = stripEntityPrefix(p.headline, p, prov, title);
 
@@ -715,13 +719,13 @@ export function displayIssueSubtitle(p: Phenomenon): string {
   }
 
   // Ensure cause context is present without duplicating it
-  if (text === cause || text.startsWith(cause) || text.includes(cause)) {
+  if (text === cause || text.startsWith(cause) || text.includes(cause) || (p.quota_window_label && text.includes(`${p.quota_window_label} 周期额度`))) {
     return text;
   }
   return `${cause} · ${text}`;
 }
 
-export function prevalenceInfo(level?: string): { label: string; cls: 'crit' | 'warn' | 'cobalt' | 'neutral' } {
+export function prevalenceInfo(level?: string): { label: string; cls: 'crit' | 'warn' | 'cobalt' | 'ok' | 'neutral' } {
   switch (level) {
     case 'widespread':
       return { label: '普遍', cls: 'crit' };
@@ -729,11 +733,86 @@ export function prevalenceInfo(level?: string): { label: string; cls: 'crit' | '
       return { label: '较常见', cls: 'warn' };
     case 'localized':
       return { label: '局部', cls: 'cobalt' };
+    case 'rescued':
+      return { label: '已容灾', cls: 'ok' };
     case 'isolated':
       return { label: '个别', cls: 'neutral' };
     default:
       return { label: '观察中', cls: 'neutral' };
   }
+}
+
+export function isRescuedIssue(issue: Pick<Phenomenon, 'impact_tier' | 'prevalence_level' | 'entity_kind' | 'has_exact_impact' | 'user_visible_affected_users' | 'affected_users' | 'failover_rescued' | 'rescued_ratio' | 'confirmed_fact' | 'eligible_requests' | 'failed_requests'>): boolean {
+  if (issue.impact_tier === 'rescued' || issue.prevalence_level === 'rescued') return true;
+  if (issue.entity_kind !== 'provider') return false;
+  if (issue.has_exact_impact) {
+    const visible = issue.user_visible_affected_users ?? issue.affected_users;
+    return visible === 0 && Boolean(issue.failover_rescued || issue.rescued_ratio >= 0.99 || issue.failed_requests === 0 || (issue.confirmed_fact && issue.eligible_requests === 0));
+  }
+  return Boolean(
+    (issue.failover_rescued && (issue.rescued_ratio >= 0.95 || issue.affected_users === 0)) ||
+    (issue.confirmed_fact && issue.eligible_requests === 0 && issue.failed_requests === 0),
+  );
+}
+
+export interface IssueUserImpactDisplay {
+  primary: string;
+  detail?: string;
+  tooltip: string;
+  isCrit: boolean;
+  isRescuedZero: boolean;
+  visibleUsers: number;
+  touchedUsers: number;
+  activeUsers: number;
+}
+
+export function formatIssueUserImpact(issue: Phenomenon): IssueUserImpactDisplay {
+  const rescuedZero = isRescuedIssue(issue);
+  const visible = issue.has_exact_impact
+    ? (issue.user_visible_affected_users ?? issue.affected_users ?? 0)
+    : rescuedZero
+      ? 0
+      : (issue.affected_users ?? 0);
+  const touched = issue.attempt_affected_users ?? (rescuedZero ? (issue.affected_users ?? 0) : visible);
+  const active = issue.active_users_5m ?? 0;
+
+  if (rescuedZero) {
+    const detail = touched > 0 ? `兜底 ${touched} 人` : '用户无感';
+    const pct = issue.rescued_ratio > 0 ? `（容灾救回 ${formatPct(issue.rescued_ratio, 0)}）` : '';
+    const tooltip = touched > 0
+      ? `近 5 分钟用户侧 0 人报错；${touched} 位用户触发上游异常并已由容灾切流兜底${pct}`
+      : `近 5 分钟用户侧 0 人报错，当前仅为渠道侧隐患${pct}`;
+    return {
+      primary: '0 人报错',
+      detail,
+      tooltip,
+      isCrit: false,
+      isRescuedZero: true,
+      visibleUsers: 0,
+      touchedUsers: touched,
+      activeUsers: active,
+    };
+  }
+
+  const primary = visible > 0 && active > 0 ? `${visible}/${active} 人` : `${visible} 人`;
+  const detail = issue.entity_kind === 'provider' && touched > visible ? `触及 ${touched} 人` : undefined;
+  let tooltip = `近 5 分钟真实报错用户 ${visible} 人`;
+  if (active > 0) {
+    tooltip += ` / 活跃用户 ${active} 人`;
+  }
+  if (detail) {
+    tooltip += `（共 ${touched} 人触发该渠道失败，其中 ${touched - visible} 人被容灾救回）`;
+  }
+  return {
+    primary,
+    detail,
+    tooltip,
+    isCrit: visible >= 5,
+    isRescuedZero: false,
+    visibleUsers: visible,
+    touchedUsers: touched,
+    activeUsers: active,
+  };
 }
 
 export function impactDomainLabel(domain?: string): string {

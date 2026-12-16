@@ -487,3 +487,194 @@ func TestNoFalseAlarmOnZeroFailureLowTrafficOrBackupPausedKey(t *testing.T) {
 		}
 	}
 }
+
+func TestEntityUniqueConsolidationMinimaxQuotaAndDualImpact(t *testing.T) {
+	now := time.Date(2026, 12, 16, 8, 40, 0, 0, time.UTC)
+	checkedAt := now.Add(-1 * time.Minute)
+	resetsAt := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	supply := &domain.SupplySnapshot{
+		SourceID:    "cchp-prod",
+		CollectedAt: now,
+		Providers: []domain.SupplyProvider{
+			{ProviderRef: "prov-minimax", ProviderName: "Minimax", ProviderEnabled: true},
+			{ProviderRef: "prov-ohmygpt", ProviderName: "ohmygpt", ProviderEnabled: true},
+			{ProviderRef: "prov-hjm", ProviderName: "哈基米", ProviderEnabled: true},
+		},
+		Keys: []domain.SupplyKeyState{
+			{
+				ProviderRef: "prov-minimax", ProviderName: "Minimax", ProviderEnabled: true,
+				KeyRef: "k-mm", KeyName: "Minimax", Status: "active",
+				BalanceStatus: "ok", BalanceAmount: "0", BalanceUnit: "%",
+				BalanceCheckedAt: &checkedAt, QuotaWindowExceeded: true,
+				QuotaWindowLabel: "5h", QuotaWindowResetsAt: &resetsAt,
+			},
+			{ProviderRef: "prov-ohmygpt", ProviderName: "ohmygpt", ProviderEnabled: true, KeyRef: "k-omg", KeyName: "omg", Status: "active"},
+			{ProviderRef: "prov-hjm", ProviderName: "哈基米", ProviderEnabled: true, KeyRef: "k-hjm", KeyName: "hjm", Status: "active"},
+		},
+	}
+
+	// Seed 3 legacy duplicate active phenomena on the exact same (deepseek-v4.1-flash-1214, Minimax)
+	// matching the production zombie-split bug (#2 quota_supply, #4 upstream_availability, #8 degradation).
+	fpQuota := domain.PhenomenonFingerprint("cchp-prod", "provider", "prov-minimax", "deepseek-v4.1-flash-1214", "quota_supply")
+	fpOutage := domain.PhenomenonFingerprint("cchp-prod", "provider", "prov-minimax", "deepseek-v4.1-flash-1214", "upstream_availability")
+	fpLat := domain.PhenomenonFingerprint("cchp-prod", "provider", "prov-minimax", "deepseek-v4.1-flash-1214", "degradation")
+	fpFam := domain.PhenomenonFingerprint("cchp-prod", "family", "DeepSeek", "", "family_health")
+
+	existing := map[string]domain.Phenomenon{
+		fpQuota: {
+			ID: "ph_mm_quota", Fingerprint: fpQuota, EpisodeID: "ep_mm_q", SourceID: "cchp-prod",
+			EntityKind: "provider", EntityRef: "prov-minimax", ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "prov-minimax",
+			Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseBalanceZero, Confidence: domain.ConfidenceConfirmed,
+			ConfirmedFact: true, EligibleRequests: 20, FailedRequests: 20, FailureRatio: 1.0, AffectedUsers: 2,
+			OpenedAt: now.Add(-6 * time.Hour), UpdatedAt: now.Add(-1 * time.Minute),
+		},
+		fpOutage: {
+			ID: "ph_mm_outage", Fingerprint: fpOutage, EpisodeID: "ep_mm_o", SourceID: "cchp-prod",
+			EntityKind: "provider", EntityRef: "prov-minimax", ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "prov-minimax",
+			Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseProviderOutage, Confidence: domain.ConfidenceSuspected,
+			EligibleRequests: 16, FailedRequests: 16, FailureRatio: 1.0, AffectedUsers: 1,
+			OpenedAt: now.Add(-5*time.Hour - 54*time.Minute), UpdatedAt: now.Add(-5 * time.Hour),
+		},
+		fpLat: {
+			ID: "ph_mm_lat", Fingerprint: fpLat, EpisodeID: "ep_mm_l", SourceID: "cchp-prod",
+			EntityKind: "provider", EntityRef: "prov-minimax", ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "prov-minimax",
+			Lifecycle: domain.LifecycleEmerging, Cause: domain.CauseLatencyDegradation, Confidence: domain.ConfidenceObserved,
+			EligibleRequests: 123, FailedRequests: 19, FailureRatio: 0.154, AffectedUsers: 1,
+			OpenedAt: now.Add(-91 * time.Minute), UpdatedAt: now.Add(-90 * time.Minute),
+		},
+		fpFam: {
+			ID: "ph_ds_fam", Fingerprint: fpFam, EpisodeID: "ep_ds_fam", SourceID: "cchp-prod",
+			EntityKind: "family", EntityRef: "DeepSeek", Family: "DeepSeek",
+			Lifecycle: domain.LifecycleEmerging, Cause: domain.CauseFamilyPrecursor, IsPrecursor: true,
+			ConsecutiveHealthy: 2, EligibleRequests: 69, FailedRequests: 0, FailureRatio: 0,
+			OpenedAt: now.Add(-6 * time.Hour), UpdatedAt: now.Add(-1 * time.Minute),
+		},
+	}
+
+	// 30m warm standby traffic on 哈基米 + current 5m traffic on ohmygpt (healthy) & Minimax (16/16 failed, 4/4 rescued)
+	atts := []domain.TrafficBucket{
+		{
+			SourceID: "cchp-prod", BucketAt: now.Add(-12 * time.Minute), Grain: domain.GrainAttemptModelProvider,
+			OrgRef: "all", ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "prov-hjm",
+			Eligible: 60, Succeeded: 60, Failed: 0,
+		},
+		{
+			SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider,
+			OrgRef: "all", ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "prov-ohmygpt",
+			Eligible: 53, Succeeded: 53, Failed: 0,
+		},
+		{
+			SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider,
+			OrgRef: "all", ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "prov-minimax",
+			Eligible: 16, Succeeded: 0, Failed: 16, AffectedUsers: 1,
+			AttemptFaultRequests: 4, Rescued: 4, UpstreamLimited: 16,
+		},
+	}
+	reqs := []domain.TrafficBucket{
+		{
+			SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainRequestModel,
+			OrgRef: "all", ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "all",
+			Eligible: 69, Succeeded: 69, Failed: 0,
+		},
+	}
+	impact5m := []domain.Impact5mRow{
+		{Scope: "family", Family: "DeepSeek", ActiveUsers: 4, TouchedUsers: 0, UnrescuedUsers: 0},
+		{Scope: "request_model", Family: "DeepSeek", ModelRef: "deepseek-v4.1-flash-1214", ActiveUsers: 4, TouchedUsers: 0, UnrescuedUsers: 0},
+		{Scope: "attempt_model_provider", ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "prov-minimax", ActiveUsers: 1, TouchedUsers: 1, UnrescuedUsers: 0, LargestUserFailures: 16, TotalFailures: 16, FaultRequests: 4, RescuedRequests: 4},
+	}
+
+	out := Evaluate(EvalInput{
+		Now:            now,
+		SourceID:       "cchp-prod",
+		ReqModel1m:     reqs,
+		AttemptProv1m:  atts,
+		Supply:         supply,
+		ExistingActive: existing,
+		Impact5m:       impact5m,
+	})
+
+	var activeMM []domain.Phenomenon
+	var supersededMM int
+	var resolvedDSFam bool
+	for _, p := range out.Phenomena {
+		if p.ProviderRef == "prov-minimax" && p.ModelRef == "deepseek-v4.1-flash-1214" {
+			if p.Lifecycle == domain.LifecycleResolved {
+				if p.ResolutionKind != "superseded" {
+					t.Fatalf("expected duplicate Minimax phenomenon resolved as superseded, got %+v", p)
+				}
+				supersededMM++
+			} else {
+				activeMM = append(activeMM, p)
+			}
+		}
+		if p.EntityKind == "family" && p.EntityRef == "DeepSeek" && p.Lifecycle == domain.LifecycleResolved {
+			resolvedDSFam = true
+		}
+	}
+	if len(activeMM) != 1 || supersededMM != 2 {
+		t.Fatalf("expected 1 consolidated active Minimax phenomenon + 2 superseded duplicates, got active=%d superseded=%d", len(activeMM), supersededMM)
+	}
+	mm := activeMM[0]
+	if mm.Cause != domain.CauseQuotaConfirmed || mm.QuotaWindowLabel != "5h" || mm.QuotaResetsAt == nil {
+		t.Fatalf("expected Minimax reclassified as CauseQuotaConfirmed (5h window), got cause=%s label=%q reset=%v", mm.Cause, mm.QuotaWindowLabel, mm.QuotaResetsAt)
+	}
+	if !mm.FailoverRescue || mm.UserVisibleAffectedUsers != 0 || mm.AttemptAffectedUsers != 1 || mm.AffectedUsers != 0 || mm.ActiveUsers5m != 4 || !mm.HasExactImpact {
+		t.Fatalf("expected rescued dual-impact metrics (visible=0, attempt=1, active=4, rescued=true), got %+v", mm)
+	}
+	var sawCauseUpdated bool
+	for _, ev := range out.Events {
+		if ev.PhenomenonID == mm.ID && ev.Kind == "cause_updated" {
+			sawCauseUpdated = true
+		}
+	}
+	if !sawCauseUpdated {
+		t.Fatalf("expected cause_updated timeline event when CauseBalanceZero evolved to CauseQuotaConfirmed, events=%+v", out.Events)
+	}
+	if !resolvedDSFam {
+		t.Fatalf("expected 0-failure DeepSeek family precursor with warm healthy standbys to resolve cleanly in Pass 5")
+	}
+	for _, f := range out.FamilyHealth {
+		if f.Family == "DeepSeek" && f.Status != "healthy" {
+			t.Fatalf("expected DeepSeek FamilyHealth=healthy when warm standby keeps >=2 healthy providers and 0 req failures, got %+v", f)
+		}
+	}
+}
+
+func TestPass5RefreshesMetricsInHysteresisBand(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	fp := domain.PhenomenonEntityFingerprint("cchp-prod", "provider", "prov-x", "gpt-6.3-astra", domain.CauseProviderOutage)
+	existing := map[string]domain.Phenomenon{
+		fp: {
+			ID: "ph_hyst", Fingerprint: fp, EpisodeID: "ep_hyst", SourceID: "cchp-prod",
+			EntityKind: "provider", EntityRef: "prov-x", ModelRef: "gpt-6.3-astra", ProviderRef: "prov-x",
+			Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseProviderOutage, Confidence: domain.ConfidenceSuspected,
+			EligibleRequests: 20, FailedRequests: 20, FailureRatio: 1.0, AffectedUsers: 5,
+			OpenedAt: now.Add(-30 * time.Minute), UpdatedAt: now.Add(-20 * time.Minute),
+		},
+	}
+	// Live 5m traffic dropped to 12/100 (12%): below 15% trigger gate, above 5% recovery threshold.
+	out := Evaluate(EvalInput{
+		Now:      now,
+		SourceID: "cchp-prod",
+		AttemptProv1m: []domain.TrafficBucket{
+			{
+				SourceID: "cchp-prod", BucketAt: now.Add(-1 * time.Minute), Grain: domain.GrainAttemptModelProvider,
+				OrgRef: "all", ModelRef: "gpt-6.3-astra", ProviderRef: "prov-x",
+				Eligible: 100, Succeeded: 88, Failed: 12, AffectedUsers: 2,
+				AttemptFaultRequests: 10, Rescued: 5,
+			},
+		},
+		ExistingActive: existing,
+		Impact5m: []domain.Impact5mRow{
+			{Scope: "attempt_model_provider", ModelRef: "gpt-6.3-astra", ProviderRef: "prov-x", ActiveUsers: 6, TouchedUsers: 3, UnrescuedUsers: 2, FaultRequests: 10, RescuedRequests: 5},
+		},
+	})
+	if len(out.Phenomena) != 1 {
+		t.Fatalf("expected 1 refreshed phenomenon in hysteresis band, got %d", len(out.Phenomena))
+	}
+	got := out.Phenomena[0]
+	if got.EligibleRequests != 100 || got.FailedRequests != 12 || got.UserVisibleAffectedUsers != 2 || got.AttemptAffectedUsers != 3 {
+		t.Fatalf("expected Pass 5 to refresh live 5m metrics (12/100, visible=2, attempt=3), got %+v", got)
+	}
+}

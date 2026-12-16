@@ -212,16 +212,22 @@ type Phenomenon struct {
 	Silenced       bool `json:"silenced"`
 
 	// Latest 5m window metrics
-	EligibleRequests    int64   `json:"eligible_requests"`
-	FailedRequests      int64   `json:"failed_requests"`
-	FailureRatio        float64 `json:"failure_ratio"`
-	AffectedUsers       int64   `json:"affected_users"`
-	AffectedOrgs        int64   `json:"affected_orgs"`
-	DominantUserShare   float64 `json:"dominant_user_share"`
-	RescuedRatio        float64 `json:"rescued_ratio"`
-	P95TTFTMs           int     `json:"p95_ttft_ms"`
-	ConsecutiveAbnormal int     `json:"consecutive_abnormal"`
-	ConsecutiveHealthy  int     `json:"consecutive_healthy"`
+	EligibleRequests         int64      `json:"eligible_requests"`
+	FailedRequests           int64      `json:"failed_requests"`
+	FailureRatio             float64    `json:"failure_ratio"`
+	AffectedUsers            int64      `json:"affected_users"`
+	AffectedOrgs             int64      `json:"affected_orgs"`
+	UserVisibleAffectedUsers int64      `json:"user_visible_affected_users"`
+	AttemptAffectedUsers     int64      `json:"attempt_affected_users,omitempty"`
+	ActiveUsers5m            int64      `json:"active_users_5m,omitempty"`
+	HasExactImpact           bool       `json:"has_exact_impact,omitempty"`
+	DominantUserShare        float64    `json:"dominant_user_share"`
+	RescuedRatio             float64    `json:"rescued_ratio"`
+	P95TTFTMs                int        `json:"p95_ttft_ms"`
+	ConsecutiveAbnormal      int        `json:"consecutive_abnormal"`
+	ConsecutiveHealthy       int        `json:"consecutive_healthy"`
+	QuotaWindowLabel         string     `json:"quota_window_label,omitempty"`
+	QuotaResetsAt            *time.Time `json:"quota_resets_at,omitempty"`
 
 	Headline        string           `json:"headline"`
 	Summary         string           `json:"summary"`
@@ -249,12 +255,31 @@ type Phenomenon struct {
 	BalanceDisplay       string                `json:"balance_display,omitempty"`
 	AffectedKeys         []AffectedKeySummary  `json:"affected_keys"`
 	PeerProviders        []PeerProviderSummary `json:"peer_providers"`
-	PrevalenceLevel      string                `json:"prevalence_level,omitempty"` // widespread | frequent | localized | isolated
+	PrevalenceLevel      string                `json:"prevalence_level,omitempty"` // widespread | frequent | localized | isolated | rescued
 	PrevalenceScore      float64               `json:"prevalence_score,omitempty"` // 0..100 unified ranking score
+	ImpactTier           string                `json:"impact_tier,omitempty"`      // penetrating | rescued
 	ImpactDomain         string                `json:"impact_domain,omitempty"`    // experience | latency | quota | cost | auth
 	Family               string                `json:"family,omitempty"`
 	IsPrecursor          bool                  `json:"is_precursor,omitempty"`
-	ResolutionKind       string                `json:"resolution_kind,omitempty"` // recovered | quiet_retired
+	ResolutionKind       string                `json:"resolution_kind,omitempty"` // recovered | quiet_retired | superseded
+}
+
+// PhenomenonEntityScope returns the canonical entity scope key so one entity (e.g. provider x model)
+// keeps a single active phenomenon as its root cause evolves (latency -> outage -> quota), while
+// model-level phenomena keep caller-side loops/limits distinct from supply/pool-exhaustion outages.
+func PhenomenonEntityScope(entityKind string, cause CauseClass) string {
+	if entityKind == "model" {
+		if cause == CauseSingleUserLoop || cause == CauseCallerQuotaOrBilling {
+			return "caller"
+		}
+		return "supply"
+	}
+	return "entity"
+}
+
+// PhenomenonEntityFingerprint computes the entity-unique deterministic identity hash.
+func PhenomenonEntityFingerprint(sourceID, entityKind, entityRef, modelRef string, cause CauseClass) string {
+	return PhenomenonFingerprint(sourceID, entityKind, entityRef, modelRef, PhenomenonEntityScope(entityKind, cause))
 }
 
 // PhenomenonFingerprint computes the deterministic identity hash (excludes volatile counts/timestamps/text).

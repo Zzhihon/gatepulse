@@ -535,8 +535,9 @@ func TestOverviewBusinessHealthAndRankedIssues(t *testing.T) {
 	if bh.P50TTFTMs != 786 || bh.P95TTFTMs != 2500 || bh.P95LatencyMs != 5000 {
 		t.Fatalf("unexpected latency percentiles: p50_ttft=%d p95_ttft=%d p95_lat=%d", bh.P50TTFTMs, bh.P95TTFTMs, bh.P95LatencyMs)
 	}
-	if bh.AffectedUsers5m != 16 {
-		t.Fatalf("expected affected_users_5m=16 (14+2), got %d", bh.AffectedUsers5m)
+	// Without exact impact_5m_v1, platform fallback uses max across models (14) instead of double-counting (14+2).
+	if bh.AffectedUsers5m != 14 {
+		t.Fatalf("expected affected_users_5m=14 (non-double-counted fallback), got %d", bh.AffectedUsers5m)
 	}
 	if len(bh.ModelHealthGrid) != 2 {
 		t.Fatalf("expected 2 models in model_health_grid, got %d", len(bh.ModelHealthGrid))

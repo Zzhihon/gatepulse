@@ -34,8 +34,9 @@ type Runner struct {
 	lastPollOKAt    time.Time
 	lastError       string
 	consecFails     int
-	lastSnap        *domain.PublicSnapshot
+	lastSnap           *domain.PublicSnapshot
 	lastFastMetrics    domain.MetricEvidence
+	lastImpact5m       []domain.Impact5mRow
 	lastPushByKey      map[string]pushRecord
 	recentFiringPushes []time.Time
 	subscribers        map[chan string]struct{}
@@ -188,6 +189,22 @@ func (r *Runner) LatestFastMetrics() domain.MetricEvidence {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return cloneMetricEvidence(r.lastFastMetrics)
+}
+
+// LatestImpact5m returns the latest exact 5-minute deduplicated user/org impact rows
+// cached on the most recent poll cycle (safe copy, zero extra PG queries per page load).
+func (r *Runner) LatestImpact5m() []domain.Impact5mRow {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.lastImpact5m) == 0 {
+		return nil
+	}
+	cp := make([]domain.Impact5mRow, len(r.lastImpact5m))
+	copy(cp, r.lastImpact5m)
+	return cp
 }
 
 // SupportsSessionSamples reports whether the configured gateway adapter supports session drilldown.
@@ -547,6 +564,24 @@ func (r *Runner) RunOnce(ctx context.Context, now time.Time) {
 		_ = r.store.ReplaceUserErrors(ctx, now, topUsers)
 	}
 
+	var impact5m []domain.Impact5mRow
+	if impactAdapter, ok := r.gateway.(ports.Impact5mAdapter); ok {
+		if rows, impErr := impactAdapter.Impact5m(ctx, domain.Window{From: now.Add(-5 * time.Minute), To: now}); impErr != nil {
+			r.logger.Debug("gateway impact_5m poll failed; using 1m fallback", "source_id", r.gateway.ID(), "err", impErr)
+		} else {
+			impact5m = rows
+		}
+	}
+	r.mu.Lock()
+	if len(impact5m) > 0 {
+		cp := make([]domain.Impact5mRow, len(impact5m))
+		copy(cp, impact5m)
+		r.lastImpact5m = cp
+	} else {
+		r.lastImpact5m = nil
+	}
+	r.mu.Unlock()
+
 	var supplySnap *domain.SupplySnapshot
 	if sup, err := r.gateway.Supply(ctx); err == nil {
 		_ = r.store.SaveSupplySnapshot(ctx, sup)
@@ -667,6 +702,7 @@ func (r *Runner) RunOnce(ctx context.Context, now time.Time) {
 		Silences:       silences,
 		ExistingActive: existingActive,
 		RecentResolved: recentResolved,
+		Impact5m:       impact5m,
 	})
 
 	// Persist all updated phenomena first, tracking active families for family-first push dedup
@@ -994,7 +1030,14 @@ func (r *Runner) enqueuePushIfEligible(ctx context.Context, p domain.Phenomenon,
 
 	// Anti-zombie rule: on LifecycleResolved, ONLY send resolved (seq=3) to channels where a firing
 	// notification for this episode_id was actually delivered (sent / degraded).
+	// Never send a bogus recovery message for duplicate phenomena merged via "superseded".
 	if p.Lifecycle == domain.LifecycleResolved {
+		if p.ResolutionKind == "superseded" {
+			for _, ch := range channels {
+				_ = r.store.DropStaleFiringOutbox(ctx, p.EpisodeID, ch, 3)
+			}
+			return
+		}
 		for _, ch := range channels {
 			_ = r.store.DropStaleFiringOutbox(ctx, p.EpisodeID, ch, 3)
 			hasFired, err := r.store.HasOutboxForEpisode(ctx, p.EpisodeID, ch, []string{"sent", "degraded"})

@@ -260,6 +260,9 @@ type SupplyKeyState struct {
 	BalanceAmount            string     `json:"balance_amount,omitempty"` // decimal string if valid
 	BalanceUnit              string     `json:"balance_unit,omitempty"`   // USD | credits | etc.
 	BalanceCheckedAt         *time.Time `json:"balance_checked_at,omitempty"`
+	QuotaWindowExceeded      bool       `json:"quota_window_exceeded,omitempty"`
+	QuotaWindowLabel         string     `json:"quota_window_label,omitempty"`
+	QuotaWindowResetsAt      *time.Time `json:"quota_window_resets_at,omitempty"`
 	ProbeCooldownUntil       *time.Time `json:"probe_cooldown_until,omitempty"` // probe cooldown != routing disable
 	ActiveSuppressionReason  string     `json:"active_suppression_reason,omitempty"`
 	ActiveSuppressionExpires *time.Time `json:"active_suppression_expires,omitempty"`
@@ -363,4 +366,68 @@ type LogEvidence struct {
 	Count       int64           `json:"count"`
 	FirstSeenAt time.Time       `json:"first_seen_at"`
 	LastSeenAt  time.Time       `json:"last_seen_at"`
+}
+
+// Impact5mRow captures exact 5-minute deduplicated user & organization impact across one scope
+// (platform, family, request_model, or attempt_model_provider). Strictly zero PII (counts only).
+type Impact5mRow struct {
+	Scope               string `json:"scope"` // platform | family | request_model | attempt_model_provider
+	Family              string `json:"family,omitempty"`
+	ModelRef            string `json:"model_ref,omitempty"`
+	ProviderRef         string `json:"provider_ref,omitempty"`
+	ActiveUsers         int64  `json:"active_users"`
+	ActiveOrgs          int64  `json:"active_orgs"`
+	TouchedUsers        int64  `json:"touched_users"`         // distinct users hitting >=1 failure (incl. failover-rescued)
+	UnrescuedUsers      int64  `json:"unrescued_users"`       // distinct users whose final request failed (user-visible)
+	UnrescuedOrgs       int64  `json:"unrescued_orgs"`
+	LargestUserFailures int64  `json:"largest_user_failures"` // max failures borne by one user across the full 5m window
+	TotalFailures       int64  `json:"total_failures"`
+	FaultRequests       int64  `json:"fault_requests"`
+	RescuedRequests     int64  `json:"rescued_requests"`
+}
+
+// ModelProviderKey indexes exact 5m attempt-level impact rows by (model_ref, provider_ref).
+type ModelProviderKey struct {
+	ModelRef    string
+	ProviderRef string
+}
+
+// Impact5mIndex provides O(1) lookup over exact 5-minute deduplicated user impact rows.
+type Impact5mIndex struct {
+	Available       bool
+	Platform        *Impact5mRow
+	ByFamily        map[string]Impact5mRow
+	ByModel         map[string]Impact5mRow
+	ByModelProvider map[ModelProviderKey]Impact5mRow
+}
+
+// BuildImpact5mIndex builds a fast lookup index from raw Impact5mRow slices.
+func BuildImpact5mIndex(rows []Impact5mRow) Impact5mIndex {
+	idx := Impact5mIndex{
+		Available:       len(rows) > 0,
+		ByFamily:        make(map[string]Impact5mRow),
+		ByModel:         make(map[string]Impact5mRow),
+		ByModelProvider: make(map[ModelProviderKey]Impact5mRow),
+	}
+	for _, r := range rows {
+		cp := r
+		switch strings.TrimSpace(r.Scope) {
+		case "platform":
+			idx.Platform = &cp
+		case "family":
+			if fam := CanonicalModelFamily(r.Family); fam != "" {
+				cp.Family = fam
+				idx.ByFamily[fam] = cp
+			}
+		case "request_model":
+			if r.ModelRef != "" {
+				idx.ByModel[r.ModelRef] = cp
+			}
+		case "attempt_model_provider":
+			if r.ModelRef != "" && r.ProviderRef != "" {
+				idx.ByModelProvider[ModelProviderKey{ModelRef: r.ModelRef, ProviderRef: r.ProviderRef}] = cp
+			}
+		}
+	}
+	return idx
 }

@@ -4898,6 +4898,285 @@ BEGIN
 END;
 $$;
 
+-- =============================================================================
+-- 13. pulse_read.impact_5m_v1(from_at, to_at)
+--     Exact 5-minute deduplicated user & org impact across platform, model family,
+--     request_model, and attempt_model_provider scopes (zero PII: counts only).
+--     Separates user-visible (unrescued) affected users from attempt-touched
+--     (including failover-rescued) users, adds active-user denominators, fixes
+--     provider-level largest_user_failures, and widens usage_logs join lookback
+--     by 3 minutes so cross-minute retries never lose uid/status linkage.
+-- =============================================================================
+CREATE OR REPLACE FUNCTION pulse_read.impact_5m_v1(
+    from_at timestamptz,
+    to_at   timestamptz
+)
+RETURNS TABLE (
+    scope                 text,
+    family                text,
+    model_ref             text,
+    provider_ref          text,
+    active_users          bigint,
+    active_orgs           bigint,
+    touched_users         bigint,
+    unrescued_users       bigint,
+    unrescued_orgs        bigint,
+    largest_user_failures bigint,
+    total_failures        bigint,
+    fault_requests        bigint,
+    rescued_requests      bigint
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+SET work_mem = '8MB'
+AS $$
+DECLARE
+    has_allowlist boolean;
+BEGIN
+    IF from_at IS NULL OR to_at IS NULL
+       OR to_at <= from_at
+       OR (to_at - from_at) > interval '15 minutes'
+       OR to_at > statement_timestamp() + interval '5 seconds'
+       OR from_at < statement_timestamp() - interval '25 hours'
+    THEN
+        RAISE EXCEPTION 'invalid impact_5m window [%, %)', from_at, to_at
+            USING ERRCODE = '22023';
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1 FROM pulse_read.authorized_orgs WHERE reader_role = session_user
+    ) INTO has_allowlist;
+
+    RETURN QUERY
+    WITH scoped_logs_wide AS (
+        SELECT
+            (l.started_at >= from_at AND l.started_at < to_at) AS in_window,
+            l.organization_id AS org_id,
+            l.request_id,
+            NULLIF(l.user_id, '')::text AS uid,
+            COALESCE(NULLIF(l.requested_model, ''), NULLIF(l.final_model, ''), 'unknown')::text AS req_model,
+            l.status,
+            (l.health_outcome IN ('success', 'failure')) AS is_elig,
+            (l.health_outcome = 'failure') AS is_fail,
+            (
+                l.rate_limit_source = 'local_quota'
+                AND l.quota_scope_type IN ('organization', 'organization_member', 'team', 'user', 'user_key', 'cache')
+            ) AS is_caller_lim
+        FROM public.usage_logs AS l
+        WHERE l.started_at >= from_at - interval '3 minutes'
+          AND l.started_at < to_at + interval '1 minute'
+          AND NULLIF(l.in_protocol, '') IS NOT NULL
+          AND (l.request_origin IS NULL OR l.request_origin = 'client')
+          AND (l.replay_role IS NULL OR l.replay_role = 'owner')
+          AND (
+              NOT has_allowlist
+              OR EXISTS (
+                  SELECT 1 FROM pulse_read.authorized_orgs ao
+                  WHERE ao.reader_role = session_user AND ao.organization_id = l.organization_id
+              )
+          )
+    ),
+    req_logs AS (
+        SELECT
+            l.org_id,
+            l.uid,
+            l.req_model,
+            CASE
+                WHEN lower(l.req_model) LIKE '%claude%' THEN 'Claude'
+                WHEN lower(l.req_model) LIKE '%gemini%' OR lower(l.req_model) LIKE '%gemma%' THEN 'Gemini'
+                WHEN lower(l.req_model) LIKE '%deepseek%' THEN 'DeepSeek'
+                WHEN lower(l.req_model) LIKE '%kimi%' OR lower(l.req_model) LIKE '%moonshot%' THEN 'Kimi'
+                WHEN lower(l.req_model) LIKE '%glm%' OR lower(l.req_model) LIKE '%chatglm%' THEN 'GLM'
+                WHEN lower(l.req_model) LIKE '%minimax%' OR lower(l.req_model) LIKE '%abab%' THEN 'MiniMax'
+                WHEN lower(l.req_model) LIKE '%qwen%' OR lower(l.req_model) LIKE '%qwq%' THEN 'Qwen'
+                WHEN lower(l.req_model) LIKE '%gpt%'
+                     OR lower(l.req_model) LIKE '%chatgpt%'
+                     OR lower(l.req_model) LIKE '%codex%'
+                     OR regexp_replace(lower(l.req_model), '^.*/', '') ~ '^(o1|o3|o4)([-_.]|$)'
+                     OR regexp_replace(lower(l.req_model), '^.*/', '') ~ '-(o1|o3|o4)(-|$)' THEN 'GPT'
+                ELSE ''
+            END::text AS fam,
+            l.is_elig,
+            l.is_fail,
+            (l.is_fail AND NOT l.is_caller_lim) AS is_non_caller_fail
+        FROM scoped_logs_wide AS l
+        WHERE l.in_window
+    ),
+    platform_per_user AS (
+        SELECT
+            uid,
+            count(*) FILTER (WHERE is_non_caller_fail)::bigint AS user_nc_fails
+        FROM req_logs
+        WHERE uid IS NOT NULL
+        GROUP BY 1
+    ),
+    platform_agg AS (
+        SELECT
+            'platform'::text AS scope,
+            ''::text AS family,
+            ''::text AS model_ref,
+            ''::text AS provider_ref,
+            count(DISTINCT l.uid) FILTER (WHERE l.uid IS NOT NULL AND l.is_elig)::bigint AS active_users,
+            count(DISTINCT l.org_id) FILTER (WHERE l.is_elig)::bigint AS active_orgs,
+            count(DISTINCT l.uid) FILTER (WHERE l.uid IS NOT NULL AND l.is_fail)::bigint AS touched_users,
+            count(DISTINCT l.uid) FILTER (WHERE l.uid IS NOT NULL AND l.is_non_caller_fail)::bigint AS unrescued_users,
+            count(DISTINCT l.org_id) FILTER (WHERE l.is_non_caller_fail)::bigint AS unrescued_orgs,
+            COALESCE((SELECT max(pu.user_nc_fails) FROM platform_per_user pu), 0)::bigint AS largest_user_failures,
+            count(*) FILTER (WHERE l.is_non_caller_fail)::bigint AS total_failures,
+            0::bigint AS fault_requests,
+            0::bigint AS rescued_requests
+        FROM req_logs AS l
+        HAVING count(*) FILTER (WHERE l.is_elig) > 0
+    ),
+    family_per_user AS (
+        SELECT
+            fam,
+            uid,
+            count(*) FILTER (WHERE is_non_caller_fail)::bigint AS user_nc_fails
+        FROM req_logs
+        WHERE fam <> '' AND uid IS NOT NULL
+        GROUP BY 1, 2
+    ),
+    family_max_user AS (
+        SELECT fam, COALESCE(max(user_nc_fails), 0)::bigint AS max_fails
+        FROM family_per_user
+        GROUP BY 1
+    ),
+    family_agg AS (
+        SELECT
+            'family'::text AS scope,
+            l.fam AS family,
+            ''::text AS model_ref,
+            ''::text AS provider_ref,
+            count(DISTINCT l.uid) FILTER (WHERE l.uid IS NOT NULL AND l.is_elig)::bigint AS active_users,
+            count(DISTINCT l.org_id) FILTER (WHERE l.is_elig)::bigint AS active_orgs,
+            count(DISTINCT l.uid) FILTER (WHERE l.uid IS NOT NULL AND l.is_fail)::bigint AS touched_users,
+            count(DISTINCT l.uid) FILTER (WHERE l.uid IS NOT NULL AND l.is_non_caller_fail)::bigint AS unrescued_users,
+            count(DISTINCT l.org_id) FILTER (WHERE l.is_non_caller_fail)::bigint AS unrescued_orgs,
+            COALESCE(max(fm.max_fails), 0)::bigint AS largest_user_failures,
+            count(*) FILTER (WHERE l.is_non_caller_fail)::bigint AS total_failures,
+            0::bigint AS fault_requests,
+            0::bigint AS rescued_requests
+        FROM req_logs AS l
+        LEFT JOIN family_max_user AS fm ON fm.fam = l.fam
+        WHERE l.fam <> ''
+        GROUP BY l.fam
+    ),
+    model_per_user AS (
+        SELECT
+            req_model,
+            uid,
+            count(*) FILTER (WHERE is_fail)::bigint AS user_fails
+        FROM req_logs
+        WHERE uid IS NOT NULL
+        GROUP BY 1, 2
+    ),
+    model_max_user AS (
+        SELECT req_model, COALESCE(max(user_fails), 0)::bigint AS max_fails
+        FROM model_per_user
+        GROUP BY 1
+    ),
+    model_agg AS (
+        SELECT
+            'request_model'::text AS scope,
+            max(l.fam)::text AS family,
+            l.req_model AS model_ref,
+            ''::text AS provider_ref,
+            count(DISTINCT l.uid) FILTER (WHERE l.uid IS NOT NULL AND l.is_elig)::bigint AS active_users,
+            count(DISTINCT l.org_id) FILTER (WHERE l.is_elig)::bigint AS active_orgs,
+            count(DISTINCT l.uid) FILTER (WHERE l.uid IS NOT NULL AND l.is_fail)::bigint AS touched_users,
+            count(DISTINCT l.uid) FILTER (WHERE l.uid IS NOT NULL AND l.is_fail)::bigint AS unrescued_users,
+            count(DISTINCT l.org_id) FILTER (WHERE l.is_fail)::bigint AS unrescued_orgs,
+            COALESCE(max(mm.max_fails), 0)::bigint AS largest_user_failures,
+            count(*) FILTER (WHERE l.is_fail)::bigint AS total_failures,
+            0::bigint AS fault_requests,
+            0::bigint AS rescued_requests
+        FROM req_logs AS l
+        LEFT JOIN model_max_user AS mm ON mm.req_model = l.req_model
+        GROUP BY l.req_model
+    ),
+    scoped_attempts AS (
+        SELECT
+            a.organization_id AS org_id,
+            a.request_id,
+            COALESCE(NULLIF(a.requested_model, ''), NULLIF(a.final_model, ''), NULLIF(a.model_id, ''), NULLIF(a.upstream_model, ''), 'unknown')::text AS att_model,
+            COALESCE(NULLIF(a.provider_id, ''), 'unassigned')::text AS prov_id,
+            a.health_outcome
+        FROM public.usage_attempts AS a
+        WHERE a.started_at >= from_at
+          AND a.started_at < to_at
+          AND a.result <> 'hedge_lost'
+          AND (
+              NOT has_allowlist
+              OR EXISTS (
+                  SELECT 1 FROM pulse_read.authorized_orgs ao
+                  WHERE ao.reader_role = session_user AND ao.organization_id = a.organization_id
+              )
+          )
+    ),
+    att_req_folded AS (
+        SELECT
+            a.org_id,
+            a.request_id,
+            a.att_model,
+            a.prov_id,
+            l.uid,
+            l.status AS final_req_status,
+            bool_or(a.health_outcome IN ('success', 'failure')) AS has_elig,
+            bool_or(a.health_outcome = 'failure') AS had_fault,
+            count(*) FILTER (WHERE a.health_outcome = 'failure')::bigint AS att_fails
+        FROM scoped_attempts AS a
+        LEFT JOIN scoped_logs_wide AS l
+          ON l.org_id = a.org_id AND l.request_id = a.request_id
+        GROUP BY 1, 2, 3, 4, 5, 6
+    ),
+    att_prov_per_user AS (
+        SELECT
+            att_model,
+            prov_id,
+            uid,
+            sum(att_fails)::bigint AS user_att_fails
+        FROM att_req_folded
+        WHERE had_fault AND uid IS NOT NULL
+        GROUP BY 1, 2, 3
+    ),
+    att_prov_max_user AS (
+        SELECT att_model, prov_id, COALESCE(max(user_att_fails), 0)::bigint AS max_fails
+        FROM att_prov_per_user
+        GROUP BY 1, 2
+    ),
+    att_prov_agg AS (
+        SELECT
+            'attempt_model_provider'::text AS scope,
+            ''::text AS family,
+            r.att_model AS model_ref,
+            r.prov_id AS provider_ref,
+            count(DISTINCT r.uid) FILTER (WHERE r.uid IS NOT NULL AND r.has_elig)::bigint AS active_users,
+            count(DISTINCT r.org_id) FILTER (WHERE r.has_elig)::bigint AS active_orgs,
+            count(DISTINCT r.uid) FILTER (WHERE r.uid IS NOT NULL AND r.had_fault)::bigint AS touched_users,
+            count(DISTINCT r.uid) FILTER (WHERE r.uid IS NOT NULL AND r.had_fault AND COALESCE(r.final_req_status, '') <> 'succeeded')::bigint AS unrescued_users,
+            count(DISTINCT r.org_id) FILTER (WHERE r.had_fault AND COALESCE(r.final_req_status, '') <> 'succeeded')::bigint AS unrescued_orgs,
+            COALESCE(max(am.max_fails), 0)::bigint AS largest_user_failures,
+            COALESCE(sum(r.att_fails), 0)::bigint AS total_failures,
+            count(*) FILTER (WHERE r.had_fault)::bigint AS fault_requests,
+            count(*) FILTER (WHERE r.had_fault AND r.final_req_status = 'succeeded')::bigint AS rescued_requests
+        FROM att_req_folded AS r
+        LEFT JOIN att_prov_max_user AS am
+          ON am.att_model = r.att_model AND am.prov_id = r.prov_id
+        GROUP BY r.att_model, r.prov_id
+    )
+    SELECT * FROM platform_agg
+    UNION ALL
+    SELECT * FROM family_agg
+    UNION ALL
+    SELECT * FROM model_agg
+    UNION ALL
+    SELECT * FROM att_prov_agg;
+END;
+$$;
+
 -- Exact least-privilege grants inside the same transaction
 REVOKE ALL ON FUNCTION pulse_read.traffic_v1(timestamptz, timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.traffic_v2(timestamptz, timestamptz) FROM PUBLIC;
@@ -4911,6 +5190,7 @@ REVOKE ALL ON FUNCTION pulse_read.opportunity_5m_v1(timestamptz, timestamptz) FR
 REVOKE ALL ON FUNCTION pulse_read.request_attempts_v1(text, timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.sample_opportunity_sessions_v1(timestamptz, timestamptz, text, text, text, text, text, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pulse_read.opportunity_5m_v2(timestamptz, timestamptz) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pulse_read.impact_5m_v1(timestamptz, timestamptz) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pulse_read.traffic_v1(timestamptz, timestamptz) TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.traffic_v2(timestamptz, timestamptz) TO gatepulse_reader;
@@ -4924,5 +5204,6 @@ GRANT EXECUTE ON FUNCTION pulse_read.opportunity_5m_v1(timestamptz, timestamptz)
 GRANT EXECUTE ON FUNCTION pulse_read.request_attempts_v1(text, timestamptz) TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.sample_opportunity_sessions_v1(timestamptz, timestamptz, text, text, text, text, text, integer) TO gatepulse_reader;
 GRANT EXECUTE ON FUNCTION pulse_read.opportunity_5m_v2(timestamptz, timestamptz) TO gatepulse_reader;
+GRANT EXECUTE ON FUNCTION pulse_read.impact_5m_v1(timestamptz, timestamptz) TO gatepulse_reader;
 
 COMMIT;

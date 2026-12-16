@@ -28,6 +28,7 @@ var (
 	_ ports.OpportunityAdapter              = (*Adapter)(nil)
 	_ ports.RequestWaterfallAdapter         = (*Adapter)(nil)
 	_ ports.OpportunitySessionSampleAdapter = (*Adapter)(nil)
+	_ ports.Impact5mAdapter                 = (*Adapter)(nil)
 )
 
 // Adapter reads normalized telemetry from CCHP PostgreSQL strictly through the
@@ -42,6 +43,8 @@ type Adapter struct {
 	opportunity5mUnavailable    atomic.Bool
 	opportunityV2DisabledUntil  atomic.Int64
 	opportunityV2FallbackLogged atomic.Bool
+	impact5mDisabledUntil       atomic.Int64
+	impact5mFallbackLogged      atomic.Bool
 	requestAttemptsLogged       atomic.Bool
 	oppSessionsLogged           atomic.Bool
 }
@@ -1214,8 +1217,92 @@ func nullTimeVal(nt sql.NullTime) time.Time {
 	return nt.Time.UTC()
 }
 
+// Impact5m fetches exact 5-minute deduplicated user/org impact counts across platform,
+// family, request_model, and attempt_model_provider scopes via pulse_read.impact_5m_v1.
+// Gracefully returns (nil, nil) with a 5m retry backoff when the DB has not installed impact_5m_v1 yet.
+func (a *Adapter) Impact5m(ctx context.Context, w domain.Window) ([]domain.Impact5mRow, error) {
+	if time.Now().Unix() < a.impact5mDisabledUntil.Load() {
+		return nil, nil
+	}
+	q := fmt.Sprintf(`
+		SELECT
+			scope, family, model_ref, provider_ref,
+			active_users, active_orgs,
+			touched_users, unrescued_users, unrescued_orgs,
+			largest_user_failures, total_failures,
+			fault_requests, rescued_requests
+		FROM %s.impact_5m_v1($1, $2)
+	`, a.schema)
+
+	var out []domain.Impact5mRow
+	err := a.withReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, q, w.From.UTC(), w.To.UTC())
+		if err != nil {
+			return fmt.Errorf("query impact_5m_v1: %w", err)
+		}
+		defer rows.Close()
+
+		parsed, err := collectImpact5mRows(rows)
+		if err != nil {
+			return err
+		}
+		out = parsed
+		return nil
+	})
+	if err != nil {
+		if isUndefinedFunctionErr(err) {
+			a.impact5mDisabledUntil.Store(time.Now().Add(5 * time.Minute).Unix())
+			if !a.impact5mFallbackLogged.Swap(true) {
+				slog.Info("cchp pulse_read.impact_5m_v1 unavailable; using 1m bucket impact fallback", "source_id", a.id)
+			}
+			return nil, nil
+		}
+		return nil, err
+	}
+	a.impact5mDisabledUntil.Store(0)
+	return out, nil
+}
+
+func collectImpact5mRows(rows supplyRowIterator) ([]domain.Impact5mRow, error) {
+	out := make([]domain.Impact5mRow, 0)
+	for rows.Next() {
+		var scope, fam, modelRef, provRef sql.NullString
+		var activeU, activeO, touchedU, unrescuedU, unrescuedO, largestF, totalF, faultReqs, rescuedReqs sql.NullInt64
+		if err := rows.Scan(
+			&scope, &fam, &modelRef, &provRef,
+			&activeU, &activeO,
+			&touchedU, &unrescuedU, &unrescuedO,
+			&largestF, &totalF,
+			&faultReqs, &rescuedReqs,
+		); err != nil {
+			return nil, fmt.Errorf("scan impact_5m_v1: %w", err)
+		}
+		out = append(out, domain.Impact5mRow{
+			Scope:               strings.TrimSpace(nullStringVal(scope)),
+			Family:              strings.TrimSpace(nullStringVal(fam)),
+			ModelRef:            strings.TrimSpace(nullStringVal(modelRef)),
+			ProviderRef:         strings.TrimSpace(nullStringVal(provRef)),
+			ActiveUsers:         activeU.Int64,
+			ActiveOrgs:          activeO.Int64,
+			TouchedUsers:        touchedU.Int64,
+			UnrescuedUsers:      unrescuedU.Int64,
+			UnrescuedOrgs:       unrescuedO.Int64,
+			LargestUserFailures: largestF.Int64,
+			TotalFailures:       totalF.Int64,
+			FaultRequests:       faultReqs.Int64,
+			RescuedRequests:     rescuedReqs.Int64,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // parsePublishedBalance strictly follows CCHP's published_balance contract:
 // only status=="ok" with explicit finite amount is trusted; unsupported/error/NULL stays unknown.
+// Recognizes rolling quota windows (e.g. MiniMax 5h quotaWindows[].exceeded or unit=="%" remaining 0)
+// so periodic quota exhaustion is never mislabeled as prepaid cash balance zero.
 func parsePublishedBalance(raw string, ks *domain.SupplyKeyState) {
 	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
 		ks.BalanceStatus = "unknown"
@@ -1247,6 +1334,69 @@ func parsePublishedBalance(raw string, ks *domain.SupplyKeyState) {
 			ks.BalanceUnit = unit
 		}
 	}
+	if qws, ok := payload["quotaWindows"].([]any); ok {
+		for _, item := range qws {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			exceeded, _ := m["exceeded"].(bool)
+			if !exceeded {
+				if up, ok := m["usedPercent"]; ok && up != nil {
+					if isPercentFull(fmt.Sprintf("%v", up)) {
+						exceeded = true
+					}
+				}
+			}
+			if exceeded {
+				ks.QuotaWindowExceeded = true
+				if win, _ := m["window"].(string); strings.TrimSpace(win) != "" {
+					ks.QuotaWindowLabel = strings.TrimSpace(win)
+				}
+				if rawReset, _ := m["resetsAt"].(string); strings.TrimSpace(rawReset) != "" {
+					if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawReset)); err == nil {
+						t := parsed.UTC()
+						ks.QuotaWindowResetsAt = &t
+					} else if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(rawReset)); err == nil {
+						t := parsed.UTC()
+						ks.QuotaWindowResetsAt = &t
+					}
+				}
+				break
+			}
+		}
+	}
+	if !ks.QuotaWindowExceeded && strings.TrimSpace(ks.BalanceUnit) == "%" && isZeroOrNegDecimalText(ks.BalanceAmount) {
+		ks.QuotaWindowExceeded = true
+	}
+}
+
+func isZeroOrNegDecimalText(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "-") {
+		return true
+	}
+	for _, r := range s {
+		if r >= '1' && r <= '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isPercentFull(raw string) bool {
+	s := strings.TrimSpace(strings.TrimSuffix(raw, "%"))
+	if s == "" {
+		return false
+	}
+	var v float64
+	if _, err := fmt.Sscanf(s, "%f", &v); err != nil {
+		return false
+	}
+	return v >= 100.0
 }
 
 func sanitizeIdentifier(s string) string {

@@ -115,7 +115,13 @@ func buildBusinessHealth(
 	attProvBuckets35m []domain.TrafficBucket,
 	activePhenomena []domain.Phenomenon,
 	now5mCut time.Time,
+	impact5m ...[]domain.Impact5mRow,
 ) businessHealthSummary {
+	var impactRows []domain.Impact5mRow
+	if len(impact5m) > 0 {
+		impactRows = impact5m[0]
+	}
+	impactIdx := domain.BuildImpact5mIndex(impactRows)
 	type modelAcc struct {
 		reqElig, reqSucc, reqFail, reqIntr, reqEmpty, reqRescued int64
 		reqUsers                                                 int64
@@ -267,7 +273,12 @@ func buildBusinessHealth(
 			elig, succ, fail = a.attElig, a.attSucc, a.attFail
 			users = a.attUsers
 		}
-		totAffectedUsers += users
+		if exactM, ok := impactIdx.ByModel[model]; ok {
+			users = exactM.UnrescuedUsers
+		}
+		if users > totAffectedUsers {
+			totAffectedUsers = users
+		}
 
 		succRatio := 0.0
 		if elig > 0 {
@@ -404,6 +415,10 @@ func buildBusinessHealth(
 		}
 	}
 	rpmPeak5m := round1(float64(peak1m))
+
+	if impactIdx.Platform != nil {
+		totAffectedUsers = impactIdx.Platform.TouchedUsers
+	}
 
 	return businessHealthSummary{
 		CacheHitRatio:         roundRatio4(calcCacheHitRatio(totCacheRead, totCacheWrite, totCacheTheo, totInput)),
@@ -758,6 +773,35 @@ func isSupplyCause(c domain.CauseClass) bool {
 	}
 }
 
+func effectiveUserImpact(p domain.Phenomenon) int64 {
+	if p.HasExactImpact {
+		return p.UserVisibleAffectedUsers
+	}
+	if p.EntityKind == "provider" && p.FailoverRescue && p.RescuedRatio >= 0.99 {
+		return 0
+	}
+	return p.AffectedUsers
+}
+
+func isRescuedSupplyOnly(p domain.Phenomenon) bool {
+	if p.EntityKind != "provider" {
+		return false
+	}
+	if p.HasExactImpact {
+		return p.UserVisibleAffectedUsers == 0 &&
+			(p.FailoverRescue || p.RescuedRatio >= 0.99 || p.FailedRequests == 0 || (p.ConfirmedFact && p.EligibleRequests == 0))
+	}
+	return (p.FailoverRescue && (p.RescuedRatio >= 0.95 || p.AffectedUsers == 0)) ||
+		(p.ConfirmedFact && p.EligibleRequests == 0 && p.FailedRequests == 0)
+}
+
+func classifyImpactTier(p domain.Phenomenon) string {
+	if isRescuedSupplyOnly(p) {
+		return "rescued"
+	}
+	return "penetrating"
+}
+
 func classifyPrevalence(p domain.Phenomenon) (level string, score float64, impactDomain string) {
 	switch p.Cause {
 	case domain.CauseLatencyDegradation:
@@ -773,31 +817,48 @@ func classifyPrevalence(p domain.Phenomenon) (level string, score float64, impac
 		impactDomain = "experience"
 	}
 
-	isProtectedFromIsolated := p.EntityKind == "family" ||
+	if isRescuedSupplyOnly(p) {
+		level = "rescued"
+		raw := math.Max(14.0, math.Min(42.0, p.SupplyRisk*0.42))
+		if p.ConfirmedFact {
+			raw = math.Min(44.0, raw+4.0)
+		}
+		return level, round1(raw), impactDomain
+	}
+
+	u := effectiveUserImpact(p)
+
+	// Structural supply faults remain visible as "localized" even at 1 user (they indicate real
+	// channel/pool breakage, not a user script bug), while never being inflated to "widespread".
+	isStructuralSupplyFault := p.EntityKind == "family" ||
 		p.Cause == domain.CausePoolExhausted ||
 		p.Cause == domain.CauseModelSupply ||
 		p.Cause == domain.CauseProxyEgress ||
 		p.Cause == domain.CauseFamilyOutage ||
 		p.Cause == domain.CauseFamilyPrecursor ||
 		p.ConfirmedFact ||
-		(isSupplyCause(p.Cause) && p.FailedRequests >= 10)
+		(isSupplyCause(p.Cause) && p.FailedRequests >= 10 && p.FailureRatio >= 0.30)
 
 	isIsolated := p.SingleUserLoop ||
 		p.Cause == domain.CauseCallerQuotaOrBilling ||
-		(!isProtectedFromIsolated && !p.FailoverRescue && p.AffectedUsers <= 1)
+		(!isStructuralSupplyFault && u <= 1)
 
 	switch {
 	case isIsolated:
 		level = "isolated"
-	case !p.FailoverRescue && (p.AffectedUsers >= 10 ||
-		p.Cause == domain.CauseModelSupply ||
-		p.Cause == domain.CauseProxyEgress ||
-		p.Cause == domain.CausePoolExhausted ||
-		p.Cause == domain.CauseFamilyOutage ||
-		(p.AffectedUsers >= 5 && p.FailureRatio >= 0.50)):
+	case (!p.FailoverRescue || p.HasExactImpact) && (u >= 10 ||
+		(u >= 5 && (p.FailureRatio >= 0.40 ||
+			p.Cause == domain.CauseModelSupply ||
+			p.Cause == domain.CauseProxyEgress ||
+			p.Cause == domain.CausePoolExhausted ||
+			p.Cause == domain.CauseFamilyOutage)) ||
+		(p.Cause == domain.CauseProxyEgress && p.AffectedOrgs >= 2)):
 		level = "widespread"
-	case (!p.FailoverRescue && (p.AffectedUsers >= 3 || (isSupplyCause(p.Cause) && p.FailedRequests >= 20 && p.FailureRatio >= 0.35))) ||
-		(p.FailoverRescue && p.FailedRequests >= 30 && p.FailureRatio >= 0.50):
+	case (u >= 3 && p.DominantUserShare < 0.80) ||
+		(u >= 2 && (p.Cause == domain.CausePoolExhausted ||
+			p.Cause == domain.CauseFamilyOutage ||
+			p.Cause == domain.CauseModelSupply ||
+			p.FailureRatio >= 0.50)):
 		level = "frequent"
 	default:
 		level = "localized"
@@ -805,15 +866,24 @@ func classifyPrevalence(p domain.Phenomenon) (level string, score float64, impac
 
 	base := p.HotScore
 	if p.FailoverRescue {
-		base = math.Max(p.HotScore, p.SupplyRisk*0.65)
+		base = math.Max(p.HotScore, p.SupplyRisk*0.60)
 	}
 	if p.Cause == domain.CauseFamilyOutage || p.Cause == domain.CausePoolExhausted {
-		base = math.Max(base, 78.0)
+		switch {
+		case u >= 5:
+			base = math.Max(base, 82.0)
+		case u >= 3:
+			base = math.Max(base, 72.0)
+		case u == 2:
+			base = math.Max(base, 60.0)
+		default:
+			base = math.Max(base, 46.0)
+		}
 	} else if p.Cause == domain.CauseFamilyPrecursor {
-		base = math.Max(base, 58.0)
+		base = math.Max(base, 54.0)
 	}
-	userBoost := math.Min(20.0, float64(p.AffectedUsers)*1.5)
-	raw := base*0.80 + userBoost
+	userBoost := math.Min(24.0, float64(u)*2.2)
+	raw := base*0.78 + userBoost
 	if isIsolated {
 		raw = math.Min(raw, 25.0)
 	}
@@ -828,8 +898,23 @@ func classifyPrevalence(p domain.Phenomenon) (level string, score float64, impac
 }
 
 func buildRankedIssues(active []domain.Phenomenon) []domain.Phenomenon {
+	type entityKey struct{ kind, ref, model, scope string }
+	byEntity := make(map[entityKey]domain.Phenomenon, len(active))
 	seen := make(map[string]bool, len(active))
-	ranked := make([]domain.Phenomenon, 0, len(active))
+
+	preferOver := func(cand, cur domain.Phenomenon) bool {
+		if cand.ConfirmedFact != cur.ConfirmedFact {
+			return cand.ConfirmedFact
+		}
+		if (cand.Lifecycle == domain.LifecycleDegraded) != (cur.Lifecycle == domain.LifecycleDegraded) {
+			return cand.Lifecycle == domain.LifecycleDegraded
+		}
+		if !cand.UpdatedAt.Equal(cur.UpdatedAt) {
+			return cand.UpdatedAt.After(cur.UpdatedAt)
+		}
+		return cand.PrevalenceScore > cur.PrevalenceScore
+	}
+
 	for _, p := range active {
 		if p.Lifecycle == domain.LifecycleResolved || seen[p.ID] {
 			continue
@@ -838,14 +923,36 @@ func buildRankedIssues(active []domain.Phenomenon) []domain.Phenomenon {
 		if p.PrevalenceLevel == "" {
 			p.PrevalenceLevel, p.PrevalenceScore, p.ImpactDomain = classifyPrevalence(p)
 		}
+		if p.ImpactTier == "" {
+			p.ImpactTier = classifyImpactTier(p)
+		}
+		ek := entityKey{
+			kind:  p.EntityKind,
+			ref:   p.EntityRef,
+			model: p.ModelRef,
+			scope: domain.PhenomenonEntityScope(p.EntityKind, p.Cause),
+		}
+		if cur, exists := byEntity[ek]; !exists || preferOver(p, cur) {
+			byEntity[ek] = p
+		}
+	}
+
+	ranked := make([]domain.Phenomenon, 0, len(byEntity))
+	for _, p := range byEntity {
 		ranked = append(ranked, p)
 	}
 	sort.Slice(ranked, func(i, j int) bool {
+		pi := ranked[i].ImpactTier != "rescued"
+		pj := ranked[j].ImpactTier != "rescued"
+		if pi != pj {
+			return pi
+		}
 		if ranked[i].PrevalenceScore != ranked[j].PrevalenceScore {
 			return ranked[i].PrevalenceScore > ranked[j].PrevalenceScore
 		}
-		if ranked[i].AffectedUsers != ranked[j].AffectedUsers {
-			return ranked[i].AffectedUsers > ranked[j].AffectedUsers
+		ui, uj := effectiveUserImpact(ranked[i]), effectiveUserImpact(ranked[j])
+		if ui != uj {
+			return ui > uj
 		}
 		if ranked[i].FailedRequests != ranked[j].FailedRequests {
 			return ranked[i].FailedRequests > ranked[j].FailedRequests

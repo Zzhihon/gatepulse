@@ -27,6 +27,7 @@ type EvalInput struct {
 	Silences       []domain.SilenceRule
 	ExistingActive map[string]domain.Phenomenon // fingerprint -> active phenomenon
 	RecentResolved map[string]domain.Phenomenon // fingerprint -> resolved within 30m
+	Impact5m       []domain.Impact5mRow         // optional exact 5m deduplicated user/org impact
 }
 
 // EvalOutput holds updated phenomena, timeline events, newly detected cliff candidates,
@@ -43,6 +44,13 @@ func Evaluate(in EvalInput) EvalOutput {
 	now := in.Now.UTC()
 	var out EvalOutput
 	seenFP := make(map[string]bool)
+	handledActiveIDs := make(map[string]bool)
+	impactIdx := domain.BuildImpact5mIndex(in.Impact5m)
+
+	// Index existing active phenomena by canonical entity slot so legacy multi-cause-family
+	// duplicates on the same entity (e.g. quota_supply + upstream_availability + degradation on
+	// the same provider x model) consolidate cleanly into a single live phenomenon.
+	activeBySlot := indexActiveByEntitySlot(in.ExistingActive)
 
 	// Index supply keys and provider names (including providers with 0 active keys)
 	keysByProvider := make(map[string][]domain.SupplyKeyState)
@@ -62,8 +70,9 @@ func Evaluate(in EvalInput) EvalOutput {
 	mpBase := make(map[mpKey]*aggBucket)
 	mpEarlyBase := make(map[mpKey]*aggBucket) // [t-35m, t-15m) resists self-contamination during 6-15m ongoing cliffs
 	earlyEndCut := now.Add(-15 * time.Minute)
-	modelPeers := make(map[string]map[string]*aggBucket) // model -> provider -> 5m agg
-	provModels := make(map[string]map[string]*aggBucket) // provider -> model -> 5m agg
+	modelPeers := make(map[string]map[string]*aggBucket)     // model -> provider -> 5m agg
+	modelPeersBase := make(map[string]map[string]*aggBucket) // model -> provider -> 30m agg (warm standby awareness)
+	provModels := make(map[string]map[string]*aggBucket)     // provider -> model -> 5m agg
 
 	for _, b := range in.AttemptProv1m {
 		k := mpKey{model: b.ModelRef, prov: b.ProviderRef}
@@ -79,6 +88,10 @@ func Evaluate(in EvalInput) EvalOutput {
 			addBucketStr(provModels[b.ProviderRef], b.ModelRef, b)
 		} else if !b.BucketAt.Before(baseStartCut) {
 			addBucket(mpBase, k, b)
+			if modelPeersBase[b.ModelRef] == nil {
+				modelPeersBase[b.ModelRef] = make(map[string]*aggBucket)
+			}
+			addBucketStr(modelPeersBase[b.ModelRef], b.ProviderRef, b)
 			if b.BucketAt.Before(earlyEndCut) {
 				addBucket(mpEarlyBase, k, b)
 			}
@@ -119,7 +132,7 @@ func Evaluate(in EvalInput) EvalOutput {
 
 	// --- Pass 0: Model-family health & supply elasticity (early warning + outage) ---
 	familyHealth, familyAgg5m := computeFamilyHealthFromAgg(
-		now, reqModel5m, reqModelBase, reqModelEarlyBase, modelPeers, keysByProvider, in.Metrics, nil,
+		now, reqModel5m, reqModelBase, reqModelEarlyBase, modelPeers, modelPeersBase, keysByProvider, in.Metrics, impactIdx, nil,
 	)
 	out.FamilyHealth = familyHealth
 	familyHealthByName := make(map[string]domain.FamilyHealthRow, len(familyHealth))
@@ -130,7 +143,11 @@ func Evaluate(in EvalInput) EvalOutput {
 		isFamilyOutage := (f.Eligible5m >= 15 && f.FailureRatio5m >= 0.20 && f.Failed5m >= 8) ||
 			f.Exhausted5m >= 5 ||
 			(f.Eligible5m >= 15 && f.ActiveProviders >= 2 && f.DegradedProviders >= 2 && f.ElasticityRatio <= 0.40 && (f.Failed5m >= 5 || f.Status == "outage"))
-		isFamilyPrecursor := !isFamilyOutage && f.Status == "precursor" && f.Eligible5m >= 15
+		// Zero-failure single-channel elasticity precursors stay on the top FamilyHealthStrip;
+		// only emit a family leaderboard phenomenon when real request-level failure, 20002,
+		// multi-channel degradation, or family-wide TTFT slope jump occurs.
+		hasFamilyLeaderboardSignal := familyHasLeaderboardPrecursorSignal(f)
+		isFamilyPrecursor := !isFamilyOutage && f.Status == "precursor" && f.Eligible5m >= 15 && hasFamilyLeaderboardSignal
 
 		if !isFamilyOutage && !isFamilyPrecursor {
 			continue
@@ -161,10 +178,12 @@ func Evaluate(in EvalInput) EvalOutput {
 		}
 
 		evItems := buildFamilyEvidence(f, isFamilyOutage)
-		p, evs := transitionPhenomenon(
-			in, seenFP, "family", f.Family, f.Family+" 全系", "", "", "", "",
+		p, superseded, evs := transitionPhenomenon(
+			in, seenFP, handledActiveIDs, activeBySlot, impactIdx, nil,
+			"family", f.Family, f.Family+" 全系", "", "", "", "",
 			cause, conf, score, &primaryFam, nil, evItems, nil, now,
 		)
+		out.Phenomena = append(out.Phenomena, superseded...)
 		if p != nil {
 			p.Family = f.Family
 			p.IsPrecursor = cause == domain.CauseFamilyPrecursor
@@ -206,10 +225,12 @@ func Evaluate(in EvalInput) EvalOutput {
 				{Code: "multi_provider_fault", Title: "多供应商同步故障", Detail: fmt.Sprintf("%d 个独立供应商同时高失败，覆盖该模型 %.0f%% 流量", failingProvs, 100*float64(failingElig)/float64(totalElig)), Passed: true, Points: 60},
 				{Code: "upstream_5xx_or_timeout", Title: "错误以 5xx/超时为主", Detail: fmt.Sprintf("占失败比例 %.0f%%", 100*float64(upstreamLike)/float64(totalFaults)), Passed: true, Points: 30},
 			}
-			p, evs := transitionPhenomenon(
-				in, seenFP, "model", model, model, model, "", "", "",
+			p, superseded, evs := transitionPhenomenon(
+				in, seenFP, handledActiveIDs, activeBySlot, impactIdx, nil,
+				"model", model, model, model, "", "", "",
 				domain.CauseModelSupply, domain.ConfidenceSuspected, 85, rm, nil, evItems, nil, now,
 			)
+			out.Phenomena = append(out.Phenomena, superseded...)
 			if p != nil {
 				out.Phenomena = append(out.Phenomena, *p)
 				out.Events = append(out.Events, evs...)
@@ -237,11 +258,15 @@ func Evaluate(in EvalInput) EvalOutput {
 		case rm.exhausted >= 5:
 			conf = domain.ConfidenceConfirmed
 			score = 95
+			uShow := rm.affectedUsers
+			if exM, ok := impactIdx.ByModel[model]; ok {
+				uShow = exM.UnrescuedUsers
+			}
 			evItems = []domain.EvidenceItem{
 				{
 					Code:   "gateway_pool_exhausted_20002",
 					Title:  "网关返回 20002 可用候选池耗尽",
-					Detail: fmt.Sprintf("近 5 分钟触发 %d 次候选池耗尽（总请求 %d 次，失败 %d 次，波及 %d 人）", rm.exhausted, rm.eligible, rm.failed, rm.affectedUsers),
+					Detail: fmt.Sprintf("近 5 分钟触发 %d 次候选池耗尽（总请求 %d 次，失败 %d 次，波及 %d 人）", rm.exhausted, rm.eligible, rm.failed, uShow),
 					Passed: true,
 					Points: 95,
 				},
@@ -264,10 +289,12 @@ func Evaluate(in EvalInput) EvalOutput {
 		}
 
 		poolExhaustedModels[model] = true
-		p, evs := transitionPhenomenon(
-			in, seenFP, "model", model, model, model, "", "", "",
+		p, superseded, evs := transitionPhenomenon(
+			in, seenFP, handledActiveIDs, activeBySlot, impactIdx, nil,
+			"model", model, model, model, "", "", "",
 			domain.CausePoolExhausted, conf, score, rm, rm, evItems, nil, now,
 		)
+		out.Phenomena = append(out.Phenomena, superseded...)
 		if p != nil {
 			out.Phenomena = append(out.Phenomena, *p)
 			out.Events = append(out.Events, evs...)
@@ -291,10 +318,12 @@ func Evaluate(in EvalInput) EvalOutput {
 			}
 		}
 		synth := &aggBucket{eligible: in.Metrics.ProxyAttempts, failed: int64(float64(in.Metrics.ProxyAttempts) * in.Metrics.ProxyFaultRatio), affectedUsers: 5, affectedOrgs: 2}
-		p, evs := transitionPhenomenon(
-			in, seenFP, "proxy", "egress-proxy", "出站代理链路", "", "", "", "",
+		p, superseded, evs := transitionPhenomenon(
+			in, seenFP, handledActiveIDs, activeBySlot, impactIdx, nil,
+			"proxy", "egress-proxy", "出站代理链路", "", "", "", "",
 			domain.CauseProxyEgress, conf, 85, synth, nil, evItems, nil, now,
 		)
+		out.Phenomena = append(out.Phenomena, superseded...)
 		if p != nil {
 			out.Phenomena = append(out.Phenomena, *p)
 			out.Events = append(out.Events, evs...)
@@ -343,11 +372,13 @@ func Evaluate(in EvalInput) EvalOutput {
 		}
 
 		reqAgg := reqModel5m[k.model]
-		// Use attempt-level stats for supply fault; cross-reference request-level UX for penetration
-		p, evs := transitionPhenomenon(
-			in, seenFP, "provider", k.prov, display, k.model, k.prov, firstKeyRef(provKeys), poolID,
+		// Use attempt-level stats for supply fault; cross-reference exact 5m impact for dual user attribution
+		p, superseded, evs := transitionPhenomenon(
+			in, seenFP, handledActiveIDs, activeBySlot, impactIdx, provKeys,
+			"provider", k.prov, display, k.model, k.prov, firstKeyRef(provKeys), poolID,
 			cause, conf, score, cur, reqAgg, evItems, errByMP[k], now,
 		)
+		out.Phenomena = append(out.Phenomena, superseded...)
 		if p != nil {
 			out.Phenomena = append(out.Phenomena, *p)
 			out.Events = append(out.Events, evs...)
@@ -397,10 +428,24 @@ func Evaluate(in EvalInput) EvalOutput {
 		if rm.supplyFaultCount()*2 >= rm.failed {
 			continue
 		}
+		affUsers := rm.affectedUsers
+		largestFail := rm.largestUserFail
 		domShare := rm.dominantUserShare()
-		if rm.affectedUsers == 1 || domShare >= 0.80 {
-			evDetail := fmt.Sprintf("受影响用户 %d 人，最大单用户占失败 %.0f%%（%d/%d 次）", rm.affectedUsers, domShare*100, rm.largestUserFail, rm.failed)
-			if rm.affectedUsers == 1 && rm.largestUserFail <= 0 {
+		if exM, ok := impactIdx.ByModel[model]; ok {
+			affUsers = exM.UnrescuedUsers
+			largestFail = exM.LargestUserFailures
+			if exM.TotalFailures > 0 && largestFail > 0 {
+				domShare = float64(largestFail) / float64(exM.TotalFailures)
+				if domShare > 1.0 {
+					domShare = 1.0
+				}
+			} else if affUsers == 1 && rm.failed > 0 {
+				domShare = 1.0
+			}
+		}
+		if affUsers == 1 || domShare >= 0.80 {
+			evDetail := fmt.Sprintf("受影响用户 %d 人，最大单用户占失败 %.0f%%（%d/%d 次）", affUsers, domShare*100, largestFail, rm.failed)
+			if affUsers == 1 && largestFail <= 0 {
 				evDetail = fmt.Sprintf("受影响用户 1 人，占全部失败 100%%（%d/%d 次）", rm.failed, rm.failed)
 			}
 			evItems := []domain.EvidenceItem{
@@ -413,10 +458,12 @@ func Evaluate(in EvalInput) EvalOutput {
 					Code: "local_caller_quota", Title: "调用方触发网关本地限额或余额拒绝", Detail: fmt.Sprintf("local_quota 拦截 %d 次（不归因于上游或公共状态）", rm.localCallerLim), Passed: true, Points: 90,
 				})
 			}
-			p, evs := transitionPhenomenon(
-				in, seenFP, "model", model, model, model, "", "", "",
+			p, superseded, evs := transitionPhenomenon(
+				in, seenFP, handledActiveIDs, activeBySlot, impactIdx, nil,
+				"model", model, model, model, "", "", "",
 				cause, domain.ConfidenceObserved, 70, rm, rm, evItems, nil, now,
 			)
+			out.Phenomena = append(out.Phenomena, superseded...)
 			if p != nil {
 				out.Phenomena = append(out.Phenomena, *p)
 				out.Events = append(out.Events, evs...)
@@ -424,30 +471,46 @@ func Evaluate(in EvalInput) EvalOutput {
 		}
 	}
 
-	// --- Pass 5: Resolve active phenomena that have stayed healthy or quiet-retire stale zombies ---
+	// --- Pass 5: Resolve active phenomena that have stayed healthy, refresh live metrics, or quiet-retire stale zombies ---
 	for fp, active := range in.ExistingActive {
-		if seenFP[fp] {
+		if seenFP[fp] || handledActiveIDs[active.ID] {
 			continue
 		}
 		// Check recovery hysteresis: traffic-verified healing OR confirmed supply recovery OR 15m quiet retirement.
 		hasSample := false
 		healthy := false
 		recoveryNote := ""
+		var livePrimary, liveReq *aggBucket
 		if active.EntityKind == "family" {
 			if fRow, ok := familyHealthByName[active.EntityRef]; ok {
 				if fRow.Status == "healthy" && fRow.Failed5m == 0 && fRow.Exhausted5m == 0 {
 					hasSample = true
 					healthy = true
 					recoveryNote = "0 失败且供给恢复健康"
+				} else if active.Cause == domain.CauseFamilyPrecursor && !familyHasLeaderboardPrecursorSignal(fRow) && fRow.Failed5m == 0 && fRow.Exhausted5m == 0 {
+					hasSample = true
+					healthy = true
+					recoveryNote = "0 失败且无家族级多通道/时延压力"
 				} else if fRow.Eligible5m >= 10 {
 					hasSample = true
 					healthy = fRow.FailureRatio5m <= 0.08 && fRow.Exhausted5m < 3 && fRow.ElasticityRatio >= 0.70
 					recoveryNote = "失败率 ≤ 8% 且供给弹性 ≥ 70%"
 				}
+				if fa := familyAgg5m[active.EntityRef]; fa != nil {
+					cp := *fa
+					cp.eligible = fRow.Eligible5m
+					cp.failed = fRow.Failed5m
+					cp.exhausted = fRow.Exhausted5m
+					cp.affectedUsers = fRow.AffectedUsers5m
+					cp.localCallerLim = 0
+					livePrimary = &cp
+				}
 			}
 		} else if active.EntityKind == "provider" && active.ModelRef != "" {
 			if cur := mpNow[mpKey{model: active.ModelRef, prov: active.ProviderRef}]; cur != nil && cur.eligible >= 10 {
 				hasSample = true
+				livePrimary = cur
+				liveReq = reqModel5m[active.ModelRef]
 				healthy = cur.failureRatio() <= 0.05
 				if active.Cause == domain.CauseLatencyDegradation {
 					healthy = healthy && estimateTTFTorLatencyP95(cur) < 25000
@@ -463,6 +526,8 @@ func Evaluate(in EvalInput) EvalOutput {
 		} else if active.ModelRef != "" {
 			if rm := reqModel5m[active.ModelRef]; rm != nil && rm.eligible >= 10 {
 				hasSample = true
+				livePrimary = rm
+				liveReq = rm
 				healthy = rm.failureRatio() <= 0.05 && rm.exhausted < 3
 			}
 		}
@@ -494,6 +559,9 @@ func Evaluate(in EvalInput) EvalOutput {
 		}
 		updated := active
 		updated.UpdatedAt = now
+		if livePrimary != nil {
+			refreshPhenomenonLiveMetrics(&updated, livePrimary, liveReq, impactIdx, keysByProvider[updated.ProviderRef])
+		}
 		if healthy {
 			updated.ConsecutiveHealthy++
 			updated.ConsecutiveAbnormal = 0
@@ -518,8 +586,12 @@ func Evaluate(in EvalInput) EvalOutput {
 					Summary:      fmt.Sprintf("连续 %d 个有效窗口恢复正常（%s），自动归档为已恢复", need, recoveryNote),
 				})
 			}
-			out.Phenomena = append(out.Phenomena, updated)
+		} else {
+			// Still in hysteresis band (e.g. 5%-15%): keep alive with freshly refreshed 5m metrics
+			// instead of leaving stale numbers frozen on the leaderboard.
+			updated.ConsecutiveHealthy = 0
 		}
+		out.Phenomena = append(out.Phenomena, updated)
 	}
 
 	return out
@@ -562,8 +634,28 @@ func classifyProviderFault(
 				ev = append(ev, domain.EvidenceItem{Code: "db_balance_paused", Title: "上游余额低于阈值，网关已暂停调度", Detail: fmt.Sprintf("密钥 %s 于 %s 触发 upstream_balance_paused_at（余额 %s %s）", k.KeyName, k.UpstreamBalancePausedAt.Format("15:04"), k.BalanceAmount, k.BalanceUnit), Passed: true, Points: 95})
 				return domain.CauseBalancePaused, domain.ConfidenceConfirmed, 95, ev, false
 			}
-			// Fresh (<=15m), finite, status=="ok" balance <= 0
-			if k.BalanceStatus == "ok" && !k.BalanceUnlimited && k.BalanceCheckedAt != nil && now.Sub(*k.BalanceCheckedAt) <= 15*time.Minute {
+			// Rolling/periodic quota window exhausted (e.g. MiniMax 5h quotaWindows[].exceeded or unit=="%" remaining 0)
+			if k.BalanceStatus == "ok" && !k.BalanceUnlimited && k.QuotaWindowExceeded &&
+				(k.BalanceCheckedAt == nil || now.Sub(*k.BalanceCheckedAt) <= 20*time.Minute) {
+				winLabel := strings.TrimSpace(k.QuotaWindowLabel)
+				if winLabel == "" {
+					winLabel = "周期"
+				}
+				resetHint := ""
+				if k.QuotaWindowResetsAt != nil {
+					resetHint = fmt.Sprintf("，预计 %s 重置", k.QuotaWindowResetsAt.In(time.FixedZone("CST", 8*3600)).Format("15:04"))
+				}
+				ev = append(ev, domain.EvidenceItem{
+					Code:   "db_quota_window_exceeded",
+					Title:  fmt.Sprintf("上游 %s 周期额度已用尽", winLabel),
+					Detail: fmt.Sprintf("密钥 %s 的 %s 周期额度已达 100%%%s", k.KeyName, winLabel, resetHint),
+					Passed: true,
+					Points: 98,
+				})
+				return domain.CauseQuotaConfirmed, domain.ConfidenceConfirmed, 98, ev, true
+			}
+			// Fresh (<=15m), finite, status=="ok" prepaid cash balance <= 0 (never match percentage quota)
+			if k.BalanceStatus == "ok" && !k.BalanceUnlimited && strings.TrimSpace(k.BalanceUnit) != "%" && k.BalanceCheckedAt != nil && now.Sub(*k.BalanceCheckedAt) <= 15*time.Minute {
 				if isZeroOrNegDecimal(k.BalanceAmount) {
 					ev = append(ev, domain.EvidenceItem{Code: "db_zero_balance", Title: "上游余额核实归零", Detail: fmt.Sprintf("密钥 %s 最新余额 %s %s（%s 核实）", k.KeyName, k.BalanceAmount, k.BalanceUnit, k.BalanceCheckedAt.Format("15:04")), Passed: true, Points: 95})
 					return domain.CauseBalanceZero, domain.ConfidenceConfirmed, 95, ev, false
@@ -761,9 +853,232 @@ func classifyProviderFault(
 	return "", "", 0, nil, false
 }
 
+type entitySlotKey struct {
+	kind, ref, model, scope string
+}
+
+func indexActiveByEntitySlot(existing map[string]domain.Phenomenon) map[entitySlotKey][]domain.Phenomenon {
+	bySlot := make(map[entitySlotKey][]domain.Phenomenon, len(existing))
+	for _, p := range existing {
+		slot := entitySlotKey{
+			kind:  p.EntityKind,
+			ref:   p.EntityRef,
+			model: p.ModelRef,
+			scope: domain.PhenomenonEntityScope(p.EntityKind, p.Cause),
+		}
+		bySlot[slot] = append(bySlot[slot], p)
+	}
+	for slot, list := range bySlot {
+		sort.Slice(list, func(i, j int) bool {
+			ci := domain.PhenomenonEntityFingerprint(list[i].SourceID, list[i].EntityKind, list[i].EntityRef, list[i].ModelRef, list[i].Cause)
+			cj := domain.PhenomenonEntityFingerprint(list[j].SourceID, list[j].EntityKind, list[j].EntityRef, list[j].ModelRef, list[j].Cause)
+			if (list[i].Fingerprint == ci) != (list[j].Fingerprint == cj) {
+				return list[i].Fingerprint == ci
+			}
+			if list[i].ConfirmedFact != list[j].ConfirmedFact {
+				return list[i].ConfirmedFact
+			}
+			if (list[i].Lifecycle == domain.LifecycleDegraded) != (list[j].Lifecycle == domain.LifecycleDegraded) {
+				return list[i].Lifecycle == domain.LifecycleDegraded
+			}
+			if !list[i].OpenedAt.Equal(list[j].OpenedAt) {
+				return list[i].OpenedAt.Before(list[j].OpenedAt)
+			}
+			return list[i].ID < list[j].ID
+		})
+		bySlot[slot] = list
+	}
+	return bySlot
+}
+
+type resolvedImpactMetrics struct {
+	eligible        int64
+	failed          int64
+	failureRatio    float64
+	attemptFaultReq int64
+	rescuedReqs     int64
+	rescuedRatio    float64
+	visibleUsers    int64
+	visibleOrgs     int64
+	attemptUsers    int64
+	activeUsers5m   int64
+	dominantShare   float64
+	hasExactImpact  bool
+	p95TTFT         int
+	rescuedHeavy    bool
+	quotaWinLabel   string
+	quotaResetsAt   *time.Time
+}
+
+func computeImpactMetrics(
+	entityKind, entityRef, modelRef, provRef string,
+	primary, reqUX *aggBucket,
+	impactIdx domain.Impact5mIndex,
+	provKeys []domain.SupplyKeyState,
+) resolvedImpactMetrics {
+	m := resolvedImpactMetrics{
+		eligible:        primary.eligible,
+		failed:          primary.failed,
+		failureRatio:    primary.failureRatio(),
+		attemptFaultReq: primary.attemptFaultReqs,
+		rescuedReqs:     primary.rescued,
+		visibleUsers:    primary.affectedUsers,
+		visibleOrgs:     primary.affectedOrgs,
+		attemptUsers:    primary.affectedUsers,
+		dominantShare:   primary.dominantUserShare(),
+		p95TTFT:         estimateTTFTorLatencyP95(primary),
+	}
+	if m.attemptFaultReq == 0 && entityKind == "provider" {
+		m.attemptFaultReq = m.failed
+	}
+	if reqUX != nil {
+		if reqP95 := domain.EstimatePercentileMs(reqUX.ttftHist, 0.95); reqP95 > 0 {
+			m.p95TTFT = reqP95
+		}
+		// Never borrow model-wide affected_users for a single provider (cross-provider leakage).
+		if entityKind != "provider" {
+			if m.visibleUsers == 0 {
+				m.visibleUsers = reqUX.affectedUsers
+				m.attemptUsers = reqUX.affectedUsers
+			}
+			if m.visibleOrgs == 0 {
+				m.visibleOrgs = reqUX.affectedOrgs
+			}
+		}
+	}
+
+	switch entityKind {
+	case "provider":
+		exactProv, hasProv := impactIdx.ByModelProvider[domain.ModelProviderKey{ModelRef: modelRef, ProviderRef: provRef}]
+		exactModel, hasModel := impactIdx.ByModel[modelRef]
+		if hasProv {
+			m.hasExactImpact = true
+			if exactProv.FaultRequests > 0 {
+				m.attemptFaultReq = exactProv.FaultRequests
+				m.rescuedReqs = exactProv.RescuedRequests
+			}
+			m.attemptUsers = exactProv.TouchedUsers
+			m.visibleUsers = exactProv.UnrescuedUsers
+			m.visibleOrgs = exactProv.UnrescuedOrgs
+			m.activeUsers5m = exactProv.ActiveUsers
+			if hasModel && exactModel.ActiveUsers > m.activeUsers5m {
+				m.activeUsers5m = exactModel.ActiveUsers
+			}
+			if exactProv.TotalFailures > 0 && exactProv.LargestUserFailures > 0 {
+				m.dominantShare = float64(exactProv.LargestUserFailures) / float64(exactProv.TotalFailures)
+				if m.dominantShare > 1.0 {
+					m.dominantShare = 1.0
+				}
+			} else if m.attemptUsers == 1 && m.failed > 0 {
+				m.dominantShare = 1.0
+			}
+		} else if hasModel && exactModel.ActiveUsers > 0 {
+			m.activeUsers5m = exactModel.ActiveUsers
+		}
+	case "model":
+		if exactModel, ok := impactIdx.ByModel[modelRef]; ok {
+			m.hasExactImpact = true
+			m.visibleUsers = exactModel.UnrescuedUsers
+			m.attemptUsers = exactModel.TouchedUsers
+			m.visibleOrgs = exactModel.UnrescuedOrgs
+			m.activeUsers5m = exactModel.ActiveUsers
+			if exactModel.TotalFailures > 0 && exactModel.LargestUserFailures > 0 {
+				m.dominantShare = float64(exactModel.LargestUserFailures) / float64(exactModel.TotalFailures)
+				if m.dominantShare > 1.0 {
+					m.dominantShare = 1.0
+				}
+			}
+		}
+	case "family":
+		if exactFam, ok := impactIdx.ByFamily[entityRef]; ok {
+			m.hasExactImpact = true
+			m.visibleUsers = exactFam.UnrescuedUsers
+			m.attemptUsers = exactFam.TouchedUsers
+			m.visibleOrgs = exactFam.UnrescuedOrgs
+			m.activeUsers5m = exactFam.ActiveUsers
+			if exactFam.TotalFailures > 0 && exactFam.LargestUserFailures > 0 {
+				m.dominantShare = float64(exactFam.LargestUserFailures) / float64(exactFam.TotalFailures)
+				if m.dominantShare > 1.0 {
+					m.dominantShare = 1.0
+				}
+			}
+		}
+	}
+
+	if m.attemptFaultReq > 0 {
+		m.rescuedRatio = float64(m.rescuedReqs) / float64(m.attemptFaultReq)
+		if m.rescuedRatio > 1.0 {
+			m.rescuedRatio = 1.0
+		}
+	}
+	// Even without impact_5m_v1, 100% failover-rescued requests on a provider mean 0 user-visible failures.
+	if entityKind == "provider" && !m.hasExactImpact && m.attemptFaultReq >= 1 && m.rescuedRatio >= 0.99 {
+		m.visibleUsers = 0
+		m.visibleOrgs = 0
+	}
+	if m.activeUsers5m > 0 && m.visibleUsers > m.activeUsers5m {
+		m.activeUsers5m = m.visibleUsers
+	}
+	if m.visibleUsers == 1 && m.failed > 0 {
+		m.dominantShare = 1.0
+	}
+
+	m.rescuedHeavy = entityKind == "provider" && ((m.attemptFaultReq >= 10 && m.rescuedRatio >= 0.80) ||
+		(m.attemptFaultReq >= 3 && m.rescuedRatio >= 0.85 && (!m.hasExactImpact || m.visibleUsers == 0)) ||
+		(m.attemptFaultReq >= 1 && m.rescuedRatio >= 0.99 && (!m.hasExactImpact || m.visibleUsers == 0)))
+
+	for _, k := range provKeys {
+		if k.Status != "" && k.Status != "active" {
+			continue
+		}
+		if k.QuotaWindowExceeded {
+			m.quotaWinLabel = k.QuotaWindowLabel
+			if m.quotaWinLabel == "" {
+				m.quotaWinLabel = "周期"
+			}
+			m.quotaResetsAt = k.QuotaWindowResetsAt
+			break
+		}
+	}
+	return m
+}
+
+func refreshPhenomenonLiveMetrics(
+	ph *domain.Phenomenon,
+	primary, reqUX *aggBucket,
+	impactIdx domain.Impact5mIndex,
+	provKeys []domain.SupplyKeyState,
+) {
+	if ph == nil || primary == nil {
+		return
+	}
+	im := computeImpactMetrics(ph.EntityKind, ph.EntityRef, ph.ModelRef, ph.ProviderRef, primary, reqUX, impactIdx, provKeys)
+	ph.EligibleRequests = im.eligible
+	ph.FailedRequests = im.failed
+	ph.FailureRatio = math.Round(im.failureRatio*1000) / 1000
+	ph.AffectedUsers = im.visibleUsers
+	ph.AffectedOrgs = im.visibleOrgs
+	ph.UserVisibleAffectedUsers = im.visibleUsers
+	ph.AttemptAffectedUsers = im.attemptUsers
+	ph.ActiveUsers5m = im.activeUsers5m
+	ph.HasExactImpact = im.hasExactImpact
+	ph.DominantUserShare = math.Round(im.dominantShare*1000) / 1000
+	ph.RescuedRatio = math.Round(im.rescuedRatio*1000) / 1000
+	ph.FailoverRescue = im.rescuedHeavy
+	ph.P95TTFTMs = im.p95TTFT
+	ph.QuotaWindowLabel = im.quotaWinLabel
+	ph.QuotaResetsAt = im.quotaResetsAt
+	ph.Headline = buildHeadline(*ph)
+	ph.Summary = buildSummary(*ph)
+}
+
 func transitionPhenomenon(
 	in EvalInput,
 	seenFP map[string]bool,
+	handledActiveIDs map[string]bool,
+	activeBySlot map[entitySlotKey][]domain.Phenomenon,
+	impactIdx domain.Impact5mIndex,
+	provKeys []domain.SupplyKeyState,
 	entityKind, entityRef, display, modelRef, provRef, keyRef, poolID string,
 	cause domain.CauseClass,
 	conf domain.Confidence,
@@ -773,41 +1088,21 @@ func transitionPhenomenon(
 	evItems []domain.EvidenceItem,
 	sigs []domain.ErrorSignature,
 	now time.Time,
-) (*domain.Phenomenon, []domain.PhenomenonEvent) {
-	fp := domain.PhenomenonFingerprint(in.SourceID, entityKind, entityRef, modelRef, cause.Family())
+) (*domain.Phenomenon, []domain.Phenomenon, []domain.PhenomenonEvent) {
+	fp := domain.PhenomenonEntityFingerprint(in.SourceID, entityKind, entityRef, modelRef, cause)
 	seenFP[fp] = true
 
-	// Compute user impact metrics
-	N := primary.eligible
-	F := primary.failed
-	U := primary.affectedUsers
-	O := primary.affectedOrgs
-	D := primary.dominantUserShare()
-	p := primary.failureRatio()
-	A := primary.attemptFaultReqs
-	R := primary.rescued
-	if A == 0 && entityKind == "provider" {
-		A = F
-	}
-	q := 0.0
-	if A > 0 {
-		q = float64(R) / float64(A)
-	}
-	p95TTFT := estimateTTFTorLatencyP95(primary)
-	if reqUX != nil {
-		if reqP95 := domain.EstimatePercentileMs(reqUX.ttftHist, 0.95); reqP95 > 0 {
-			p95TTFT = reqP95
-		}
-		if U == 0 {
-			U = reqUX.affectedUsers
-		}
-		if O == 0 {
-			O = reqUX.affectedOrgs
-		}
-	}
-	if U == 1 && F > 0 {
-		D = 1.0
-	}
+	im := computeImpactMetrics(entityKind, entityRef, modelRef, provRef, primary, reqUX, impactIdx, provKeys)
+	N := im.eligible
+	F := im.failed
+	U := im.visibleUsers
+	O := im.visibleOrgs
+	D := im.dominantShare
+	p := im.failureRatio
+	A := im.attemptFaultReq
+	q := im.rescuedRatio
+	p95TTFT := im.p95TTFT
+	rescuedHeavy := im.rescuedHeavy
 
 	confirmedSupply := conf == domain.ConfidenceConfirmed && (cause.Family() == "quota_supply" || cause == domain.CausePoolExhausted || cause == domain.CauseAuthFailure)
 	supplyDominated := (primary.failed > 0 && float64(primary.supplyFaultCount())/float64(primary.failed) >= 0.50) ||
@@ -820,43 +1115,115 @@ func transitionPhenomenon(
 	singleUser := cause == domain.CauseSingleUserLoop ||
 		cause == domain.CauseCallerQuotaOrBilling ||
 		(!supplyDominated && (U == 1 || D >= 0.80))
-	rescuedHeavy := A >= 10 && q >= 0.80
 
-	// Check existing active or recently resolved (30m reopen window)
+	// Check existing active (canonical fp first, then legacy same-entity slot) or recently resolved (30m reopen window)
 	var ph domain.Phenomenon
+	var superseded []domain.Phenomenon
 	var events []domain.PhenomenonEvent
 	isNew := false
+	var prevCause domain.CauseClass
 
-	if existing, ok := in.ExistingActive[fp]; ok {
+	slot := entitySlotKey{
+		kind:  entityKind,
+		ref:   entityRef,
+		model: modelRef,
+		scope: domain.PhenomenonEntityScope(entityKind, cause),
+	}
+
+	if existing, ok := in.ExistingActive[fp]; ok && !handledActiveIDs[existing.ID] {
 		ph = existing
+		prevCause = existing.Cause
+		handledActiveIDs[existing.ID] = true
 		ph.ConsecutiveAbnormal++
 		ph.ConsecutiveHealthy = 0
 		ph.ResolutionKind = ""
-	} else if recent, ok := in.RecentResolved[fp]; ok && recent.ResolvedAt != nil && now.Sub(*recent.ResolvedAt) <= 30*time.Minute {
-		ph = recent
-		ph.EpisodeID = fmt.Sprintf("ep_%s_%d", fp[:8], now.Unix())
-		ph.Lifecycle = domain.LifecycleEmerging
-		ph.ResolvedAt = nil
-		ph.ResolutionKind = ""
-		ph.ConsecutiveAbnormal = 1
-		ph.ConsecutiveHealthy = 0
+	} else if slotList := activeBySlot[slot]; len(slotList) > 0 {
+		for _, cand := range slotList {
+			if handledActiveIDs[cand.ID] {
+				continue
+			}
+			ph = cand
+			prevCause = cand.Cause
+			seenFP[cand.Fingerprint] = true
+			handledActiveIDs[cand.ID] = true
+			ph.Fingerprint = fp
+			ph.ConsecutiveAbnormal++
+			ph.ConsecutiveHealthy = 0
+			ph.ResolutionKind = ""
+			break
+		}
+	}
+
+	// Supersede any remaining legacy duplicate active phenomena on the exact same entity slot
+	for _, dup := range activeBySlot[slot] {
+		if handledActiveIDs[dup.ID] {
+			continue
+		}
+		seenFP[dup.Fingerprint] = true
+		handledActiveIDs[dup.ID] = true
+		resolvedDup := dup
+		resolvedDup.Lifecycle = domain.LifecycleResolved
+		resolvedDup.ResolutionKind = "superseded"
+		t := now
+		resolvedDup.ResolvedAt = &t
+		resolvedDup.UpdatedAt = now
+		superseded = append(superseded, resolvedDup)
 		events = append(events, domain.PhenomenonEvent{
-			ID: fmt.Sprintf("ev_%s_reopen_%d", ph.ID, now.Unix()), PhenomenonID: ph.ID, EpisodeID: ph.EpisodeID,
-			Timestamp: now, Kind: "reopened", Summary: "30 分钟内同类异常复发，沿用现象并开启新 Episode", Evidence: evItems,
+			ID:           fmt.Sprintf("ev_%s_sup_%d", resolvedDup.ID, now.Unix()),
+			PhenomenonID: resolvedDup.ID,
+			EpisodeID:    resolvedDup.EpisodeID,
+			Timestamp:    now,
+			Kind:         "resolved",
+			Summary:      "已合并至同实体主因现象 [superseded]",
 		})
-	} else {
-		isNew = true
-		ph = domain.Phenomenon{
-			ID:                  fmt.Sprintf("ph_%s_%d", fp[:8], now.Unix()),
-			Fingerprint:         fp,
-			EpisodeID:           fmt.Sprintf("ep_%s_%d", fp[:8], now.Unix()),
-			SourceID:            in.SourceID,
-			EntityKind:          entityKind,
-			EntityRef:           entityRef,
-			Lifecycle:           domain.LifecycleEmerging,
-			OpenedAt:            now,
-			ConsecutiveAbnormal: 1,
-			ExternalSignals:     []domain.ExternalSignal{},
+	}
+
+	if ph.ID == "" {
+		var recent domain.Phenomenon
+		var hasRecent bool
+		if r, ok := in.RecentResolved[fp]; ok && r.ResolvedAt != nil && now.Sub(*r.ResolvedAt) <= 30*time.Minute {
+			recent = r
+			hasRecent = true
+		} else {
+			for _, r := range in.RecentResolved {
+				if r.ResolvedAt == nil || now.Sub(*r.ResolvedAt) > 30*time.Minute || r.ResolutionKind == "superseded" {
+					continue
+				}
+				rSlot := entitySlotKey{kind: r.EntityKind, ref: r.EntityRef, model: r.ModelRef, scope: domain.PhenomenonEntityScope(r.EntityKind, r.Cause)}
+				if rSlot == slot {
+					recent = r
+					hasRecent = true
+					break
+				}
+			}
+		}
+		if hasRecent {
+			ph = recent
+			ph.Fingerprint = fp
+			ph.EpisodeID = fmt.Sprintf("ep_%s_%d", fp[:8], now.Unix())
+			ph.Lifecycle = domain.LifecycleEmerging
+			ph.ResolvedAt = nil
+			ph.ResolutionKind = ""
+			ph.ConsecutiveAbnormal = 1
+			ph.ConsecutiveHealthy = 0
+			events = append(events, domain.PhenomenonEvent{
+				ID: fmt.Sprintf("ev_%s_reopen_%d", ph.ID, now.Unix()), PhenomenonID: ph.ID, EpisodeID: ph.EpisodeID,
+				Timestamp: now, Kind: "reopened", Summary: "30 分钟内同类异常复发，沿用现象并开启新 Episode", Evidence: evItems,
+			})
+		} else {
+			isNew = true
+			ph = domain.Phenomenon{
+				ID:                  fmt.Sprintf("ph_%s_%d", fp[:8], now.Unix()),
+				Fingerprint:         fp,
+				EpisodeID:           fmt.Sprintf("ep_%s_%d", fp[:8], now.Unix()),
+				SourceID:            in.SourceID,
+				EntityKind:          entityKind,
+				EntityRef:           entityRef,
+				Lifecycle:           domain.LifecycleEmerging,
+				OpenedAt:            now,
+				ConsecutiveAbnormal: 1,
+				ExternalSignals:     []domain.ExternalSignal{},
+			}
 		}
 	}
 
@@ -864,7 +1231,7 @@ func transitionPhenomenon(
 	prevState := ph.Lifecycle
 	fastDegraded := N >= 30 && F >= 15 && p >= 0.60 && U >= 5 && D <= 0.50
 	normalDegraded := ph.ConsecutiveAbnormal >= 2 && N >= 30 && F >= 8 && p >= 0.20 && U >= 3
-	rescuedDegraded := A >= 10 && U >= 3 && q >= 0.80 && p >= 0.40
+	rescuedDegraded := A >= 10 && im.attemptUsers >= 3 && q >= 0.80 && p >= 0.40
 	severeSupplyDegraded := cause == domain.CausePoolExhausted ||
 		cause == domain.CauseFamilyOutage ||
 		cause == domain.CauseModelSupply ||
@@ -929,9 +1296,15 @@ func transitionPhenomenon(
 	ph.FailureRatio = math.Round(p*1000) / 1000
 	ph.AffectedUsers = U
 	ph.AffectedOrgs = O
+	ph.UserVisibleAffectedUsers = U
+	ph.AttemptAffectedUsers = im.attemptUsers
+	ph.ActiveUsers5m = im.activeUsers5m
+	ph.HasExactImpact = im.hasExactImpact
 	ph.DominantUserShare = math.Round(D*1000) / 1000
 	ph.RescuedRatio = math.Round(q*1000) / 1000
 	ph.P95TTFTMs = p95TTFT
+	ph.QuotaWindowLabel = im.quotaWinLabel
+	ph.QuotaResetsAt = im.quotaResetsAt
 	ph.Evidence = evItems
 	ph.ErrorSignatures = sigs
 	ph.UpdatedAt = now
@@ -944,18 +1317,35 @@ func transitionPhenomenon(
 			ID: fmt.Sprintf("ev_%s_open_%d", ph.ID, now.Unix()), PhenomenonID: ph.ID, EpisodeID: ph.EpisodeID,
 			Timestamp: now, Kind: "opened", Summary: ph.Headline, Evidence: evItems,
 		})
-	} else if prevState != ph.Lifecycle && ph.Lifecycle == domain.LifecycleDegraded {
-		events = append(events, domain.PhenomenonEvent{
-			ID: fmt.Sprintf("ev_%s_deg_%d", ph.ID, now.Unix()), PhenomenonID: ph.ID, EpisodeID: ph.EpisodeID,
-			Timestamp: now, Kind: "escalated", Summary: "异常持续满足受损门槛，升级为 degraded", Evidence: evItems,
-		})
+	} else {
+		if prevCause != "" && prevCause != cause {
+			events = append(events, domain.PhenomenonEvent{
+				ID: fmt.Sprintf("ev_%s_cause_%d", ph.ID, now.Unix()), PhenomenonID: ph.ID, EpisodeID: ph.EpisodeID,
+				Timestamp: now, Kind: "cause_updated",
+				Summary:  fmt.Sprintf("主因更新：%s → %s", prevCause.LabelZH(), cause.LabelZH()),
+				Evidence: evItems,
+			})
+		}
+		if prevState != ph.Lifecycle && ph.Lifecycle == domain.LifecycleDegraded {
+			events = append(events, domain.PhenomenonEvent{
+				ID: fmt.Sprintf("ev_%s_deg_%d", ph.ID, now.Unix()), PhenomenonID: ph.ID, EpisodeID: ph.EpisodeID,
+				Timestamp: now, Kind: "escalated", Summary: "异常持续满足受损门槛，升级为 degraded", Evidence: evItems,
+			})
+		}
 	}
 
-	return &ph, events
+	return &ph, superseded, events
 }
 
 func buildHeadline(p domain.Phenomenon) string {
 	causeLabel := p.Cause.LabelZH()
+	if p.Cause == domain.CauseQuotaConfirmed && p.QuotaWindowLabel != "" {
+		resetHint := ""
+		if p.QuotaResetsAt != nil {
+			resetHint = fmt.Sprintf("，%s 重置", p.QuotaResetsAt.In(time.FixedZone("CST", 8*3600)).Format("15:04"))
+		}
+		causeLabel = fmt.Sprintf("确认：%s 周期额度已用尽%s", p.QuotaWindowLabel, resetHint)
+	}
 	switch {
 	case p.Cause == domain.CauseFamilyPrecursor:
 		if p.P95TTFTMs > 0 {
@@ -990,6 +1380,9 @@ func buildHeadline(p domain.Phenomenon) string {
 		}
 		return fmt.Sprintf("[单用户高频] %s · %s（仅 %d 人，占比 %.0f%%）", p.EntityDisplay, causeLabel, p.AffectedUsers, share*100)
 	case p.FailoverRescue:
+		if p.UserVisibleAffectedUsers == 0 && p.AttemptAffectedUsers > 0 {
+			return fmt.Sprintf("[已容灾 %.0f%%] %s · %s（用户侧 0 报错，兜底 %d 人）", p.RescuedRatio*100, p.EntityDisplay, causeLabel, p.AttemptAffectedUsers)
+		}
 		return fmt.Sprintf("[已救回 %.0f%%] %s · %s（用户基本无感，供给侧持续受损）", p.RescuedRatio*100, p.EntityDisplay, causeLabel)
 	default:
 		if p.AffectedUsers <= 0 {
@@ -1015,6 +1408,14 @@ func buildSummary(p domain.Phenomenon) string {
 			extra = " 触发依据：" + strings.Join(parts, "；") + "。"
 		}
 	}
+	if p.EntityKind == "provider" && p.FailoverRescue && p.UserVisibleAffectedUsers == 0 {
+		if p.AttemptAffectedUsers > 0 {
+			return fmt.Sprintf("近 5 分钟上游尝试 %d 次，失败 %d 次（%.1f%%），已由容灾自动救回（用户侧 0 报错，兜底 %d 人）；判定：%s（置信度：%s，证据分 %d/100）。%s",
+				p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AttemptAffectedUsers, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore, extra)
+		}
+		return fmt.Sprintf("近 5 分钟上游尝试 %d 次，失败 %d 次（%.1f%%），已由容灾自动救回（用户侧 0 报错）；判定：%s（置信度：%s，证据分 %d/100）。%s",
+			p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore, extra)
+	}
 	if p.AffectedUsers <= 0 && p.AffectedOrgs <= 0 {
 		return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），暂未归属到具体用户；判定：%s（置信度：%s，证据分 %d/100）。%s",
 			p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore, extra)
@@ -1023,8 +1424,15 @@ func buildSummary(p domain.Phenomenon) string {
 		return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），波及 %d 个组织（暂未归属到具体用户）；判定：%s（置信度：%s，证据分 %d/100）。%s",
 			p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AffectedOrgs, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore, extra)
 	}
-	return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），波及 %d 个独立用户 / %d 个组织；判定：%s（置信度：%s，证据分 %d/100）。%s",
-		p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, p.AffectedUsers, p.AffectedOrgs, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore, extra)
+	userScope := fmt.Sprintf("%d 个独立用户", p.AffectedUsers)
+	if p.ActiveUsers5m > 0 {
+		userScope = fmt.Sprintf("%d/%d 个活跃用户", p.AffectedUsers, p.ActiveUsers5m)
+	}
+	if p.EntityKind == "provider" && p.AttemptAffectedUsers > p.AffectedUsers {
+		userScope += fmt.Sprintf("（另容灾兜底 %d 人）", p.AttemptAffectedUsers-p.AffectedUsers)
+	}
+	return fmt.Sprintf("近 5 分钟有效请求 %d 次，失败 %d 次（%.1f%%），波及 %s / %d 个组织；判定：%s（置信度：%s，证据分 %d/100）。%s",
+		p.EligibleRequests, p.FailedRequests, p.FailureRatio*100, userScope, p.AffectedOrgs, p.Cause.LabelZH(), p.Confidence.LabelZH(), p.CauseScore, extra)
 }
 
 // buildSanitizedPublicDraft generates a ready-to-copy user announcement with ZERO provider/key/balance/user-count leaks.
@@ -1205,15 +1613,27 @@ func mergeHist(dst, src []int64) []int64 {
 	return dst
 }
 
+func isKeyUnavailable(k domain.SupplyKeyState, now time.Time) bool {
+	if k.ActiveSuppressionReason != "" || k.UpstreamBalancePausedAt != nil {
+		return true
+	}
+	if k.BalanceStatus == "ok" && !k.BalanceUnlimited {
+		if k.QuotaWindowExceeded && (k.BalanceCheckedAt == nil || now.Sub(*k.BalanceCheckedAt) <= 20*time.Minute) {
+			return true
+		}
+		if strings.TrimSpace(k.BalanceUnit) != "%" && k.BalanceCheckedAt != nil && now.Sub(*k.BalanceCheckedAt) <= 15*time.Minute && isZeroOrNegDecimal(k.BalanceAmount) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasActiveSupplyCondition(keys []domain.SupplyKeyState, now time.Time) bool {
 	for _, k := range keys {
 		if k.Status != "" && k.Status != "active" {
 			continue
 		}
-		if k.ActiveSuppressionReason != "" || k.UpstreamBalancePausedAt != nil {
-			return true
-		}
-		if k.BalanceStatus == "ok" && !k.BalanceUnlimited && k.BalanceCheckedAt != nil && now.Sub(*k.BalanceCheckedAt) <= 15*time.Minute && isZeroOrNegDecimal(k.BalanceAmount) {
+		if isKeyUnavailable(k, now) {
 			return true
 		}
 	}
@@ -1221,8 +1641,8 @@ func hasActiveSupplyCondition(keys []domain.SupplyKeyState, now time.Time) bool 
 }
 
 // allActiveKeysUnavailable returns true only when a provider has active keys and EVERY active key is
-// suppressed, balance-paused, or confirmed zero-balance. Prevents a single paused backup key from
-// falsely marking an otherwise healthy multi-key provider as degraded.
+// suppressed, balance-paused, quota-window-exceeded, or confirmed zero-balance. Prevents a single
+// paused backup key from falsely marking an otherwise healthy multi-key provider as degraded.
 func allActiveKeysUnavailable(keys []domain.SupplyKeyState, now time.Time) bool {
 	activeCount := 0
 	unavailCount := 0
@@ -1231,10 +1651,7 @@ func allActiveKeysUnavailable(keys []domain.SupplyKeyState, now time.Time) bool 
 			continue
 		}
 		activeCount++
-		unavail := k.ActiveSuppressionReason != "" ||
-			k.UpstreamBalancePausedAt != nil ||
-			(k.BalanceStatus == "ok" && !k.BalanceUnlimited && k.BalanceCheckedAt != nil && now.Sub(*k.BalanceCheckedAt) <= 15*time.Minute && isZeroOrNegDecimal(k.BalanceAmount))
-		if unavail {
+		if isKeyUnavailable(k, now) {
 			unavailCount++
 		}
 	}
@@ -1326,6 +1743,13 @@ func estimateTTFTorLatencyP50(a *aggBucket) int {
 	return domain.EstimatePercentileMs(a.latencyHist, 0.50)
 }
 
+func familyHasLeaderboardPrecursorSignal(f domain.FamilyHealthRow) bool {
+	return (f.Failed5m >= 5 && f.FailureRatio5m >= 0.12) ||
+		f.Exhausted5m >= 3 ||
+		f.DegradedProviders >= 2 ||
+		(f.Eligible5m >= 20 && f.P95TTFTMs >= 25000 && f.BaselineP95TTFTMs > 0 && f.TTFTSlopeRatio >= 2.5)
+}
+
 // ComputeFamilyHealth computes sorted model-family supply elasticity, TTFT slope, and early-warning posture
 // from raw 1m request_model + attempt_model_provider buckets, supply snapshot, and VictoriaMetrics fast signals.
 // Exported so httpapi/server.go and detector.Evaluate share one deterministic calculation.
@@ -1336,6 +1760,7 @@ func ComputeFamilyHealth(
 	supply *domain.SupplySnapshot,
 	metrics domain.MetricEvidence,
 	activePhenomena []domain.Phenomenon,
+	impact5m ...[]domain.Impact5mRow,
 ) []domain.FamilyHealthRow {
 	anchor := now.UTC().Truncate(time.Minute)
 	cut5m := anchor.Add(-5 * time.Minute)
@@ -1364,16 +1789,27 @@ func ComputeFamilyHealth(
 	}
 
 	modelPeers := make(map[string]map[string]*aggBucket)
+	modelPeersBase := make(map[string]map[string]*aggBucket)
 	for _, b := range attemptProv1m {
 		if !b.BucketAt.Before(cut5m) {
 			if modelPeers[b.ModelRef] == nil {
 				modelPeers[b.ModelRef] = make(map[string]*aggBucket)
 			}
 			addBucketStr(modelPeers[b.ModelRef], b.ProviderRef, b)
+		} else if !b.BucketAt.Before(baseStart) {
+			if modelPeersBase[b.ModelRef] == nil {
+				modelPeersBase[b.ModelRef] = make(map[string]*aggBucket)
+			}
+			addBucketStr(modelPeersBase[b.ModelRef], b.ProviderRef, b)
 		}
 	}
 
-	rows, _ := computeFamilyHealthFromAgg(anchor, reqModel5m, reqModelBase, reqModelEarlyBase, modelPeers, keysByProvider, metrics, activePhenomena)
+	var impactRows []domain.Impact5mRow
+	if len(impact5m) > 0 {
+		impactRows = impact5m[0]
+	}
+	impactIdx := domain.BuildImpact5mIndex(impactRows)
+	rows, _ := computeFamilyHealthFromAgg(anchor, reqModel5m, reqModelBase, reqModelEarlyBase, modelPeers, modelPeersBase, keysByProvider, metrics, impactIdx, activePhenomena)
 	return rows
 }
 
@@ -1383,28 +1819,32 @@ func computeFamilyHealthFromAgg(
 	reqModelBase map[string]*aggBucket,
 	reqModelEarlyBase map[string]*aggBucket,
 	modelPeers map[string]map[string]*aggBucket,
+	modelPeersBase map[string]map[string]*aggBucket,
 	keysByProvider map[string][]domain.SupplyKeyState,
 	metrics domain.MetricEvidence,
+	impactIdx domain.Impact5mIndex,
 	activePhenomena []domain.Phenomenon,
 ) ([]domain.FamilyHealthRow, map[string]*aggBucket) {
 	type famAcc struct {
-		models     map[string]struct{}
-		req5m      *aggBucket
-		reqBase    *aggBucket
-		reqEarly   *aggBucket
-		affectedU  int64
-		providers  map[string]*aggBucket
+		models        map[string]struct{}
+		req5m         *aggBucket
+		reqBase       *aggBucket
+		reqEarly      *aggBucket
+		affectedU     int64
+		providers     map[string]*aggBucket
+		providersBase map[string]*aggBucket
 	}
 	byFam := make(map[string]*famAcc)
 	getFam := func(fam string) *famAcc {
 		a := byFam[fam]
 		if a == nil {
 			a = &famAcc{
-				models:    make(map[string]struct{}),
-				req5m:     &aggBucket{supplierCost: domain.ZeroUnits},
-				reqBase:   &aggBucket{supplierCost: domain.ZeroUnits},
-				reqEarly:  &aggBucket{supplierCost: domain.ZeroUnits},
-				providers: make(map[string]*aggBucket),
+				models:        make(map[string]struct{}),
+				req5m:         &aggBucket{supplierCost: domain.ZeroUnits},
+				reqBase:       &aggBucket{supplierCost: domain.ZeroUnits},
+				reqEarly:      &aggBucket{supplierCost: domain.ZeroUnits},
+				providers:     make(map[string]*aggBucket),
+				providersBase: make(map[string]*aggBucket),
 			}
 			byFam[fam] = a
 		}
@@ -1419,8 +1859,10 @@ func computeFamilyHealthFromAgg(
 		fa := getFam(fam)
 		fa.models[model] = struct{}{}
 		mergeAggInto(fa.req5m, rm)
-		if rm.nonCallerFailed() > 0 {
-			fa.affectedU += rm.affectedUsers
+		// Fallback without exact impact_5m_v1: take max across failing models instead of summing
+		// so the same user hitting two models in one family is never double-counted.
+		if rm.nonCallerFailed() > 0 && rm.affectedUsers > fa.affectedU {
+			fa.affectedU = rm.affectedUsers
 		}
 	}
 	for model, base := range reqModelBase {
@@ -1460,6 +1902,27 @@ func computeFamilyHealthFromAgg(
 			mergeAggInto(dst, pAgg)
 		}
 	}
+	for model, peers := range modelPeersBase {
+		fam := domain.ModelFamily(model)
+		if fam == "" {
+			continue
+		}
+		fa, ok := byFam[fam]
+		if !ok {
+			continue
+		}
+		for provRef, pAgg := range peers {
+			if provRef == "" || pAgg.eligible <= 0 {
+				continue
+			}
+			dst := fa.providersBase[provRef]
+			if dst == nil {
+				dst = &aggBucket{supplierCost: domain.ZeroUnits}
+				fa.providersBase[provRef] = dst
+			}
+			mergeAggInto(dst, pAgg)
+		}
+	}
 
 	activeFamPh := make(map[string]string)
 	for _, p := range activePhenomena {
@@ -1487,6 +1950,11 @@ func computeFamilyHealthFromAgg(
 		failRatio := 0.0
 		if elig > 0 {
 			failRatio = math.Round((float64(failed)/float64(elig))*10000) / 10000
+		}
+
+		affectedUsers := fa.affectedU
+		if exactFam, ok := impactIdx.ByFamily[fam]; ok {
+			affectedUsers = exactFam.UnrescuedUsers
 		}
 
 		p50TTFT := estimateTTFTorLatencyP50(fa.req5m)
@@ -1524,6 +1992,16 @@ func computeFamilyHealthFromAgg(
 				healthyProv++
 			}
 		}
+		warmStandbyHealthy := 0
+		for provRef, baseAgg := range fa.providersBase {
+			if _, in5m := fa.providers[provRef]; in5m {
+				continue
+			}
+			if baseAgg.eligible >= 5 && baseAgg.failureRatio() <= 0.10 && !allActiveKeysUnavailable(keysByProvider[provRef], now) {
+				warmStandbyHealthy++
+			}
+		}
+		totalHealthyRedundancy := healthyProv + warmStandbyHealthy
 		elasticity := 1.0
 		if activeProv > 0 {
 			elasticity = math.Round((float64(healthyProv)/float64(activeProv))*10000) / 10000
@@ -1534,7 +2012,11 @@ func computeFamilyHealthFromAgg(
 		outageExh := exhausted >= 5
 		outageElast := elig >= 15 && activeProv >= 2 && degradedProv >= 2 && elasticity <= 0.40 && (failed >= 5 || degradedProvFailed >= 6)
 
-		preElast := elig >= 15 && activeProv >= 2 && degradedProv >= 1 && elasticity <= 0.60 && (failed >= 3 || degradedProvFailed >= 5 || cooldown3m >= 6)
+		// Single degraded provider only triggers family elasticity warning when <= 1 healthy provider remains
+		// (true single-point-of-failure risk) OR >= 2 providers degrade simultaneously.
+		preElast := elig >= 15 && activeProv >= 2 &&
+			((degradedProv >= 2 && elasticity <= 0.60 && (failed >= 3 || degradedProvFailed >= 5 || cooldown3m >= 6)) ||
+				(degradedProv >= 1 && totalHealthyRedundancy <= 1 && elasticity <= 0.60 && (failed >= 3 || degradedProvFailed >= 5 || cooldown3m >= 6)))
 		preTTFT := elig >= 20 && p95TTFT >= 25000 && baseP95 > 0 && ttftSlope >= 2.5
 		preFail := elig >= 15 && failRatio >= 0.12 && failed >= 5
 		preCool := elig >= 15 && cooldown3m >= 6 && activeProv >= 2 && (failed >= 2 || degradedProvFailed >= 3)
@@ -1588,7 +2070,7 @@ func computeFamilyHealthFromAgg(
 			Failed5m:              failed,
 			Exhausted5m:           exhausted,
 			FailureRatio5m:        failRatio,
-			AffectedUsers5m:       fa.affectedU,
+			AffectedUsers5m:       affectedUsers,
 			P50TTFTMs:             p50TTFT,
 			P95TTFTMs:             p95TTFT,
 			BaselineP95TTFTMs:     baseP95,

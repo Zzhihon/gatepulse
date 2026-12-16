@@ -225,18 +225,26 @@ func TestOverviewEarlyWarningRecentShocksAndFamilyKline(t *testing.T) {
 		t.Fatalf("unexpected early_warning status: %+v", ov.EarlyWarning)
 	}
 
-	// Verify 1-user supply fault with 15 failures is NOT classified as "isolated"
-	for _, ri := range ov.RankedIssues {
-		if ri.ID == "ph_active_supply_1u" && ri.PrevalenceLevel == "isolated" {
-			t.Fatalf("supply fault with 15 failures must NEVER be classified as isolated: %+v", ri)
-		}
+	// Verify 1-user structural supply fault with high failure is "localized" (NOT "isolated", NOT "widespread")
+	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{
+		EntityKind: "provider", Cause: domain.CauseAuthFailure,
+		AffectedUsers: 1, FailedRequests: 15, FailureRatio: 0.75,
+	}); lvl != "localized" {
+		t.Fatalf("1-user structural supply fault with 15 failures (75%%) must be localized, got %q", lvl)
 	}
-	// Directly verify classifyPrevalence on CausePoolExhausted, CauseFamilyOutage, CauseFamilyPrecursor
-	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{EntityKind: "family", Cause: domain.CauseFamilyOutage, AffectedUsers: 1}); lvl != "widespread" {
-		t.Fatalf("expected CauseFamilyOutage -> widespread, got %q", lvl)
+	// Verify 1-user CausePoolExhausted (e.g. gpt-6.1-terra 20002) is "localized", NEVER inflated to "widespread",
+	// whereas multi-user (>=5) CausePoolExhausted / CauseFamilyOutage IS "widespread".
+	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{EntityKind: "family", Cause: domain.CauseFamilyOutage, AffectedUsers: 1, FailedRequests: 20, FailureRatio: 0.80}); lvl != "localized" {
+		t.Fatalf("expected 1-user CauseFamilyOutage -> localized, got %q", lvl)
 	}
-	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{EntityKind: "model", Cause: domain.CausePoolExhausted, AffectedUsers: 1}); lvl != "widespread" {
-		t.Fatalf("expected CausePoolExhausted -> widespread, got %q", lvl)
+	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{EntityKind: "family", Cause: domain.CauseFamilyOutage, AffectedUsers: 5, FailedRequests: 20, FailureRatio: 0.80}); lvl != "widespread" {
+		t.Fatalf("expected 5-user CauseFamilyOutage -> widespread, got %q", lvl)
+	}
+	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{EntityKind: "model", Cause: domain.CausePoolExhausted, AffectedUsers: 1, FailedRequests: 148, FailureRatio: 1.0}); lvl != "localized" {
+		t.Fatalf("expected 1-user CausePoolExhausted -> localized (never widespread), got %q", lvl)
+	}
+	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{EntityKind: "model", Cause: domain.CausePoolExhausted, AffectedUsers: 5, FailedRequests: 40, FailureRatio: 0.80}); lvl != "widespread" {
+		t.Fatalf("expected 5-user CausePoolExhausted -> widespread, got %q", lvl)
 	}
 	if lvl, _, _ := classifyPrevalence(domain.Phenomenon{EntityKind: "family", Cause: domain.CauseFamilyPrecursor, AffectedUsers: 1}); lvl == "isolated" {
 		t.Fatalf("CauseFamilyPrecursor must never be isolated, got %q", lvl)
@@ -366,5 +374,90 @@ func TestBuildBusinessHealthRPMBoundaryNormalization(t *testing.T) {
 	}
 	if len(bh.ModelHealthGrid) != 1 || bh.ModelHealthGrid[0].RPM != 100.0 {
 		t.Fatalf("expected model rpm=100.0, got %+v", bh.ModelHealthGrid)
+	}
+}
+
+func TestOrthogonalPrevalenceImpactTierAndReadTimeDedup(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Minute)
+	active := []domain.Phenomenon{
+		// 1. 1-user gpt-6.1-terra 20002 -> localized (penetrating), NEVER widespread
+		{
+			ID: "ph_terra_1u", EntityKind: "model", EntityRef: "gpt-6.1-terra", ModelRef: "gpt-6.1-terra",
+			Lifecycle: domain.LifecycleDegraded, Cause: domain.CausePoolExhausted, Confidence: domain.ConfidenceConfirmed,
+			ConfirmedFact: true, HotScore: 52, EligibleRequests: 148, FailedRequests: 148, FailureRatio: 1.0,
+			AffectedUsers: 1, UserVisibleAffectedUsers: 1, ActiveUsers5m: 1, HasExactImpact: true,
+			UpdatedAt: now,
+		},
+		// 2. 6-user real outage -> widespread (penetrating), must outrank 1-user 20002
+		{
+			ID: "ph_multi_6u", EntityKind: "provider", EntityRef: "prov-a", ModelRef: "gpt-6.3-astra", ProviderRef: "prov-a",
+			Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseProviderOutage, Confidence: domain.ConfidenceSuspected,
+			HotScore: 80, EligibleRequests: 100, FailedRequests: 60, FailureRatio: 0.60,
+			AffectedUsers: 6, UserVisibleAffectedUsers: 6, ActiveUsers5m: 12, HasExactImpact: true,
+			UpdatedAt: now,
+		},
+		// 3. 3-user incident dominated 95% by 1 user -> localized (NOT frequent)
+		{
+			ID: "ph_dom_user", EntityKind: "provider", EntityRef: "prov-dom", ModelRef: "gemini-4-neon", ProviderRef: "prov-dom",
+			Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseProviderOutage, Confidence: domain.ConfidenceSuspected,
+			HotScore: 45, EligibleRequests: 100, FailedRequests: 40, FailureRatio: 0.40,
+			AffectedUsers: 3, UserVisibleAffectedUsers: 3, DominantUserShare: 0.95, HasExactImpact: true,
+			UpdatedAt: now,
+		},
+		// 4 & 5. Two legacy duplicate active phenomena on same (deepseek, Minimax), 100% failover rescued
+		{
+			ID: "ph_mm_dup_old", EntityKind: "provider", EntityRef: "prov-minimax", ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "prov-minimax",
+			Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseProviderOutage, Confidence: domain.ConfidenceSuspected,
+			HotScore: 30, SupplyRisk: 85, FailoverRescue: true, RescuedRatio: 1.0,
+			EligibleRequests: 16, FailedRequests: 16, FailureRatio: 1.0,
+			AffectedUsers: 0, UserVisibleAffectedUsers: 0, AttemptAffectedUsers: 1, HasExactImpact: true,
+			UpdatedAt: now.Add(-3 * time.Hour),
+		},
+		{
+			ID: "ph_mm_primary", EntityKind: "provider", EntityRef: "prov-minimax", ModelRef: "deepseek-v4.1-flash-1214", ProviderRef: "prov-minimax",
+			Lifecycle: domain.LifecycleDegraded, Cause: domain.CauseQuotaConfirmed, Confidence: domain.ConfidenceConfirmed,
+			ConfirmedFact: true, HotScore: 35, SupplyRisk: 95, FailoverRescue: true, RescuedRatio: 1.0,
+			EligibleRequests: 20, FailedRequests: 20, FailureRatio: 1.0,
+			AffectedUsers: 0, UserVisibleAffectedUsers: 0, AttemptAffectedUsers: 1, HasExactImpact: true,
+			UpdatedAt: now,
+		},
+	}
+
+	ranked := buildRankedIssues(active)
+	if len(ranked) != 4 {
+		t.Fatalf("expected read-time entity dedup to collapse 5 rows -> 4 unique rows, got %d: %+v", len(ranked), ranked)
+	}
+	if ranked[0].ID != "ph_multi_6u" || ranked[0].PrevalenceLevel != "widespread" || ranked[0].ImpactTier != "penetrating" {
+		t.Fatalf("expected 6-user outage first as widespread/penetrating, got %+v", ranked[0])
+	}
+	byID := make(map[string]domain.Phenomenon, len(ranked))
+	for _, r := range ranked {
+		byID[r.ID] = r
+	}
+	if terra := byID["ph_terra_1u"]; terra.PrevalenceLevel != "localized" || terra.ImpactTier != "penetrating" {
+		t.Fatalf("expected 1-user gpt-6.1-terra 20002 -> localized/penetrating, got %+v", terra)
+	}
+	if dom := byID["ph_dom_user"]; dom.PrevalenceLevel != "localized" {
+		t.Fatalf("expected 95%% single-user dominated 3-user issue -> localized (not frequent), got %+v", dom)
+	}
+	if ranked[len(ranked)-1].ID != "ph_mm_primary" || ranked[len(ranked)-1].PrevalenceLevel != "rescued" || ranked[len(ranked)-1].ImpactTier != "rescued" {
+		t.Fatalf("expected consolidated Minimax rescued issue last as rescued/rescued, got %+v", ranked[len(ranked)-1])
+	}
+	if _, hasDup := byID["ph_mm_dup_old"]; hasDup {
+		t.Fatalf("legacy duplicate ph_mm_dup_old must be deduplicated out of ranked_issues")
+	}
+
+	// Verify superseded phenomena are excluded from recent_shocks
+	resAt := now.Add(-2 * time.Minute)
+	shocks := buildRecentShocks([]domain.Phenomenon{
+		{
+			ID: "ph_sup", EntityKind: "provider", EntityRef: "prov-minimax", ModelRef: "deepseek-v4.1-flash-1214",
+			Lifecycle: domain.LifecycleResolved, ResolutionKind: "superseded",
+			Cause: domain.CauseProviderOutage, FailedRequests: 20, FailureRatio: 1.0,
+			OpenedAt: now.Add(-30 * time.Minute), ResolvedAt: &resAt,
+		},
+	}, now)
+	if len(shocks) != 0 {
+		t.Fatalf("superseded phenomena must never appear in recent_shocks, got %+v", shocks)
 	}
 }
